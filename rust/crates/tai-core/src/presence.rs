@@ -853,7 +853,7 @@ mod tests {
         let c = Presence { is_enabled: true, ..cfgref((0.2, 0.1, 0.6, 0.8), 0.3) };
         let room = solid(320, 240, [240, 240, 240]);
         let (feat, cells) = measure(&room, &c, None);
-        live.note_frame(&c, feat, cells, at("10:00:00"));
+        live.note_frame(&c, feat, cells.clone(), at("10:00:00"));
         assert!(!live.observe(&c, 70_000, false, false), "一次无人还不够");
         let (feat, cells) = measure(&room, &c, Some(&cells));
         live.note_frame(&c, feat, cells, at("10:00:20"));
