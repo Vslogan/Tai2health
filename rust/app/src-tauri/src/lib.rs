@@ -8,6 +8,7 @@ mod insight_app;
 mod insight_web;
 mod legacy;
 mod presence;
+mod reminders;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tai_core::session::State as TrackState;
+use tai_core::reminders::Fired;
 use tai_core::tracker::{Shared, Status, Tracker};
 use tai_core::webserver::WebServer;
 use tai_core::{Config, Db};
@@ -41,6 +43,10 @@ pub struct AppState {
     pub web_error: Mutex<Option<WebError>>,
     /// 摄像头在座检测线程（`Presence.IsEnabled` 开着才有）。
     pub presence: Mutex<Option<tai_core::presence::Watcher>>,
+    /// 健康提醒的显示线程（总开关关掉时窗口会收掉，但线程一直在，开销可忽略）。
+    pub reminders: Mutex<Option<reminders::ReminderHost>>,
+    /// 低级键盘钩子（只有「连续打字」规则用；规则关了立刻摘掉）。
+    pub keys: Mutex<reminders::KeyWatchGuard>,
 }
 
 /// Why the extension server could not start.
@@ -338,6 +344,8 @@ pub fn run() {
             geometry: Mutex::new(WindowGeometry::default()),
             web_error: Mutex::new(None),
             presence: Mutex::new(None),
+            reminders: Mutex::new(None),
+            keys: Mutex::new(reminders::KeyWatchGuard::default()),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -366,6 +374,14 @@ pub fn run() {
             apply_web_server(&handle, cfg.general.is_web_enabled && !is_sandbox());
             presence::apply(&handle, cfg.presence.is_enabled);
 
+            // 健康提醒：core 觉得该说了，就交给这条线程去显示（只是塞队列，跟踪线程一秒都不卡）。
+            let host = reminders::ReminderHost::start(&handle);
+            let h5 = host.clone();
+            *shared.on_reminder.lock() = Some(Box::new(move |f: &Fired| h5.show(f.clone())));
+            *app.state::<AppState>().reminders.lock() = Some(host);
+            // 「连续打字」开着才装键盘钩子，关掉立刻摘。
+            reminders::apply_keys(&handle, cfg.reminders.wants_keys());
+
             // Keep the OS autostart entry in sync with the setting (logged either way).
             diagnostics::check_autostart(&handle, cfg.general.is_startatboot);
             diagnostics::start_tracker_watchdog(handle.clone());
@@ -374,8 +390,9 @@ pub fn run() {
             let paused = shared.is_paused();
             let open_i = MenuItem::with_id(app, "open", "主界面", true, None::<&str>)?;
             let pause_i = MenuItem::with_id(app, "pause", pause_label(paused), true, None::<&str>)?;
+            let quiet_i = MenuItem::with_id(app, "quiet", "安静 10 分钟", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_i, &pause_i, &quit_i])?;
+            let menu = Menu::with_items(app, &[&open_i, &pause_i, &quiet_i, &quit_i])?;
             *app.state::<AppState>().pause_item.lock() = Some(pause_i);
             TrayIconBuilder::with_id("tai")
                 .icon(app.default_window_icon().cloned().expect("window icon"))
@@ -391,6 +408,15 @@ pub fn run() {
                         std::thread::spawn(move || {
                             apply_paused(&h, paused);
                         });
+                    }
+                    "quiet" => {
+                        // 所有规则一起闭嘴十分钟：开会、赶 deadline 时用得上，不影响之后的计时。
+                        let st = app.state::<AppState>();
+                        let t = chrono::Local::now().naive_local();
+                        st.shared.reminders.lock().hush_all(t, 10);
+                        if let Some(h) = st.reminders.lock().clone() {
+                            h.hide();
+                        }
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -445,6 +471,13 @@ pub fn run() {
             presence::presence_devices,
             presence::presence_snapshot,
             presence::presence_check,
+            reminders::reminder_status,
+            reminders::reminder_current,
+            reminders::reminder_log,
+            reminders::reminder_snooze,
+            reminders::reminder_ack,
+            reminders::reminder_hide,
+            reminders::reminder_preview,
             commands::get_config,
             commands::save_config,
             commands::app_info,
@@ -560,6 +593,10 @@ pub fn run() {
             save_geometry(handle);
             let st = handle.state::<AppState>();
             presence::shutdown(handle);
+            if let Some(h) = st.reminders.lock().take() {
+                h.shutdown();
+            }
+            st.keys.lock().set(false);
             if let Some(mut w) = st.web.lock().take() {
                 w.stop();
             }

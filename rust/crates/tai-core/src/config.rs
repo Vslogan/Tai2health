@@ -428,9 +428,12 @@ impl Rules {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Quiet {
-    /// 已判离座期间（含摄像头确认的无人）。
+    /// 离座期间（Away / 摄像头无人 / 五分钟没动）要不要重新计时。
+    /// 开：离开即视为休息，回来从零再算；关：离开期间安静但时间继续走，回到电脑前立刻提醒。
     pub when_away: bool,
+    /// 锁屏期间同上（锁屏去开会 vs 只是锁屏走神，两种人都能选）。
     pub when_locked: bool,
+    /// 暂停记录期间同上。
     pub when_paused: bool,
     /// 勿扰时段，`"23:00-07:00"` 形式，可多条，支持跨零点。
     pub dnd: Vec<String>,
@@ -459,6 +462,11 @@ impl Default for Reminders {
 }
 
 impl Reminders {
+    /// 外壳据此决定装不装那个低级键盘钩子（只有「连续打字」用到它，别白挂在系统里）。
+    pub fn wants_keys(&self) -> bool {
+        self.is_enabled && self.rules.typing.is_enabled
+    }
+
     /// 某条规则最终用的样式（自带覆盖或全局默认），已归一化。
     pub fn style_for(&self, id: &str) -> Style {
         self.rules.get(id).and_then(|r| r.style.clone()).unwrap_or_else(|| self.style.clone()).normalized()

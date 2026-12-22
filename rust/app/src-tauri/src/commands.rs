@@ -62,6 +62,16 @@ pub fn save_config(app: AppHandle, st: State<AppState>, config: Config) -> R<()>
     if old.presence.is_enabled != config.presence.is_enabled {
         crate::presence::apply(&app, config.presence.is_enabled);
     }
+    // 键盘钩子只跟着「连续打字」规则走：不需要时不挂在系统里，需要时立刻装上。
+    if old.reminders.wants_keys() != config.reminders.wants_keys() {
+        crate::reminders::apply_keys(&app, config.reminders.wants_keys());
+    }
+    if old.reminders.is_enabled && !config.reminders.is_enabled {
+        // 总开关关掉：屏幕上正挂着的那条也一起收走（重新开启后由状态机从头计）。
+        if let Some(h) = st.reminders.lock().clone() {
+            h.hide();
+        }
+    }
     Ok(())
 }
 

@@ -706,6 +706,16 @@ pub fn tick_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
+/// 鼠标当前位置（物理像素）；取不到时返回 `None`（跟随鼠标的提醒退回锚点定位）。
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut p = POINT::default();
+        GetCursorPos(&mut p).ok().map(|_| (p.x, p.y))
+    }
+}
+
 /// 主显示器工作区（已扣掉任务栏），物理像素 `(left, top, right, bottom)`。
 pub fn work_area() -> Option<(i32, i32, i32, i32)> {
     unsafe {
@@ -718,6 +728,47 @@ pub fn work_area() -> Option<(i32, i32, i32, i32)> {
         } else {
             Some((r.left, r.top, r.right, r.bottom))
         }
+    }
+}
+
+/// 横幅窗口不该抢焦点：加上 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`（后者让它不进任务栏/Alt-Tab），
+/// 并按 `SW_SHOWNOACTIVATE` 显示。`on = false` 时把 NOACTIVATE 摘掉（遮罩要能接键盘）。
+pub fn no_activate(hwnd: isize, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_SHOWNOACTIVATE, SW_SHOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let h = HWND(hwnd as *mut c_void);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let want = if on { ex | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize) } else { ex & !(WS_EX_NOACTIVATE.0 as isize) };
+        if want != ex {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+        }
+        let _ = ShowWindow(h, if on { SW_SHOWNOACTIVATE } else { SW_SHOW });
+    }
+}
+
+/// 响一声。`sound` = `chime` / `soft` / `custom`（`file` 存在时用文件，否则退回 chime），其它值静音。
+/// `PlaySoundW` 本身是异步 + 失败无害，声音放不出来也不影响提醒显示。
+pub fn ring(sound: &str, file: &str) {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME};
+    let custom = sound == "custom" && !file.is_empty() && Path::new(file).is_file();
+    let name: Vec<u16> = if custom {
+        file.encode_utf16().chain(std::iter::once(0)).collect()
+    } else if sound == "soft" {
+        "SystemAsterisk".encode_utf16().chain(std::iter::once(0)).collect()
+    } else if sound == "chime" {
+        "SystemExclamation".encode_utf16().chain(std::iter::once(0)).collect()
+    } else {
+        return;
+    };
+    let flags = if custom { SND_FILENAME | SND_ASYNC } else { SND_ALIAS | SND_ASYNC };
+    unsafe {
+        let _ = PlaySoundW(PCWSTR(name.as_ptr()), None, flags);
     }
 }
 

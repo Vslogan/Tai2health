@@ -30,6 +30,8 @@ pub const BACK_MIN_SECS: i64 = 60;
 pub const IDLE_RESTING_MS: u64 = 5 * 60 * 1000;
 /// 提醒日志最多留几条（设置页显示用，不入库）。
 pub const LOG_KEEP: usize = 20;
+/// 全部规则 id（顺序 = 设置页顺序，与 `Rules` 的字段一一对应）。
+pub const RULE_IDS: &[&str] = &["sedentary", "stand", "eyes", "typing", "appdrift", "back", "water", "late"];
 
 /// 一次 tick 能看到的全部事实（由 tracker 组装；测试里直接构造）。
 #[derive(Debug, Clone, Default)]
@@ -135,6 +137,14 @@ impl Engine {
         self.snooze.remove(id);
     }
 
+    /// 全部规则一起静音 `mins` 分钟（托盘「安静一会儿」）。正在屏幕上的那条由外壳负责关掉。
+    pub fn hush_all(&mut self, now: NaiveDateTime, mins: i64) {
+        let until = now + chrono::Duration::minutes(mins.max(1));
+        for id in RULE_IDS {
+            self.snooze.insert((*id).to_string(), until);
+        }
+    }
+
     /// 推进一次，返回这一刻该显示的提醒。
     pub fn tick(&mut self, cfg: &Reminders, now: NaiveDateTime, sig: &Signals) -> Vec<Fired> {
         let mut out = Vec::new();
@@ -146,26 +156,26 @@ impl Engine {
             self.reset(now.date());
         }
 
-        if sig.paused || sig.locked {
-            // 暂停 / 锁屏：什么都不算，回来重新开始（离开时刻记为最后一次操作）。
-            self.active_since = None;
-            self.typing_since = None;
-            self.app_since = None;
-            self.last_app = None;
-            self.asleep_since = Some(sig.last_input(now));
-            self.switches.clear();
-            return out;
-        }
-
-        if sig.resting() {
-            let since = sig.last_input(now);
-            if self.asleep_since.is_none() || since < self.asleep_since.unwrap_or(since) {
-                self.asleep_since = Some(since);
+        // 锁屏 / 暂停 / 人不在：期间一律安静（弹了也没人看），区别只在于连续计时要不要清零重算，
+        // 那由 `Quiet` 的三个开关决定（见 config.rs）。
+        let away_like = sig.away || sig.present == Some(false) || sig.idle_ms >= IDLE_RESTING_MS;
+        if sig.paused || sig.locked || away_like {
+            let restart = (away_like && cfg.quiet.when_away)
+                || (sig.locked && cfg.quiet.when_locked)
+                || (sig.paused && cfg.quiet.when_paused);
+            if restart {
+                self.active_since = None;
+                self.typing_since = None;
+                self.app_since = None;
+                self.last_app = None;
+                self.switches.clear();
+                // 离开的起点取「最后一次操作」，多段连续离开也只记最早的那个。
+                let since = sig.last_input(now);
+                self.asleep_since = Some(match self.asleep_since {
+                    Some(prev) if prev < since => prev,
+                    _ => since,
+                });
             }
-            self.active_since = None;
-            self.typing_since = None;
-            self.app_since = None;
-            self.last_app = None;
             return out;
         }
 

@@ -5,7 +5,8 @@ import type { Size } from "./types";
 
 const props = withDefaults(
   defineProps<{
-    type?: "text" | "number" | "password";
+    /** `time` 给健康提醒的勿扰时段用（值是 "HH:MM" 字符串）。 */
+    type?: "text" | "number" | "password" | "time";
     placeholder?: string;
     size?: Size;
     icon?: string;
