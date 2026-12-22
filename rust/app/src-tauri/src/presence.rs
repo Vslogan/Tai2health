@@ -153,34 +153,35 @@ fn ensure_running(app: &AppHandle) {
 }
 
 /// 按开关启停摄像头线程（与 [`crate::apply_web_server`] 同样的做法）。返回是否处于运行状态。
+///
+/// 先把 `Option<Watcher>` 取出来再 join：`Watcher::stop` 要等线程收尾（最长一个轮询周期 + 关摄像头），
+/// 期间不能一直握着 `AppState.presence` 的锁。
 pub fn apply(app: &AppHandle, on: bool) -> bool {
     let st = app.state::<AppState>();
-    let mut w = st.presence.lock();
-    if on && w.is_none() {
-        *w = Some(tai_core::presence::Watcher::start(st.shared.clone()));
-        log::info!("presence watcher started");
-        true
-    } else if !on {
-        if let Some(mut x) = w.take() {
-            x.stop();
-            forget(&st);
-            log::info!("presence watcher stopped");
+    let mut guard = st.presence.lock();
+    if on {
+        if guard.is_none() {
+            *guard = Some(tai_core::presence::Watcher::start(st.shared.clone()));
+            log::info!("presence watcher started");
         }
-        false
-    } else {
-        true
+        return true;
     }
-}
-
-/// 关掉功能时作废结论（避免下次打开立刻沿用旧的"无人"）。
-fn forget(st: &AppState) {
-    st.shared.presence.reset();
+    let old = guard.take();
+    drop(guard);
+    if let Some(mut w) = old {
+        w.stop();
+        // 关掉功能就作废结论，避免下次打开时沿用旧的"无人"。
+        st.shared.presence.reset();
+        log::info!("presence watcher stopped");
+    }
+    false
 }
 
 /// 停止摄像头线程（退出时）。
 pub fn shutdown(app: &AppHandle) {
     let st = app.state::<AppState>();
-    if let Some(mut w) = st.presence.lock().take() {
+    let old = st.presence.lock().take();
+    if let Some(mut w) = old {
         w.stop();
     }
 }
