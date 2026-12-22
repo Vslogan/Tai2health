@@ -484,6 +484,85 @@ fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> anyhow::Result<()> {
 #[allow(dead_code)]
 fn _assert_handle_send(_: HANDLE) {}
 
+// ------------------------------------------------------------------ 系统托盘气泡（"通知"形式的提醒）
+
+/// 一条 Windows 系统通知：`Shell_NotifyIconW` 的 info 气泡（Win10/11 会渲染成 toast 并进通知中心）。
+///
+/// 为了弹它需要注册一个托盘图标，所以这里注册的是**不带图标、不带回调消息**的匿名条目（用 GUID 标识），
+/// `Drop` 时立刻注销 —— 任务栏不会多出可见图标。注册失败（组策略禁用通知、shell 还没起来）返回 `None`，
+/// 调用方应退回自己的置顶横幅，绝不影响统计。
+pub struct Balloon {
+    hwnd: windows::Win32::Foundation::HWND,
+    guid: windows::core::GUID,
+}
+
+/// 把字符串按 UTF-16 写进定长缓冲区（留好结尾的 0，超长就截断）。
+fn utf16_into(src: &str, dst: &mut [u16]) {
+    let mut it = src.encode_utf16();
+    for d in dst.iter_mut() {
+        match it.next() {
+            Some(c) => *d = c,
+            None => break,
+        }
+    }
+}
+
+impl Balloon {
+    /// `hwnd` = 宿主窗口句柄（`WebviewWindow::hwnd()` 的值），`guid` = 本进程内固定的 16 字节。
+    pub fn register(hwnd: isize, guid: [u8; 16]) -> Option<Self> {
+        use windows::Win32::UI::Shell::{
+            NIF_GUID, NIF_TIP, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, NIM_ADD, Shell_NotifyIconW,
+        };
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut c_void);
+        let guid = windows::core::GUID::from_u128(u128::from_le_bytes(guid));
+        let mut d = NOTIFYICONDATAW::default();
+        d.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = h;
+        d.guidItem = guid;
+        d.uFlags = NIF_GUID | NIF_TIP;
+        utf16_into("Tai", &mut d.szTip);
+        unsafe { d.Anonymous.uVersion = NOTIFYICON_VERSION_4 };
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &d) }.as_bool() {
+            log::debug!("balloon: register failed (notifications disabled?)");
+            return None;
+        }
+        Some(Self { hwnd: h, guid })
+    }
+
+    /// 发出气泡。`false` = 系统没接（未注册成功 / 通知被关闭），调用方退回横幅。
+    pub fn show(&self, title: &str, body: &str) -> bool {
+        use windows::Win32::UI::Shell::{
+            NIF_GUID, NIF_INFO, NIIF_INFO, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, NIM_MODIFY, Shell_NotifyIconW,
+        };
+        let mut d = NOTIFYICONDATAW::default();
+        d.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.hwnd;
+        d.guidItem = self.guid;
+        d.uFlags = NIF_GUID | NIF_INFO;
+        utf16_into(title, &mut d.szInfoTitle);
+        utf16_into(body, &mut d.szInfo);
+        d.dwInfoFlags = NIIF_INFO;
+        unsafe { d.Anonymous.uVersion = NOTIFYICON_VERSION_4 };
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool();
+        if !ok {
+            log::debug!("balloon: Shell_NotifyIconW(NIM_MODIFY) refused");
+        }
+        ok
+    }
+}
+
+impl Drop for Balloon {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Shell::{NIF_GUID, NOTIFYICONDATAW, NIM_DELETE, Shell_NotifyIconW};
+        let mut d = NOTIFYICONDATAW::default();
+        d.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.hwnd;
+        d.guidItem = self.guid;
+        d.uFlags = NIF_GUID;
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &d) }.as_bool();
+    }
+}
+
 // ------------------------------------------------------------------ 摄像头（在座检测）
 
 /// 一台已打开的摄像头。只在创建它的线程里使用（COM 对象不跨线程传递）。
