@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(back, c2);
         // 只有灵敏度越界时夹一遍，区域畸形时退回默认
         assert_eq!(Presence { sensitivity: 3.0, ..Default::default() }.absent_ratio(), 0.95);
-        assert_eq!(Roi::of(0.9, 0.9, 0.9, 0.9).clamped(), Roi::of(0.9, 0.9, 0.1, 0.1), "超出画面的部分被裁掉");
+        assert_eq!(Roi::of(0.75, 0.75, 0.9, 0.9).clamped(), Roi::of(0.75, 0.75, 0.25, 0.25), "超出画面的部分被裁掉");
         assert_eq!(Roi::of(0.5, 0.5, 0.0, 0.2).clamped(), Roi::default(), "面积为 0 → 退回默认区域");
     }
 

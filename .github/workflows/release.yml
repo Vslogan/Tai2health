@@ -90,7 +90,7 @@ jobs:
           $env:CARGO_TERM_COLOR = 'never'
           cargo check -p tai-app --all-targets 2>&1 | Tee-Object -FilePath $env:CHECK_LOG
           if ($LASTEXITCODE -ne 0) {
-            $lines = Get-Content $env:CHECK_LOG | Select-String -Pattern '^(error(\[|:)|warning(\[|:)|\s+\-->|\s+\||\s+=|note:)' |
+            $lines = Get-Content $env:CHECK_LOG | Select-String -Pattern '^(error(\[|:)|warning(\[|:)|\s+\-->|\s+\||\s+=|^thread|\s+(left|right):|assertion|failures:|note:)' |
               Select-Object -First 80 | ForEach-Object { $_.Line.Trim() }
             if (-not $lines) { $lines = Get-Content $env:CHECK_LOG -Tail 60 }
             $msg = (($lines | Select-Object -First 80) -join '%0A')

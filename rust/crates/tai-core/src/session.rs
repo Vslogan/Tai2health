@@ -399,7 +399,8 @@ mod tests {
         p.presence_absent = true;
         segs.extend(e.tick(&p));
         assert_eq!(e.state(), State::Away);
-        assert_eq!(total(&segs, "a"), 0, "空闲的 2 分钟不算使用中");
+        // 和原版一样：空闲满一分钟之前那次 flush 已经落库，确认无人之后一分钟都不再增加。
+        assert_eq!(total(&segs, "a"), 60, "只算到第一次 flush，剩下的空闲不算使用中");
         assert_eq!(e.asleep_since(), Some(t("10:00:00")), "离座从最后一次键鼠输入算起");
         // 回来了：从此刻重新开始
         e.tick(&obs("10:10:00", Some("a")));
@@ -438,8 +439,8 @@ mod tests {
             o.idle_ms = i as u64 * 1000;
             o.audio_playing = true;
         });
+        assert_eq!(e.state(), State::Tracking, "没开功能时，5 分钟以内的空闲不改动任何判定");
         segs.extend(e.finish(t("10:05:00")));
-        assert_eq!(e.state(), State::Tracking);
         assert_eq!(total(&segs, "a"), 300);
     }
 

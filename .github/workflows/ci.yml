@@ -68,7 +68,7 @@ jobs:
           $env:CARGO_TERM_COLOR = 'never'
           cargo test -p tai-core 2>&1 | Tee-Object -FilePath $env:TEST_LOG
           if ($LASTEXITCODE -ne 0) {
-            $lines = Get-Content $env:TEST_LOG | Select-String -Pattern '^(error(\[|:)|warning(\[|:)|\s+\-->|\s+\||\s+=|failures:|assertion|test .* FAILED|note:)' |
+            $lines = Get-Content $env:TEST_LOG | Select-String -Pattern '^(error(\[|:)|warning(\[|:)|\s+\-->|\s+\||\s+=|^thread|\s+(left|right):|assertion|failures:|test .* FAILED|note:)' |
               Select-Object -First 80 | ForEach-Object { $_.Line.Trim() }
             if (-not $lines) { $lines = Get-Content $env:TEST_LOG -Tail 60 }
             Write-Host "::error::cargo test failed:%0A$((($lines | Select-Object -First 80) -join '%0A'))"
@@ -84,7 +84,7 @@ jobs:
           $env:CARGO_TERM_COLOR = 'never'
           cargo clippy --workspace 2>&1 | Tee-Object -FilePath $env:CLIPPY_LOG
           if ($LASTEXITCODE -ne 0) {
-            $lines = Get-Content $env:CLIPPY_LOG | Select-String -Pattern '^(error(\[|:)|warning(\[|:)|\s+\-->|\s+\||\s+=|note:)' |
+            $lines = Get-Content $env:CLIPPY_LOG | Select-String -Pattern '^(error(\[|:)|warning(\[|:)|\s+\-->|\s+\||\s+=|^thread|\s+(left|right):|assertion|failures:|note:)' |
               Select-Object -First 80 | ForEach-Object { $_.Line.Trim() }
             if (-not $lines) { $lines = Get-Content $env:CLIPPY_LOG -Tail 60 }
             Write-Host "::error::clippy failed:%0A$((($lines | Select-Object -First 80) -join '%0A'))"
