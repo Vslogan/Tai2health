@@ -39,6 +39,9 @@ pub struct Observation {
     pub sleep_watch: bool,
     /// Recording paused by the user (runtime toggle).
     pub paused: bool,
+    /// 摄像头在座检测已确认标定区域无人（见 [`crate::presence`]）：键鼠只空闲了一会儿也可以提前判离座。
+    /// 关掉该功能或判不出来时永远是 false，统计规则与 2.0.0 完全一致。
+    pub presence_absent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,9 +160,11 @@ impl Engine {
         }
         self.locked = false;
 
-        // 4. Away detection.
-        if o.sleep_watch && o.idle_ms >= AWAY_AFTER_MS {
-            let away_now = if o.audio_playing {
+        // 4. Away detection. The camera shortcut (presence_absent) lets the same rules run after a much shorter
+        //    idle than AWAY_AFTER_MS; a confirmed absent person also wins over the "audio still playing" excuse.
+        if o.sleep_watch && (o.idle_ms >= AWAY_AFTER_MS || o.presence_absent) {
+            let audio_keeps = o.audio_playing && !o.presence_absent;
+            let away_now = if audio_keeps {
                 let since = *self.audio_since.get_or_insert(o.now);
                 (o.now - since).num_seconds() >= AUDIO_AWAY_AFTER
             } else {
@@ -169,7 +174,6 @@ impl Engine {
             if away_now {
                 if !self.away {
                     // Silent idle: drop the idle minutes. Audio for 2 h (C# rule): count up to now.
-                    let end = if o.audio_playing { o.now } else { o.now - Duration::milliseconds(o.idle_ms as i64) };
                     self.close(end, &mut out);
                     self.asleep_since.get_or_insert(end);
                     self.away = true;
@@ -200,10 +204,10 @@ impl Engine {
             }
         }
 
-        // 6. Periodic flush of long sessions. While the user is silently idle, flush only up
-        //    to the last input: if they turn out to be away, those minutes must not count.
+        // 6. Periodic flush of long sessions. While the user is silently idle (or the camera says the chair is
+        //    empty), flush only up to the last input: if they turn out to be away, those minutes must not count.
         if let Some(c) = &mut self.current {
-            let end = if o.sleep_watch && o.idle_ms >= FLUSH_EVERY_SECS as u64 * 1000 && !o.audio_playing {
+            let end = if o.sleep_watch && o.idle_ms >= FLUSH_EVERY_SECS as u64 * 1000 && (!o.audio_playing || o.presence_absent) {
                 o.now - Duration::milliseconds(o.idle_ms as i64)
             } else {
                 o.now
@@ -251,6 +255,7 @@ mod tests {
             audio_playing: false,
             sleep_watch: true,
             paused: false,
+            presence_absent: false,
         }
     }
 
@@ -373,6 +378,67 @@ mod tests {
         assert!(segs.iter().all(|s| s.process == "video"));
         e.tick(&o);
         assert_eq!(e.state(), State::Tracking);
+    }
+
+    /// 摄像头确认无人 → 不必等满 5 分钟就离座，时间仍截到最后一次键鼠输入（2.0.1）。
+    #[test]
+    fn presence_absent_ends_the_session_early() {
+        let mut e = Engine::new();
+        let mut o = obs("10:00:00", Some("a"));
+        e.tick(&o);
+        // 2 分钟没碰键鼠，第 120 秒摄像头确认无人
+        let mut segs = run(&mut e, "10:00:01", 119, |ob, i| {
+            ob.foreground = Some(Observed { process: "a".into(), exe_path: "x".into(), trackable: true });
+            ob.idle_ms = i as u64 * 1000;
+        });
+        assert_eq!(e.state(), State::Tracking, "没到 5 分钟也没标定结论时照常计时");
+        let mut p = obs("10:02:00", Some("a"));
+        p.idle_ms = 120_000;
+        p.presence_absent = true;
+        segs.extend(e.tick(&p));
+        assert_eq!(e.state(), State::Away);
+        assert_eq!(total(&segs, "a"), 0, "空闲的 2 分钟不算使用中");
+        assert_eq!(e.asleep_since(), Some(t("10:00:00")), "离座从最后一次键鼠输入算起");
+        // 回来了：从此刻重新开始
+        e.tick(&obs("10:10:00", Some("a")));
+        assert_eq!(e.state(), State::Tracking);
+        let s = e.finish(t("10:10:30"));
+        assert_eq!(total(&s, "a"), 30);
+    }
+
+    /// 摄像头判离座时，即使还有声音在放（音乐没关）也照样离座，且不会把空闲时间刷进数据库。
+    #[test]
+    fn presence_absent_beats_the_audio_excuse() {
+        let mut e = Engine::new();
+        e.tick(&obs("10:00:00", Some("music")));
+        let mut segs = Vec::new();
+        for i in 1..240 {
+            let mut o = obs("10:00:00", Some("music"));
+            o.now = t("10:00:00") + Duration::seconds(i);
+            o.idle_ms = (i - 60).max(0) as u64 * 1000;
+            o.audio_playing = true;
+            o.presence_absent = i >= 180;
+            segs.extend(e.tick(&o));
+        }
+        assert_eq!(e.state(), State::Away);
+        // 有声规则每分钟刷一段到当前时刻，确认无人时已经写进去的最多多出一分钟（与原版同样的上限）
+        assert_eq!(total(&segs, "music"), 120);
+        assert_eq!(e.asleep_since(), Some(t("10:01:00")), "离座时刻仍是最后一次键鼠输入");
+    }
+
+    /// 功能关掉（presence_absent 永远 false）时，规则与 2.0.0 完全一致。
+    #[test]
+    fn without_presence_short_idle_keeps_counting() {
+        let mut e = Engine::new();
+        e.tick(&obs("10:00:00", Some("a")));
+        let mut segs = run(&mut e, "10:00:01", 300, |o, i| {
+            o.foreground = Some(Observed { process: "a".into(), exe_path: "x".into(), trackable: true });
+            o.idle_ms = i as u64 * 1000;
+            o.audio_playing = true;
+        });
+        segs.extend(e.finish(t("10:05:00")));
+        assert_eq!(e.state(), State::Tracking);
+        assert_eq!(total(&segs, "a"), 300);
     }
 
     #[test]

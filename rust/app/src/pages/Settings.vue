@@ -27,6 +27,7 @@ import SettingRow from "../components/settings/SettingRow.vue";
 import ThemePicker from "../components/settings/ThemePicker.vue";
 import DateRange from "../components/settings/DateRange.vue";
 import LinkGroups from "../components/settings/LinkGroups.vue";
+import PresenceDialog from "../components/settings/PresenceDialog.vue";
 import SettingsGlance from "../components/settings/SettingsGlance.vue";
 import RuleStats from "../components/settings/RuleStats.vue";
 import UsageHistory from "../components/settings/UsageHistory.vue";
@@ -184,6 +185,37 @@ const indexDetail = computed<Partial<Record<SectionId, { t: string; c?: string; 
     about: { t: info.value ? `v${info.value.version}` : "" },
   };
 });
+
+// ------------------------------------------------------------------ 摄像头在座检测（2.0.1）
+const presenceDialog = ref(false);
+const presenceState = ref<string>("");
+const presenceError = ref("");
+let presenceTimer: number | undefined;
+async function refreshPresence() {
+  if (!cfg.value?.Presence.IsEnabled) {
+    presenceState.value = "";
+    presenceError.value = "";
+    return;
+  }
+  try {
+    const s = await api.presenceState();
+    presenceError.value = s.error ?? "";
+    presenceState.value = s.guess
+      ? `${s.guess === "present" ? "有人" : s.guess === "absent" ? "无人" : "判不出来"} · 占比 ${(s.score * 100).toFixed(0)}% · 已抓 ${s.frames} 帧${s.cameraOn ? " · 摄像头开着" : ""}`
+      : s.cameraOn
+        ? "摄像头已开，等待第一帧"
+        : "空闲到点后才开摄像头";
+  } catch (e) {
+    presenceError.value = typeof e === "string" ? e : String(e);
+  }
+}
+watch(
+  () => [state.tick, state.status.state, cfg.value?.Presence.IsEnabled] as const,
+  () => {
+    window.clearTimeout(presenceTimer);
+    presenceTimer = window.setTimeout(refreshPresence, 1200);
+  },
+);
 
 const STATUS_TEXT: Record<string, string> = { tracking: "正在记录", idle: "空闲", away: "离开中", locked: "已锁屏", paused: "已暂停记录", error: "记录出错" };
 const statusText = computed(() => STATUS_TEXT[state.status.state] ?? "空闲");
@@ -580,6 +612,28 @@ const REGEX_FOOT = "条目包含 ^ $ . * + ? ( ) [ ] { } | \\ 等字符时按正
           <SettingRow icon="coffee" label="离开时停止计时" description="5 分钟无键鼠操作且没有声音播放时视为离开；锁屏、睡眠时始终停止计时" keywords="离开 空闲 睡眠 锁屏">
             <template #control><Switch v-model="cfg.Behavior.IsSleepWatch" size="sm" /></template>
           </SettingRow>
+          <SettingRow
+            icon="camera"
+            label="摄像头在座检测"
+            :description="cfg.Presence.IsEnabled ? '键鼠只空闲一会儿就后台看一眼摄像头，标定区域里没人立刻算离座' : '默认关闭：开启后会在你短暂离开时打开摄像头一帧（不保存画面、不联网）'"
+            keywords="摄像头 在座 离座 空闲 专注 presence 标定 人体"
+            :detail="presenceState"
+            :stack="cfg.Presence.IsEnabled"
+            @click="cfg.Presence.IsEnabled && (presenceDialog = true)"
+          >
+            <template #control><Switch v-model="cfg.Presence.IsEnabled" size="sm" /></template>
+            <template v-if="cfg.Presence.IsEnabled" #default>
+              <div class="pv">
+                <span v-if="presenceError" class="pv-err">{{ presenceError }}</span>
+                <Button size="sm" icon="camera" @click="presenceDialog = true">标定区域与参数…</Button>
+                <span class="pv-hint">
+                  区域 {{ (cfg.Presence.Roi.W * 100).toFixed(0) }}×{{ (cfg.Presence.Roi.H * 100).toFixed(0) }}% ·
+                  空闲 {{ cfg.Presence.IdleSecs }}s 后看 · 连续 {{ cfg.Presence.Confirm }} 次无人即离座 ·
+                  参考值 {{ cfg.Presence.Reference ? (cfg.Presence.Reference * 100).toFixed(0) + "%" : "未标定" }}
+                </span>
+              </div>
+            </template>
+          </SettingRow>
           <SettingRow icon="filter" label="统计里不算已忽略的应用" description="概览、排行、图表和分类总时长里去掉忽略名单中的应用；明细页仍可显示" keywords="忽略 统计 排行 总时长">
             <template #control><Switch v-model="cfg.General.HideIgnoredInStats" size="sm" /></template>
           </SettingRow>
@@ -728,6 +782,9 @@ const REGEX_FOOT = "条目包含 ^ $ . * + ? ( ) [ ] { } | \\ 等字符时按正
         </SettingSection>
         <div class="tail" />
       </div>
+
+      <!-- 摄像头标定窗口（2.0.1）：只有开着功能才会挂上 -->
+      <PresenceDialog v-if="cfg" v-model:open="presenceDialog" :presence="cfg.Presence" />
 
       <!-- ============================== glance (wide) -->
       <div class="side">
@@ -963,6 +1020,22 @@ const REGEX_FOOT = "条目包含 ^ $ . * + ? ( ) [ ] { } | \\ 等字符时按正
 }
 .stt.muted {
   color: var(--muted-foreground);
+}
+.pv {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 2px 0 8px;
+}
+.pv-hint {
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+  line-height: 15px;
+}
+.pv-err {
+  font-size: var(--fs-xs);
+  color: var(--destructive);
 }
 /* inline text link inside a row description */
 .lnk {

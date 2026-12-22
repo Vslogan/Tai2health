@@ -169,6 +169,7 @@ pub fn diagnostics_text(app: AppHandle, st: State<AppState>) -> String {
     }));
     line("Recording paused", st.shared.is_paused().to_string());
     line("Web server", if web_running { format!("running, {clients} extension(s) connected") } else { "not running".into() });
+    line("Presence", tai_core::presence::summary(&st.shared.presence.snap(&cfg.presence)));
     line("Autostart (system)", autostart_os);
     line("Log level", log::max_level().to_string());
     line("Settings", cfg.summary());

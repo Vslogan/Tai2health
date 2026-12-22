@@ -1,0 +1,177 @@
+//! 摄像头在座检测的外壳部分：启停摄像头线程、给设置页提供状态 / 设备列表 / 标定抓拍与立即检测。
+//!
+//! 抓拍把一帧写进 `Data/Presence/calibrate.png`（由 `taiicon://` 协议读回，设置页据此画标定框）；
+//! 除此之外任何画面都不落盘。功能关掉时摄像头线程根本不启动。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Serialize;
+use tai_core::presence::Snap;
+use tai_core::tracker::Shared;
+use tauri::{AppHandle, Manager, State};
+
+use crate::AppState;
+
+/// 等待摄像头线程干完活的时限（打开摄像头 + 两帧 + 写 PNG）。
+const WAIT_TICKS: u32 = 90;
+
+fn wait_done(live: &Arc<tai_core::presence::Live>, seq: usize, ticks: u32) -> bool {
+    for _ in 0..ticks {
+        if live.snapshot_done_seq() >= seq {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// 标定抓拍的返回：图片相对路径（给 `taiicon://` 用）+ 当时的状态。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    /// `Presence\\calibrate.png`；前端用 `iconUrl` 之外的固定前缀拼 URL。
+    pub file: String,
+    /// 抓拍到的像素尺寸（0 = 还没成功过）。
+    pub width: u32,
+    pub height: u32,
+    /// 这一帧标定区域的肤色格占比：坐在镜头前点一次「抓拍」即可当作参考值存下。
+    pub score: f64,
+    pub state: Snap,
+}
+
+/// `presence_state()`：设置页轮询的在座检测状态。
+#[tauri::command]
+pub fn presence_state(st: State<AppState>) -> Snap {
+    let cfg = st.shared.config.read();
+    st.shared.presence.snap(&cfg.presence)
+}
+
+/// `presence_devices()`：系统里的摄像头名字（下标即 `Presence.DeviceIndex`）。
+#[tauri::command]
+pub fn presence_devices() -> Vec<String> {
+    #[cfg(windows)]
+    return tai_core::win::camera_names();
+    #[cfg(not(windows))]
+    return Vec::new();
+}
+
+fn snapshot_path(shared: &Shared) -> PathBuf {
+    shared.data_dir.join("Presence").join("calibrate.png")
+}
+
+/// `presence_snapshot()`：抓一帧存成标定底图（阻塞到拍完，最多 9 秒）。
+#[tauri::command]
+pub async fn presence_snapshot(app: AppHandle) -> Result<Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let cfg = st.shared.config.read();
+        if !cfg.presence.is_enabled {
+            return Err("请先打开「摄像头在座检测」再抓拍".to_string());
+        }
+        drop(cfg);
+        ensure_running(&app);
+        let live = st.shared.presence.clone();
+        let seq = live.request_snapshot();
+        let ok = wait_done(&live, seq, WAIT_TICKS);
+        let path = snapshot_path(&st.shared);
+        let dims = png_size(&path);
+        let cfg = st.shared.config.read();
+        let state = live.snap(&cfg.presence);
+        drop(cfg);
+        if !ok || !path.exists() {
+            return Err(state.error.clone().unwrap_or_else(|| "摄像头没有响应，请检查是否被其他软件占用".to_string()));
+        }
+        Ok(Snapshot { file: "Presence\\calibrate.png".into(), width: dims.0, height: dims.1, score: state.score, state })
+    })
+    .await
+    .map_err(|_| "抓拍失败".to_string())?
+}
+
+/// `presence_check()`：立刻按当前标定区域测一帧（设置页的「立即检测」），返回新状态。
+#[tauri::command]
+pub async fn presence_check(app: AppHandle) -> Result<Snap, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let cfg = st.shared.config.read();
+        if !cfg.presence.is_enabled {
+            return Err("请先打开「摄像头在座检测」".to_string());
+        }
+        drop(cfg);
+        ensure_running(&app);
+        let live = st.shared.presence.clone();
+        let before = live.frames_load();
+        live.poke();
+        let mut done = false;
+        for _ in 0..WAIT_TICKS {
+            if live.frames_load() > before {
+                done = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let cfg = st.shared.config.read();
+        let state = live.snap(&cfg.presence);
+        drop(cfg);
+        if !done {
+            return Err(state.error.clone().unwrap_or_else(|| "摄像头没有响应，可能被其他软件占用".to_string()));
+        }
+        Ok(state)
+    })
+    .await
+    .map_err(|_| "检测失败".to_string())?
+}
+
+/// PNG 的宽高（IHDR），读不到返回 (0,0)：设置页要据此换算标定框的像素比例。
+fn png_size(path: &std::path::Path) -> (u32, u32) {
+    let b = match std::fs::read(path) {
+        Ok(b) if b.len() >= 24 => b,
+        _ => return (0, 0),
+    };
+    if &b[..8] != b"\x89PNG\r\n\x1a\n" {
+        return (0, 0);
+    }
+    let r = |o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    (r(16), r(20))
+}
+
+/// 抓拍 / 检测前确保摄像头线程在跑（开关刚打开、配置还没落盘的兜底）。
+fn ensure_running(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let on = st.shared.config.read().presence.is_enabled;
+    drop(st);
+    apply(app, on);
+}
+
+/// 按开关启停摄像头线程（与 [`crate::apply_web_server`] 同样的做法）。返回是否处于运行状态。
+pub fn apply(app: &AppHandle, on: bool) -> bool {
+    let st = app.state::<AppState>();
+    let mut w = st.presence.lock();
+    if on && w.is_none() {
+        *w = Some(tai_core::presence::Watcher::start(st.shared.clone()));
+        log::info!("presence watcher started");
+        true
+    } else if !on {
+        if let Some(mut x) = w.take() {
+            x.stop();
+            forget(&st);
+            log::info!("presence watcher stopped");
+        }
+        false
+    } else {
+        true
+    }
+}
+
+/// 关掉功能时作废结论（避免下次打开立刻沿用旧的"无人"）。
+fn forget(st: &AppState) {
+    st.shared.presence.reset();
+}
+
+/// 停止摄像头线程（退出时）。
+pub fn shutdown(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if let Some(mut w) = st.presence.lock().take() {
+        w.stop();
+    }
+}

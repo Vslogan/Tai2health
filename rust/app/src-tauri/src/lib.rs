@@ -7,6 +7,7 @@ mod diagnostics;
 mod insight_app;
 mod insight_web;
 mod legacy;
+mod presence;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,8 @@ pub struct AppState {
     pub geometry: Mutex<WindowGeometry>,
     /// Why the extension server is not running: None = running / switched off. Shown in Settings › 网站统计.
     pub web_error: Mutex<Option<WebError>>,
+    /// 摄像头在座检测线程（`Presence.IsEnabled` 开着才有）。
+    pub presence: Mutex<Option<tai_core::presence::Watcher>>,
 }
 
 /// Why the extension server could not start.
@@ -216,7 +219,7 @@ fn icon_protocol(root: &Path, req: &Request<Vec<u8>>) -> Response<Cow<'static, [
     };
     let raw = req.uri().path().trim_start_matches('/');
     let rel = percent_decode(raw).replace('\\', "/");
-    let ok_prefix = rel.starts_with("AppIcons/") || rel.starts_with("WebFavicons/");
+    let ok_prefix = rel.starts_with("AppIcons/") || rel.starts_with("WebFavicons/") || rel.starts_with("Presence/");
     if !ok_prefix || rel.split('/').any(|c| c == ".." || c.contains(':')) {
         return not_found();
     }
@@ -237,10 +240,12 @@ fn icon_protocol(root: &Path, req: &Request<Vec<u8>>) -> Response<Cow<'static, [
         Some("gif") => "image/gif",
         _ => "application/octet-stream",
     };
+    // 标定快照会被同名覆盖，必须每次回源（其余图标可以放心缓存）。
+    let cache = if rel.starts_with("Presence/") { "no-store" } else { "max-age=3600" };
     Response::builder()
         .header("Content-Type", mime)
         .header("Access-Control-Allow-Origin", "*")
-        .header("Cache-Control", "max-age=3600")
+        .header("Cache-Control", cache)
         .body(Cow::Owned(bytes))
         .unwrap()
 }
@@ -332,6 +337,7 @@ pub fn run() {
             pause_item: Mutex::new(None),
             geometry: Mutex::new(WindowGeometry::default()),
             web_error: Mutex::new(None),
+            presence: Mutex::new(None),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -358,6 +364,7 @@ pub fn run() {
             let cfg = shared.config.read().clone();
             *app.state::<AppState>().tracker.lock() = Some(Tracker::start(shared.clone()));
             apply_web_server(&handle, cfg.general.is_web_enabled && !is_sandbox());
+            presence::apply(&handle, cfg.presence.is_enabled);
 
             // Keep the OS autostart entry in sync with the setting (logged either way).
             diagnostics::check_autostart(&handle, cfg.general.is_startatboot);
@@ -434,6 +441,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             set_paused,
+            presence::presence_state,
+            presence::presence_devices,
+            presence::presence_snapshot,
+            presence::presence_check,
             commands::get_config,
             commands::save_config,
             commands::app_info,
@@ -548,6 +559,7 @@ pub fn run() {
             // last seen by the resize events.
             save_geometry(handle);
             let st = handle.state::<AppState>();
+            presence::shutdown(handle);
             if let Some(mut w) = st.web.lock().take() {
                 w.stop();
             }

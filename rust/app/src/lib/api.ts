@@ -121,6 +121,50 @@ export interface LegacyImportResult {
 }
 
 export interface Link { Name: string; ProcessList: string[] }
+/** 摄像头在座检测（2.0.1 新增，默认关闭）。 */
+export interface Presence {
+  IsEnabled: boolean;
+  /** 第几个摄像头（0 = 系统默认）。 */
+  DeviceIndex: number;
+  /** 键鼠空闲多久后开始看摄像头（秒）。 */
+  IdleSecs: number;
+  /** 持续空闲时的复查间隔（秒）。 */
+  RecheckSecs: number;
+  /** 连续几次判无人才算离座。 */
+  Confirm: number;
+  /** 没有新请求后摄像头继续开着的秒数。 */
+  KeepSecs: number;
+  /** 标定区域（相对整帧的 0..1）。 */
+  Roi: { X: number; Y: number; W: number; H: number };
+  /** 标定时记下的人在场占比（0 = 未标定）。 */
+  Reference: number;
+  /** 灵敏度：占比低于 参考值×此值 判无人。 */
+  Sensitivity: number;
+}
+/** `presence_state()` 的返回：设置页显示的在座检测实况。 */
+export interface PresenceSnap {
+  enabled: boolean;
+  cameraOn: boolean;
+  absent: boolean;
+  negatives: number;
+  frames: number;
+  score: number;
+  luma: number;
+  motion: number;
+  /** present / absent / dark / roi / 空 = 没测过。 */
+  guess: string;
+  absentSecs: number;
+  ageSecs: number | null;
+  error: string | null;
+  device: string;
+}
+export interface PresenceSnapshot {
+  file: string;
+  width: number;
+  height: number;
+  score: number;
+  state: PresenceSnap;
+}
 export interface Config {
   Links: Link[];
   General: {
@@ -149,6 +193,8 @@ export interface Config {
     IsWhiteList: boolean;
     ProcessWhiteList: string[];
   };
+  /** 摄像头在座检测（2.0.1）；旧配置里没有这一节时后端补默认值。 */
+  Presence: Presence;
 }
 
 // ------------------------------------------------------------------ Apps page catalogue (design 14 §7)
@@ -596,6 +642,15 @@ export const api = {
   /** false = Windows refused (no admin rights) or sandbox. */
   legacyDisableAutostart: () => call<boolean>("legacy_disable_autostart"),
 
+  // ---- 摄像头在座检测 (2.0.1, tai-core presence.rs)
+  presenceState: () => call<PresenceSnap>("presence_state"),
+  /** 系统里的摄像头名字，下标即 Presence.DeviceIndex。 */
+  presenceDevices: () => call<string[]>("presence_devices"),
+  /** 抓一帧存成标定底图（阻塞到拍完）。失败时 reject 一句中文原因。 */
+  presenceSnapshot: () => call<PresenceSnapshot>("presence_snapshot"),
+  /** 立刻按当前区域测一帧。 */
+  presenceCheck: () => call<PresenceSnap>("presence_check"),
+
   clearRange: (start: string, end: string) => call<void>("clear_range", { start, end }),
   ignoredData: () => call<IgnoredData>("ignored_data"),
   clearIgnored: () => call<IgnoredData>("clear_ignored"),
@@ -620,6 +675,11 @@ export function iconUrl(file: string | undefined | null): string {
   if (i < 0) return "";
   const rel = norm.slice(i);
   return isTauri ? convertFileSrc(rel, "taiicon") : "";
+}
+
+/** 标定底图的 URL（`Presence/calibrate.png`，后端对这一路径回 no-store，加 # 让 <img> 每次重画）。 */
+export function presenceImageUrl(): string {
+  return isTauri ? convertFileSrc("Presence/calibrate.png", "taiicon") : "";
 }
 
 /** Category icons are stored as the C# pack URI so the old app can still read them. */

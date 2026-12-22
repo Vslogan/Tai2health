@@ -59,6 +59,9 @@ pub fn save_config(app: AppHandle, st: State<AppState>, config: Config) -> R<()>
     if old.general.is_web_enabled != config.general.is_web_enabled {
         crate::apply_web_server(&app, config.general.is_web_enabled);
     }
+    if old.presence.is_enabled != config.presence.is_enabled {
+        crate::presence::apply(&app, config.presence.is_enabled);
+    }
     Ok(())
 }
 
