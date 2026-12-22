@@ -563,6 +563,159 @@ impl Drop for Balloon {
     }
 }
 
+// ------------------------------------------------------------------ 键盘节奏（连续打字提醒用）
+
+/// 连续打字提醒需要的全部信息：**上次按键的时刻**和**按了多少次**。
+///
+/// 低级钩子回调里只看 `WM_KEYDOWN` 的消息号和"是不是松键"标志位，**不读 `vkCode`** ——
+/// 也就是说程序自始至终不知道用户按了哪个键，只数节奏。
+#[derive(Debug, Default)]
+pub struct KeyStats {
+    /// `GetTickCount64` 毫秒；0 = 这条线程还没见过按键。
+    last_key: std::sync::atomic::AtomicU64,
+    keys: std::sync::atomic::AtomicU64,
+    /// 钩子是否真的挂上了（没挂上时提醒逻辑必须放弃"打字"这条规则，而不是当成一直闲着）。
+    watching: std::sync::atomic::AtomicBool,
+}
+
+impl KeyStats {
+    fn note(&self, ms: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.last_key.store(ms, Relaxed);
+        self.keys.fetch_add(1, Relaxed);
+    }
+    /// 最近一次按键的 `GetTickCount64` 毫秒（0 = 从没按过 / 钩子刚挂上）。
+    pub fn last_key_ms(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.last_key.load(Relaxed)
+    }
+    /// 累计按键次数（只增不减，调用方自己算差值）。
+    pub fn keys(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.keys.load(Relaxed)
+    }
+    pub fn is_watching(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.watching.load(Relaxed)
+    }
+}
+
+/// 进程内唯一的一份按键计数：钩子线程写，跟踪线程读（`SetWindowsHookEx` 传不了用户参数，只能走静态）。
+pub fn key_stats() -> &'static KeyStats {
+    use std::sync::OnceLock;
+    static S: OnceLock<KeyStats> = OnceLock::new();
+    S.get_or_init(KeyStats::default)
+}
+
+unsafe extern "system" fn key_proc(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, WM_KEYDOWN, WM_SYSKEYDOWN};
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        // nCode>=0 时 lParam 一定指向 KBDLLHOOKSTRUCT；这里只确认指针有效，绝不读 vkCode —— 我们只要节奏，不想知道按了什么键。
+        let valid = !(lparam.0 as *const core::ffi::c_void).is_null();
+        if valid && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+            key_stats().note(GetTickCount64());
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// 挂/摘 `WH_KEYBOARD_LL` 的线程。开着"连续打字"这条提醒才启动，关掉就摘钩子。
+pub struct KeyWatch {
+    tid: u32,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeyWatch {
+    /// 启动失败（安全软件拦钩子、桌面切换中、非 Windows）返回 `None`，"连续打字"这条规则会自动停用。
+    pub fn start() -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, bool)>();
+        let thread = std::thread::Builder::new()
+            .name("tai-keys".into())
+            .spawn(move || {
+                let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+                let ok = unsafe {
+                    use windows::Win32::Foundation::MSG;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HOOKPROC, WH_KEYBOARD_LL,
+                    };
+                    let proc: HOOKPROC = Some(key_proc);
+                    match SetWindowsHookExW(WH_KEYBOARD_LL, proc, None, 0) {
+                        Ok(hook) => {
+                            key_stats().watching.store(true, Ordering::Relaxed);
+                            let _ = tx.send((tid, true));
+                            log::info!("typing hook installed");
+                            let mut msg = MSG::default();
+                            // WM_QUIT（stop() 发来）或出错时 GetMessageW 返回 0，循环结束。
+                            while !stop2.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                            key_stats().watching.store(false, Ordering::Relaxed);
+                            let _ = UnhookWindowsHookEx(hook);
+                            log::info!("typing hook removed");
+                            true
+                        }
+                        Err(e) => {
+                            log::warn!("keyboard hook refused: {e}");
+                            false
+                        }
+                    }
+                };
+                if !ok {
+                    let _ = tx.send((tid, false));
+                }
+            })
+            .ok()?;
+        let (tid, hooked) = rx.recv().ok()?;
+        if !hooked {
+            let _ = thread.join();
+            return None;
+        }
+        Some(Self { tid, stop, thread: Some(thread) })
+    }
+
+    pub fn stop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        unsafe {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for KeyWatch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 主显示器工作区（已扣掉任务栏），物理像素 `(left, top, right, bottom)`。
+pub fn work_area() -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+        let mut r = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?;
+        if r.right <= r.left || r.bottom <= r.top {
+            None
+        } else {
+            Some((r.left, r.top, r.right, r.bottom))
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 摄像头（在座检测）
 
 /// 一台已打开的摄像头。只在创建它的线程里使用（COM 对象不跨线程传递）。
