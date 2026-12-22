@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn presence_absent_ends_the_session_early() {
         let mut e = Engine::new();
-        let mut o = obs("10:00:00", Some("a"));
+        let o = obs("10:00:00", Some("a"));
         e.tick(&o);
         // 2 分钟没碰键鼠，第 120 秒摄像头确认无人
         let mut segs = run(&mut e, "10:00:01", 119, |ob, i| {

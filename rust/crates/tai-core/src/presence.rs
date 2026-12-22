@@ -716,7 +716,13 @@ mod tests {
         Frame::new(w, h, rgba).unwrap()
     }
 
-    fn cfg(roi: (f64, f64, f64, f64), reference: f64) -> Presence {
+    /// 只给区域的配置（参考值 0 = 未标定，用内置默认值）。
+    fn cfg(roi: (f64, f64, f64, f64)) -> Presence {
+        cfgref(roi, 0.0)
+    }
+
+    /// 带标定参考值的配置：判无人的门槛 = 参考值 × 灵敏度。
+    fn cfgref(roi: (f64, f64, f64, f64), reference: f64) -> Presence {
         Presence { roi: Roi::of(roi.0, roi.1, roi.2, roi.3), reference, ..Presence::default() }
     }
 
@@ -821,7 +827,7 @@ mod tests {
     #[test]
     fn observe_only_in_the_short_idle_window() {
         let live = Live::new();
-        let c = Presence { is_enabled: true, ..cfg((0.2, 0.1, 0.6, 0.8), 0.3) };
+        let c = Presence { is_enabled: true, ..cfgref((0.2, 0.1, 0.6, 0.8), 0.3) };
         assert!(!live.observe(&c, 10_000, false, false), "空闲不够：不请求");
         assert!(!live.want_pending());
         assert!(!live.observe(&c, 70_000, false, false));
@@ -844,7 +850,7 @@ mod tests {
     #[test]
     fn absent_needs_a_fresh_result() {
         let live = Live::new();
-        let c = Presence { is_enabled: true, ..cfg((0.2, 0.1, 0.6, 0.8), 0.3) };
+        let c = Presence { is_enabled: true, ..cfgref((0.2, 0.1, 0.6, 0.8), 0.3) };
         let room = solid(320, 240, [240, 240, 240]);
         let (feat, cells) = measure(&room, &c, None);
         live.note_frame(&c, feat, cells, at("10:00:00"));
@@ -872,13 +878,13 @@ mod tests {
         live.snapshot_finish(seq);
         assert!(!live.snapshot_pending());
         assert_eq!(live.snapshot_done_seq(), 1);
-        assert_eq!(live.snap(&cfg((0.0, 0.0, 1.0, 1.0), 0.0)).frames, 0, "标定抓拍不算检测帧");
+        assert_eq!(live.snap(&cfgref((0.0, 0.0, 1.0, 1.0), 0.0)).frames, 0, "标定抓拍不算检测帧");
     }
 
     #[test]
     fn summary_is_short_and_privacy_safe() {
         let live = Live::new();
-        let c = cfg((0.2, 0.1, 0.6, 0.8), 0.3);
+        let c = cfgref((0.2, 0.1, 0.6, 0.8), 0.3);
         assert_eq!(summary(&live.snap(&c)), "presence off", "没开就一行 off");
         live.note_error("摄像头被占用");
         let on = Presence { is_enabled: true, ..c.clone() };
