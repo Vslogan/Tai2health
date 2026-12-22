@@ -521,7 +521,7 @@ impl Balloon {
         d.guidItem = guid;
         d.uFlags = NIF_GUID | NIF_TIP;
         utf16_into("Tai", &mut d.szTip);
-        unsafe { d.Anonymous.uVersion = NOTIFYICON_VERSION_4 };
+        d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &d) }.as_bool() {
             log::debug!("balloon: register failed (notifications disabled?)");
             return None;
@@ -542,7 +542,7 @@ impl Balloon {
         utf16_into(title, &mut d.szInfoTitle);
         utf16_into(body, &mut d.szInfo);
         d.dwInfoFlags = NIIF_INFO;
-        unsafe { d.Anonymous.uVersion = NOTIFYICON_VERSION_4 };
+        d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool();
         if !ok {
             log::debug!("balloon: Shell_NotifyIconW(NIM_MODIFY) refused");

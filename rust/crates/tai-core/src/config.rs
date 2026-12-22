@@ -474,6 +474,9 @@ impl Reminders {
 
     /// `"HH:MM-HH:MM"` 里有一段时间正覆盖 `mins`（从 0 点起的分钟）吗？跨零点的写法按两端处理。
     pub fn in_dnd(&self, mins: i32) -> bool {
+        if !(0..1440).contains(&mins) {
+            return false;
+        }
         self.quiet.dnd.iter().any(|spec| {
             let mut it = spec.splitn(2, '-');
             let (Some(a), Some(b)) = (it.next().and_then(parse_hhmm), it.next().and_then(parse_hhmm)) else { return false };

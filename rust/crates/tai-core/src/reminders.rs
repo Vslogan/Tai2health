@@ -55,11 +55,6 @@ pub struct Signals {
 }
 
 impl Signals {
-    /// 人是否不在座位上。
-    fn resting(&self) -> bool {
-        self.paused || self.locked || self.away || self.present == Some(false) || self.idle_ms >= IDLE_RESTING_MS
-    }
-
     /// 最后一次真正操作的时刻（用 idle 倒推，与 `session.rs` 的口径一致）。
     fn last_input(&self, now: NaiveDateTime) -> NaiveDateTime {
         now - chrono::Duration::milliseconds(self.idle_ms as i64)
@@ -315,9 +310,6 @@ impl Engine {
             }
         }
 
-        if let Some(f) = out.last() {
-            self.last_any = Some(f.at);
-        }
         out
     }
 
@@ -342,6 +334,8 @@ impl Engine {
             return None;
         }
         let f = Fired { id: id.to_string(), title: title.to_string(), body: body.to_string(), level, at: now, style: cfg.style_for(id) };
+        // 当场记账：否则同一个 tick 里后面的规则也能挤进来，两条提醒会共用一秒。
+        self.last_any = Some(now);
         self.last_fired.insert(id.into(), now);
         self.log.push(f.clone());
         if self.log.len() > LOG_KEEP {
@@ -389,10 +383,12 @@ mod tests {
 
     /// 只有 `on` 列出的规则开着（阈值统一 5 分钟、冷却 1 分钟），其余全关。
     fn cfg_with(on: &[&str]) -> Reminders {
-        let mut rules = Rules {
-            sedentary: Rule { is_enabled: false, minutes: 5, gap_minutes: 2, every_minutes: 1, style: None },
-            ..Rules::default()
-        };
+        let mut rules = Rules::default();
+        for id in Rules::IDS {
+            if let Some(r) = rules.get_mut(id) {
+                *r = Rule { is_enabled: false, minutes: 5, gap_minutes: 2, every_minutes: 1, style: None };
+            }
+        }
         for id in on {
             if let Some(r) = rules.get_mut(id) {
                 r.is_enabled = true;
@@ -407,9 +403,12 @@ mod tests {
     /// 从 `from` 起每秒 tick 一次，返回触发顺序。
     fn run(e: &mut Engine, cfg: &Reminders, from: NaiveDateTime, secs: i64, mut sig: Signals) -> Vec<String> {
         let mut ids = Vec::new();
+        // 调用方 last_key_ms != 0 表示「手一直在敲」：每 tick 都刷新成当前时刻。
+        let typing_live = sig.last_key_ms != 0;
         for i in 0..secs {
-            sig.tick_ms = (i as u64) * 1000;
-            if sig.last_key_ms > 0 {
+            // 从 1 起：0 在 Signals 里的意思是「没有按键」。
+            sig.tick_ms = (i as u64) * 1000 + 1;
+            if typing_live {
                 sig.last_key_ms = sig.tick_ms;
             }
             ids.extend(e.tick(cfg, from + chrono::Duration::seconds(i), &sig).into_iter().map(|f| f.id));
