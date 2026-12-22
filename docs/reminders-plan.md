@@ -111,3 +111,24 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
 
 代码合并进 PR #1 → `node rust/scripts/set-version.mjs 2.0.2` → 打 `v2.0.2` → Release 工作流自动出
 `Tai_2.0.2_x64-setup.exe` + `Tai_2.0.2_x64_portable.zip` 草稿 release（同 v2.0.1 的流程，已验证可用）。
+
+## 10. 实际实现（v2.0.2 落地的样子，与设计不同的地方）
+
+- **`Quiet` 三个开关的真实含义**：不是「这段时间要不要静音」——离开 / 锁屏 / 暂停期间一律静音（人在别处，弹了也看不见）。
+  开关决定的是**这段时间算不算休息**：开着 = 清零连续计时，回来从头算（并播报「回来了」）；关掉 = 期间安静但时间继续走，
+  回到电脑前立刻收到那条已经超时的提醒。
+- **配置 JSON 的键是 PascalCase**（`Rules.Sedentary`、`Style.MarginX`…），而引擎内部的规则 id 是小写
+  （`sedentary`，`Fired.id` / `reminder_snooze(id)` / `Style` 覆盖都用它）。前端两套都要认。
+- **尺寸与边距按逻辑像素理解**：建窗后用 `window.scale_factor()` 换算成物理像素，再按主屏工作区（`SPI_GETWORKAREA`，已扣任务栏）
+  摆放并夹紧，所以高分屏不会跑到屏幕外。`sheet` 忽略锚点（`normalized()` 强制 `center`），且 `Width/Height = 0` 时铺满整个工作区。
+- **窗口只有一个**：label `reminder`，按需创建、收掉即 `destroy()`。前端是独立入口 `reminder.html` + `src/reminder.ts`
+  （vite 多入口，不用 Vue，产物 2 kB），所以提醒窗口不会跑主界面的启动流程、不占 IPC 轮询。
+  capabilities 的 `windows` 里必须有 `reminder`，否则页面没有 IPC 权限。
+- **卡片也不抢焦点**：只有遮罩 `set_focus()`。横幅和卡片建好后统一 `SetWindowLongPtrW(GWL_EXSTYLE, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)`
+  + `ShowWindow(SW_SHOWNOACTIVATE)`，正在打字的手不会被打断（点按钮照样有效，第一次点击即生效：`accept_first_mouse`）。
+- **`hard` 只在 `sheet` 上有意义**，并且 `Esc` / 「知道了」永远能关掉——硬模式是「必须回应」，不是「必须受苦」，
+  这条后门留着，避免用户把自己锁在提醒外面。
+- **系统通知的宿主图标**：`Balloon::register` 用固定 GUID 注册一个隐藏托盘图标（`NIF_GUID | NIF_TIP`），进程内复用；
+  注册或 `NIM_MODIFY` 被拒（用户关了通知、组策略禁了）就退回横幅，不额外提示。
+- **「稍后」固定 10 分钟**（弹层上的按钮），托盘另有一项「安静 10 分钟」= `Engine::hush_all`，把所有规则一起静音。
+- 提醒记录 `Engine::today()` 只存内存、最多 20 条、不入库；设置页轮询 `reminder_status()` 看「今天说过几次 / 连续坐了多久 / 勿扰中 / 钩子在不在跑」。
