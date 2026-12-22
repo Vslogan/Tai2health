@@ -392,31 +392,31 @@ impl Rules {
     pub const IDS: [&'static str; 8] = ["sedentary", "stand", "eyes", "typing", "appdrift", "back", "water", "late"];
 
     pub fn get(&self, id: &str) -> Option<&Rule> {
-        Some(match id {
-            "sedentary" => &self.sedentary,
-            "stand" => &self.stand,
-            "eyes" => &self.eyes,
-            "typing" => &self.typing,
-            "appdrift" => &self.appdrift,
-            "back" => &self.back,
-            "water" => &self.water,
-            "late" => &self.late,
+        match id {
+            "sedentary" => Some(&self.sedentary),
+            "stand" => Some(&self.stand),
+            "eyes" => Some(&self.eyes),
+            "typing" => Some(&self.typing),
+            "appdrift" => Some(&self.appdrift),
+            "back" => Some(&self.back),
+            "water" => Some(&self.water),
+            "late" => Some(&self.late),
             _ => None,
-        })
+        }
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Rule> {
-        Some(match id {
-            "sedentary" => &mut self.sedentary,
-            "stand" => &mut self.stand,
-            "eyes" => &mut self.eyes,
-            "typing" => &mut self.typing,
-            "appdrift" => &mut self.appdrift,
-            "back" => &mut self.back,
-            "water" => &mut self.water,
-            "late" => &mut self.late,
+        match id {
+            "sedentary" => Some(&mut self.sedentary),
+            "stand" => Some(&mut self.stand),
+            "eyes" => Some(&mut self.eyes),
+            "typing" => Some(&mut self.typing),
+            "appdrift" => Some(&mut self.appdrift),
+            "back" => Some(&mut self.back),
+            "water" => Some(&mut self.water),
+            "late" => Some(&mut self.late),
             _ => None,
-        })
+        }
     }
 
     pub fn enabled(&self) -> usize {
@@ -812,7 +812,7 @@ mod tests {
         let old: Config = serde_json::from_str(r#"{"General":{"Version":"1.5.9"}}"#).unwrap();
         assert!(old.reminders.is_enabled && old.reminders.rules.sedentary.is_enabled);
         // 诊断里只说开关与条数，不列出文案和路径
-        let sum = Config { reminders: one.reminders, ..Config::default() }.summary();
+        let sum = Config { reminders: one, ..Config::default() }.summary();
         assert!(sum.contains("reminders on (5 rules)"), "{sum}");
     }
 

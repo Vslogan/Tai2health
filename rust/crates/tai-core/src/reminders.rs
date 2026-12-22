@@ -218,7 +218,7 @@ impl Engine {
                 ),
                 "stand" => ("走动一下", format!("坐了 {} 了，去倒杯水或望望窗外。", span_cn(active)), "info"),
                 "eyes" => ("让眼睛歇歇", format!("盯屏幕 {} 了：看 6 米外的地方 20 秒，再眨眨眼。", span_cn(active)), "info"),
-                _ => ("喝口水", "到点补点水，顺便把手从键盘上拿开一会儿。", "info"),
+                _ => ("喝口水", "到点补点水，顺便把手从键盘上拿开一会儿。".to_string(), "info"),
             };
             if let Some(f) = self.fire(cfg, id, r, now, title, &body, level) {
                 out.push(f);
@@ -229,7 +229,7 @@ impl Engine {
         let typing = &cfg.rules.typing;
         if typing.is_enabled && sig.hook_on && sig.last_key_ms > 0 {
             let quiet = sig.tick_ms.saturating_sub(sig.last_key_ms) / 1000;
-            if quiet <= typing.gap_secs() {
+            if quiet <= typing.gap_secs().max(0) as u64 {
                 if sig.last_key_ms != self.typing_last_key {
                     self.typing_last_key = sig.last_key_ms;
                     let since = *self.typing_since.get_or_insert(sig.last_input(now));
@@ -332,7 +332,7 @@ impl Engine {
             }
             self.snooze.remove(id);
         }
-        if cfg.in_dnd(now.hour() * 60 + now.minute()) {
+        if cfg.in_dnd(now.hour() as i32 * 60 + now.minute() as i32) {
             return None;
         }
         if !ready(&self.last_fired, id, now, r.cooldown_secs()) {

@@ -644,9 +644,8 @@ impl KeyWatch {
             .spawn(move || {
                 let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
                 let ok = unsafe {
-                    use windows::Win32::Foundation::MSG;
                     use windows::Win32::UI::WindowsAndMessaging::{
-                        GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HOOKPROC, WH_KEYBOARD_LL,
+                        GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HOOKPROC, MSG, WH_KEYBOARD_LL,
                     };
                     let proc: HOOKPROC = Some(key_proc);
                     match SetWindowsHookExW(WH_KEYBOARD_LL, proc, None, 0) {
