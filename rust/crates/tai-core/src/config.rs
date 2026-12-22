@@ -506,6 +506,69 @@ impl Default for Link {
     }
 }
 
+/// 定时闹钟（`Data/AppConfig.json` 的 `Alarm` 节，2.0.3 新增；旧版本忽略未知键）。
+///
+/// 与统计、健康提醒完全无关：`Items` 是用户自己写的 cron 列表，到点借提醒的窗口说话。
+/// `Style` 是「时间到」那条的样式，`Card` 是提前挂出来的倒计时卡片样式（默认常驻、不响）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Alarm {
+    pub is_enabled: bool,
+    /// 到点那条的样式（`action = manual` 时无视 Seconds，必须点掉）。
+    pub style: Style,
+    /// 倒计时卡片的样式。
+    pub card: Style,
+    pub items: Vec<crate::alarms::Item>,
+}
+
+impl Default for Alarm {
+    fn default() -> Self {
+        Self {
+            is_enabled: true,
+            style: Style {
+                form: "card".into(),
+                anchor: "center".into(),
+                margin_x: 0,
+                margin_y: 0,
+                width: 420,
+                height: 190,
+                seconds: 90,
+                opacity: 0.98,
+                bell: true,
+                sound: "chime".into(),
+                sound_file: String::new(),
+                always_on_top: true,
+                show_progress: true,
+                hard: false,
+            },
+            card: Style {
+                form: "card".into(),
+                anchor: "bottom-right".into(),
+                margin_x: 16,
+                margin_y: 16,
+                width: 300,
+                height: 112,
+                seconds: 0,
+                opacity: 0.92,
+                bell: false,
+                sound: "none".into(),
+                sound_file: String::new(),
+                always_on_top: true,
+                show_progress: false,
+                hard: false,
+            },
+            items: Vec::new(),
+        }
+    }
+}
+
+impl Alarm {
+    /// 有没有任何一条闹钟可能用到键盘之外的东西？（现在没有，占位给外壳判断要不要 tick）
+    pub fn active(&self) -> bool {
+        self.is_enabled && self.items.iter().any(|i| i.is_enabled)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Config {
@@ -516,6 +579,8 @@ pub struct Config {
     pub presence: Presence,
     /// 健康提醒（2.0.2 新增）。
     pub reminders: Reminders,
+    /// 定时闹钟（2.0.3 新增）：与统计、健康提醒互不相干，只借同一套弹层。
+    pub alarm: Alarm,
 }
 
 impl Config {
@@ -568,7 +633,7 @@ impl Config {
         let (g, b) = (&self.general, &self.behavior);
         let on = |v: bool| if v { "on" } else { "off" };
         format!(
-            "web stats {}, sleep watch {}, whitelist {} ({} entries), ignored apps {}, ignored urls {}, hide ignored in stats {}, links {} ({} active), autostart {}, log level {}, presence watch {}, reminders {} ({} rules)",
+            "web stats {}, sleep watch {}, whitelist {} ({} entries), ignored apps {}, ignored urls {}, hide ignored in stats {}, links {} ({} active), autostart {}, log level {}, presence watch {}, reminders {} ({} rules), alarms {}",
             on(g.is_web_enabled),
             on(b.is_sleep_watch),
             on(b.is_white_list),
@@ -583,6 +648,7 @@ impl Config {
             on(self.presence.is_enabled),
             on(self.reminders.is_enabled),
             self.reminders.rules.enabled(),
+            self.alarm.items.iter().filter(|i| i.is_enabled).count(),
         )
     }
 
@@ -614,6 +680,10 @@ impl Config {
         }
         if old.reminders.quiet.dnd != self.reminders.quiet.dnd {
             out.push(format!("do-not-disturb {} -> {} windows", old.reminders.quiet.dnd.len(), self.reminders.quiet.dnd.len()));
+        }
+        flag("alarm", old.alarm.is_enabled, self.alarm.is_enabled);
+        if old.alarm.items != self.alarm.items {
+            out.push(format!("alarms {} -> {} entries", old.alarm.items.len(), self.alarm.items.len()));
         }
         let mut list = |name: &str, a: &[String], b: &[String]| {
             if a != b {
@@ -817,6 +887,25 @@ mod tests {
         // 诊断里只说开关与条数，不列出文案和路径
         let sum = Config { reminders: one, ..Config::default() }.summary();
         assert!(sum.contains("reminders on (5 rules)"), "{sum}");
+        // 闹钟节：默认开但没有条目，样式两套分开
+        let d = Config::default();
+        assert!(d.alarm.is_enabled && d.alarm.items.is_empty() && !d.alarm.active());
+        assert_eq!(d.alarm.style.form, "card");
+        assert_eq!(d.alarm.card.seconds, 0, "倒计时卡片不该自己跑掉");
+        assert!(d.alarm.card.anchor == "bottom-right" && d.alarm.style.anchor == "center");
+        let with = Config {
+            alarm: Alarm {
+                items: vec![crate::alarms::Item { name: "交表".into(), cron: "0 15 * * *".into(), ahead: 30, action: "manual".into(), is_enabled: true }],
+                ..Alarm::default()
+            },
+            ..Config::default()
+        };
+        assert!(with.alarm.active());
+        let back: Config = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back.alarm, with.alarm);
+        let d2 = Config::default();
+        let diff = with.switch_diff(&d2);
+        assert!(diff.iter().any(|l| l.contains("alarms 0 -> 1 entries")), "{diff:?}");
     }
 
 }

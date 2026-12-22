@@ -81,6 +81,22 @@
         display: flex;
         align-items: baseline;
         gap: 8px;
+        /* 右上角留给 ✕，时间别钻到按钮底下 */
+        padding-right: 18px;
+      }
+      /* 闹钟倒计时的主体就是这个数字 */
+      .cd {
+        margin: 2px 0 0;
+        font-size: 34px;
+        font-weight: 650;
+        line-height: 1.15;
+        letter-spacing: 0.5px;
+        font-variant-numeric: tabular-nums;
+      }
+      .hintl {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--muted);
       }
       .ttl {
         font-size: 14px;

@@ -47,6 +47,8 @@ pub struct AppState {
     pub reminders: Mutex<Option<reminders::ReminderHost>>,
     /// 低级键盘钩子（只有「连续打字」规则用；规则关了立刻摘掉）。
     pub keys: Mutex<reminders::KeyWatchGuard>,
+    /// 闹钟状态机（外壳每秒推一次；设置页也要读写它，所以放在共享里）。
+    pub alarms: Arc<Mutex<tai_core::alarms::Engine>>,
 }
 
 /// Why the extension server could not start.
@@ -346,6 +348,7 @@ pub fn run() {
             presence: Mutex::new(None),
             reminders: Mutex::new(None),
             keys: Mutex::new(reminders::KeyWatchGuard::default()),
+            alarms: Arc::new(Mutex::new(tai_core::alarms::Engine::default())),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -478,6 +481,10 @@ pub fn run() {
             reminders::reminder_ack,
             reminders::reminder_hide,
             reminders::reminder_preview,
+            reminders::alarm_status,
+            reminders::alarm_hint,
+            reminders::alarm_close,
+            reminders::alarm_preview,
             commands::get_config,
             commands::save_config,
             commands::app_info,

@@ -18,8 +18,10 @@ use chrono::{NaiveDateTime, Timelike};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
+use tai_core::alarms::{self, Item as AlarmItem};
 use tai_core::config::Style;
 use tai_core::reminders::Fired;
+use tai_core::tracker::Shared;
 use tauri::window::Color;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -35,8 +37,17 @@ const POLL: Duration = Duration::from_millis(120);
 const DEF_W: i32 = 392;
 const DEF_H: i32 = 148;
 
+/// 一次要显示的东西：页面用的 payload + 决定窗口行为的样式。
+/// `kind` 用来避免闹钟把健康提醒挤掉之后又被自己的 Clear 收走。
+struct Popup {
+    payload: Value,
+    style: Style,
+    kind: &'static str,
+}
+
 enum Msg {
     Show(Box<Fired>),
+    Popup(Box<Popup>),
     Hide,
     Quit,
 }
@@ -57,19 +68,18 @@ impl ReminderHost {
         let host = Self::default();
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         *host.tx.lock() = Some(tx);
-        let w = Worker {
-            app: app.clone(),
-            rx,
-            until: None,
-            hard: false,
-            balloon: Default::default(),
-        };
         let quit = host.quit.clone();
+        let shared = app.state::<AppState>().shared.clone();
+        let alarms = app.state::<AppState>().alarms.clone();
         let w = Worker {
             app: app.clone(),
+            shared,
+            alarms,
             rx,
             until: None,
             hard: false,
+            kind: "",
+            next_alarm: Instant::now(),
             balloon: Default::default(),
             last: host.last.clone(),
         };
@@ -89,6 +99,11 @@ impl ReminderHost {
     /// 弹一条提醒（core 的跟踪线程调用）。
     pub fn show(&self, f: Fired) {
         self.send(Msg::Show(Box::new(f)));
+    }
+
+    /// 直接显示一个已经拼好的弹层（闹钟走这条路）。
+    pub(crate) fn popup(&self, p: Popup) {
+        self.send(Msg::Popup(Box::new(p)));
     }
 
     /// 立刻收起当前提醒（设置页关掉、托盘「安静一会儿」）。
@@ -178,11 +193,17 @@ struct BalloonHolder;
 
 struct Worker {
     app: AppHandle,
+    shared: Arc<Shared>,
+    alarms: Arc<Mutex<alarms::Engine>>,
     rx: Receiver<Msg>,
-    /// 当前提醒的消失时刻（`None` = 不自动消失）。
+    /// 当前弹层的消失时刻（`None` = 不自动消失）。
     until: Option<Instant>,
-    /// 遮罩硬模式：不自动消失，必须由人点掉。
+    /// 遮罩硬模式 / 闹钟的手动模式：必须由人点掉。
     hard: bool,
+    /// 屏幕上现在是谁：`reminder` / `alarm` / 空。
+    kind: &'static str,
+    /// 闹钟状态机每秒推一次（比窗口轮询慢，省 CPU）。
+    next_alarm: Instant,
     balloon: BalloonHolder,
     last: Arc<Mutex<Option<Value>>>,
 }
@@ -192,9 +213,14 @@ impl Worker {
         while !quit.load(Ordering::Relaxed) {
             match self.rx.recv_timeout(POLL) {
                 Ok(Msg::Show(f)) => self.show(*f),
+                Ok(Msg::Popup(p)) => self.present(*p),
                 Ok(Msg::Hide) => self.hide(),
                 Ok(Msg::Quit) => break,
                 Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= self.next_alarm {
+                        self.next_alarm = Instant::now() + Duration::from_secs(1);
+                        self.alarm_tick();
+                    }
                     match self.until {
                         Some(at) if Instant::now() >= at => self.hide(),
                         Some(_) | None => {
@@ -214,8 +240,9 @@ impl Worker {
 
     fn show(&mut self, f: Fired) {
         let style = f.style.clone().normalized();
-        let hard = style.form == "sheet" && style.hard;
+        let ack_only = style.form == "sheet" && style.hard;
         let payload = json!({
+            "kind": "reminder",
             "id": f.id,
             "title": f.title,
             "body": f.body,
@@ -225,22 +252,42 @@ impl Worker {
             "opacity": style.opacity,
             "seconds": style.seconds,
             "progress": style.show_progress,
-            "hard": hard,
+            "ackOnly": ack_only,
+            "sticky": ack_only || style.seconds <= 0,
+            "countdown": null,
+            "idx": null,
         });
-        // 先记下，窗口若是刚刚才建起来，页面加载完自己来取（见 `reminder_current`）。
-        *self.last.lock() = Some(payload.clone());
-
-        // 系统通知：成功就到此为止；发不出去（系统把通知关了）退回横幅。
-        #[cfg(windows)]
+        // `os` 形式：系统通知发得出去就到此为止；被拒就改成横幅再走一遍（不弹第二层窗）。
         if style.form == "os" {
-            if self.balloon(&f) {
+            #[cfg(windows)]
+            if self.balloon(&f.title, &f.body) {
                 log::debug!("reminder {} shown as a system notification", f.id);
+                // 屏幕上没有我们的窗口：别让后来的 Clear 以为自己该收东西
+                *self.last.lock() = None;
                 self.until = None;
                 self.hard = false;
+                self.kind = "";
                 return;
             }
             log::debug!("reminder form os unavailable, falling back to banner");
+            let mut p = payload.clone();
+            p["form"] = json!("banner");
+            let mut st = style;
+            st.form = "banner".into();
+            self.present(Popup { payload: p, style: st, kind: "reminder" });
+            return;
         }
+        self.present(Popup { payload, style, kind: "reminder" });
+    }
+
+    /// 真正开窗口：位置、焦点、声音、消失时间都从 payload / style 里取。
+    fn present(&mut self, p: Popup) {
+        let Popup { payload, style, kind } = p;
+        let style = style.normalized();
+        let ack_only = payload["ackOnly"].as_bool().unwrap_or(false);
+        let sticky = payload["sticky"].as_bool().unwrap_or(false);
+        // 先记下，窗口若是刚刚才建起来，页面加载完自己来取（见 `reminder_current`）。
+        *self.last.lock() = Some(payload.clone());
 
         let win = match self.window(&style) {
             Some(w) => w,
@@ -249,14 +296,14 @@ impl Worker {
         if let Err(e) = self.place(&win, &style) {
             log::debug!("reminder placement: {e}");
         }
-        // 硬遮罩不给关（只能点确认），其它形态留着 ✕。
-        let _ = win.set_closable(!hard);
+        // 必须点掉的弹层不给关（✕ 和 Esc 都算后门）；其它形态留着。
+        let _ = win.set_closable(!ack_only);
         let _ = win.set_always_on_top(style.always_on_top);
         let _ = win.emit("reminder:show", &payload);
         let _ = win.show();
 
-        // 焦点：只有遮罩抢。横幅/卡片安静地待在角落里，不打断正在打字的手。
-        if style.form == "sheet" {
+        // 焦点：遮罩和「只能手动关」的闹钟才抢，健康横幅安静地待在角落里。
+        if style.form == "sheet" || ack_only {
             let _ = win.set_focus();
         } else {
             #[cfg(windows)]
@@ -269,12 +316,91 @@ impl Worker {
             tai_core::win::ring(&style.sound, &style.sound_file);
         }
 
-        self.hard = hard;
-        self.until = if hard || style.seconds <= 0 {
+        self.kind = kind;
+        self.hard = ack_only;
+        self.until = if sticky || ack_only || style.seconds <= 0 {
             None
         } else {
             Some(Instant::now() + Duration::from_secs(style.seconds.max(1) as u64))
         };
+    }
+
+    /// 闹钟：每秒推一次状态机，把「挂卡片 / 到点 / 收掉」变成弹层。
+    fn alarm_tick(&mut self) {
+        let (items, on, ring_style, card_style) = {
+            let cfg = self.shared.config.read();
+            (cfg.alarm.items.clone(), cfg.alarm.is_enabled, cfg.alarm.style.clone(), cfg.alarm.card.clone())
+        };
+        if !on && self.kind != "alarm" {
+            return;
+        }
+        let t = now();
+        let evs = self.alarms.lock().tick(&items, on, t);
+        for e in evs {
+            match e {
+                alarms::Event::Show { idx, due } => {
+                    if let Some(it) = items.get(idx) {
+                        let secs = (due - t).num_seconds().max(0);
+                        let payload = json!({
+                            "kind": "alarm",
+                            "id": format!("alarm-card-{idx}"),
+                            "idx": idx,
+                            "title": it.label(),
+                            "body": format!("{} 到点", due.format("%H:%M")),
+                            "level": "info",
+                            "at": t.format("%H:%M").to_string(),
+                            "form": card_style.form,
+                            "opacity": card_style.opacity,
+                            "seconds": 0,
+                            "progress": false,
+                            "ackOnly": false,
+                            "sticky": true,
+                            "countdown": alarms::countdown_text(secs),
+                            "hint": alarms_hint(it),
+                        });
+                        self.present(Popup { payload, style: card_style.clone(), kind: "alarm" });
+                    }
+                }
+                alarms::Event::Ring { idx, due } => {
+                    if let Some(it) = items.get(idx) {
+                        let manual = it.is_manual();
+                        let mut st = ring_style.clone();
+                        if st.form == "os" {
+                            // 闹钟的「系统通知」和硬遮罩是两回事：手动模式要留在屏幕上，退回卡片。
+                            st.form = "card".into();
+                        }
+                        let body = if manual {
+                            format!("{} 到点了（原定 {}）。不点「知道了」我不会走。", it.label(), due.format("%H:%M"))
+                        } else {
+                            format!("{} 到点了（原定 {}）。", it.label(), due.format("%H:%M"))
+                        };
+                        let payload = json!({
+                            "kind": "alarm",
+                            "id": format!("alarm-{idx}"),
+                            "idx": idx,
+                            "title": it.label(),
+                            "body": body,
+                            "level": "warn",
+                            "at": t.format("%H:%M").to_string(),
+                            "form": st.form,
+                            "opacity": st.opacity,
+                            "seconds": if manual { 0 } else { st.seconds },
+                            "progress": st.show_progress && !manual,
+                            "ackOnly": manual,
+                            "sticky": manual || st.seconds <= 0,
+                            "countdown": null,
+                            "hint": alarms_hint(it),
+                        });
+                        self.present(Popup { payload, style: st, kind: "alarm" });
+                    }
+                }
+                alarms::Event::Clear => {
+                    if self.kind == "alarm" {
+                        self.hide();
+                    }
+                }
+            }
+        }
     }
 
     /// 拿到提醒窗口，没有就建一个（先隐藏，定位好了再显示，免得跳一下）。
@@ -330,6 +456,7 @@ impl Worker {
     fn hide(&mut self) {
         self.until = None;
         self.hard = false;
+        self.kind = "";
         *self.last.lock() = None;
         #[cfg(windows)]
         {
@@ -343,7 +470,7 @@ impl Worker {
 
     /// 托盘气泡：第一次用时注册一个隐藏图标并一直留着（同一个 GUID 注册两次会失败），之后复用。
     #[cfg(windows)]
-    fn balloon(&mut self, f: &Fired) -> bool {
+    fn balloon(&mut self, title: &str, body: &str) -> bool {
         if self.balloon.is_none() {
             let raw = self
                 .app
@@ -361,7 +488,7 @@ impl Worker {
             self.balloon = tai_core::win::Balloon::register(raw, guid);
         }
         match self.balloon.as_ref() {
-            Some(b) => b.show(&f.title, &f.body),
+            Some(b) => b.show(title, body),
             None => false,
         }
     }
@@ -518,5 +645,122 @@ pub fn reminder_preview(st: tauri::State<AppState>, style: Option<Value>) -> boo
             true
         }
         None => false,
+    }
+}
+
+/// 卡片上那句小字：说清这条闹钟是什么节奏。
+fn alarms_hint(it: &AlarmItem) -> String {
+    match alarms::parse_cron(&it.cron) {
+        Ok(spec) => spec.describe(&it.cron),
+        Err(e) => format!("cron 看不懂：{e}"),
+    }
+}
+
+/// 设置页用：每条闹钟的下一次时刻 + cron 是否有效。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlarmRow {
+    pub idx: usize,
+    pub next: Option<String>,
+    pub hint: String,
+}
+
+#[tauri::command]
+pub fn alarm_status(st: tauri::State<AppState>) -> Vec<AlarmRow> {
+    let cfg = st.shared.config.read();
+    let t = now();
+    cfg.alarm
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, it)| AlarmRow {
+            idx,
+            next: match alarms::parse_cron(&it.cron) {
+                Ok(spec) => spec.next_after(t).map(|n| n.format("%m-%d %H:%M").to_string()),
+                Err(_) => None,
+            },
+            hint: match alarms::next_hint(&it.cron, t) {
+                Ok(h) => h,
+                Err(e) => e,
+            },
+        })
+        .collect()
+}
+
+/// 输入框旁边那句「下次：…」校验（中文原因，不抛异常）。
+#[tauri::command]
+pub fn alarm_hint(cron: String) -> String {
+    match alarms::next_hint(&cron, now()) {
+        Ok(h) => h,
+        Err(e) => format!("无法解析：{e}"),
+    }
+}
+
+/// 「关闭这张卡片」：`hush = true` 时连本次到点一起静音（安静到下次）。
+#[tauri::command]
+pub fn alarm_close(st: tauri::State<AppState>, idx: usize, hush: bool) {
+    let t = now();
+    {
+        let mut e = st.alarms.lock();
+        if hush {
+            e.hush(idx, t);
+        } else {
+            e.dismiss(idx);
+        }
+    }
+    if let Some(h) = st.reminders.lock().clone() {
+        h.hide();
+    }
+}
+
+/// 设置页「试一下」：按现在的样式立刻弹一条（不动任何排程）。
+#[tauri::command]
+pub fn alarm_preview(st: tauri::State<AppState>, idx: usize) -> bool {
+    let (items, alarm) = {
+        let cfg = st.shared.config.read();
+        (cfg.alarm.items.clone(), cfg.alarm.clone())
+    };
+    let Some(it) = items.get(idx) else { return false };
+    let t = now();
+    let due = alarms::parse_cron(&it.cron).ok().and_then(|s| s.next_after(t)).unwrap_or(t);
+    let manual = it.is_manual();
+    let mut st2 = alarm.style.clone();
+    if st2.form == "os" {
+        st2.form = "card".into();
+    }
+    let payload = json!({
+        "kind": "alarm",
+        "id": format!("alarm-{idx}"),
+        "idx": idx,
+        "title": it.label(),
+        "body": format!("这是预览：真的到点时会说「{} 到点了」。", due.format("%H:%M")),
+        "level": "warn",
+        "at": t.format("%H:%M").to_string(),
+        "form": st2.form,
+        "opacity": st2.opacity,
+        "seconds": 20,
+        "progress": st2.show_progress,
+        "ackOnly": false,
+        "sticky": false,
+        "countdown": null,
+        "hint": alarms_hint(it),
+    });
+    let _ = manual;
+    match st.reminders.lock().clone() {
+        Some(h) => {
+            h.popup(Popup { payload, style: st2, kind: "alarm" });
+            true
+        }
+        None => false,
+    }
+}
+
+/// 配置保存后：cron 改了就让缓存的下一次时刻作废。
+pub fn alarms_changed(app: &AppHandle, on: bool) {
+    app.state::<AppState>().alarms.lock().forget();
+    if !on {
+        if let Some(h) = app.state::<AppState>().reminders.lock().clone() {
+            h.hide();
+        }
     }
 }

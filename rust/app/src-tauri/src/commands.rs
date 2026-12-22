@@ -66,6 +66,10 @@ pub fn save_config(app: AppHandle, st: State<AppState>, config: Config) -> R<()>
     if old.reminders.wants_keys() != config.reminders.wants_keys() {
         crate::reminders::apply_keys(&app, config.reminders.wants_keys());
     }
+    // 闹钟：cron 改了 / 条目增删了要作废缓存的下一次时刻；关掉时把卡片收掉。
+    if old.alarm != config.alarm {
+        crate::reminders::alarms_changed(&app, config.alarm.is_enabled);
+    }
     if old.reminders.is_enabled && !config.reminders.is_enabled {
         // 总开关关掉：屏幕上正挂着的那条也一起收走（重新开启后由状态机从头计）。
         if let Some(h) = st.reminders.lock().clone() {

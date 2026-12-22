@@ -19,6 +19,7 @@ pub mod timeutil;
 pub mod tracker;
 pub mod presence;
 pub mod reminders;
+pub mod alarms;
 pub mod url;
 pub mod web;
 pub mod webserver;
