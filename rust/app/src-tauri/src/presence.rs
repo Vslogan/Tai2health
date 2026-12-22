@@ -50,10 +50,12 @@ pub fn presence_state(st: State<AppState>) -> Snap {
 /// `presence_devices()`：系统里的摄像头名字（下标即 `Presence.DeviceIndex`）。
 #[tauri::command]
 pub fn presence_devices() -> Vec<String> {
+    let mut names = Vec::new();
     #[cfg(windows)]
-    return tai_core::win::camera_names();
-    #[cfg(not(windows))]
-    return Vec::new();
+    {
+        names = tai_core::win::camera_names();
+    }
+    names
 }
 
 fn snapshot_path(shared: &Shared) -> PathBuf {
@@ -74,15 +76,22 @@ pub async fn presence_snapshot(app: AppHandle) -> Result<Snapshot, String> {
         let live = st.shared.presence.clone();
         let seq = live.request_snapshot();
         let ok = wait_done(&live, seq, WAIT_TICKS);
-        let path = snapshot_path(&st.shared);
-        let dims = png_size(&path);
         let cfg = st.shared.config.read();
         let state = live.snap(&cfg.presence);
         drop(cfg);
-        if !ok || !path.exists() {
-            return Err(state.error.clone().unwrap_or_else(|| "摄像头没有响应，请检查是否被其他软件占用".to_string()));
+        // 摄像头线程处理完会把这一轮的失败原因留在状态里（成功时 note_measure 会清掉）。
+        if let Some(e) = state.error.clone() {
+            return Err(e);
         }
-        Ok(Snapshot { file: "Presence\\calibrate.png".into(), width: dims.0, height: dims.1, score: state.score, state })
+        if !ok {
+            return Err("摄像头没有响应：可能被其他软件占用，或这台机器没有可用摄像头".to_string());
+        }
+        let path = snapshot_path(&st.shared);
+        let (w, h) = png_size(&path);
+        if w == 0 || h == 0 {
+            return Err("标定图没能写入，请检查数据目录是否可写".to_string());
+        }
+        Ok(Snapshot { file: "Presence/calibrate.png".into(), width: w, height: h, score: state.score, state })
     })
     .await
     .map_err(|_| "抓拍失败".to_string())?

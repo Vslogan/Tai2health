@@ -174,6 +174,8 @@ impl Engine {
             if away_now {
                 if !self.away {
                     // Silent idle: drop the idle minutes. Audio for 2 h (C# rule): count up to now.
+                    // `audio_keeps` (not raw `audio_playing`) so a camera-confirmed empty chair also cuts at the last input.
+                    let end = if audio_keeps { o.now } else { o.now - Duration::milliseconds(o.idle_ms as i64) };
                     self.close(end, &mut out);
                     self.asleep_since.get_or_insert(end);
                     self.away = true;

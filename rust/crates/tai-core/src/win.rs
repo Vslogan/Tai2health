@@ -573,8 +573,8 @@ impl Camera {
     pub fn open(index: usize) -> Result<Self, String> {
         use windows::core::Interface;
         use windows::Win32::Media::MediaFoundation::{
-            MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_RGB32,
-            MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, IMFActivate, IMFAttributes,
+            MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
+            MFVideoFormat_RGB32, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, IMFActivate, IMFAttributes,
         };
         mf_init();
         unsafe {
@@ -593,7 +593,11 @@ impl Camera {
             let device = activate_name(&activate);
             let r = (|| -> windows::core::Result<Camera> {
                 let src = activate.ActivateObject::<windows::Win32::Media::MediaFoundation::IMFMediaSource>()?;
-                let reader = MFCreateSourceReaderFromMediaSource(&src, None::<IMFAttributes>)?;
+                // 传一个空的属性集（等价于文档里的 NULL 用法，但 `Param` 只收接口引用）：源读取器走默认行为。
+                let mut attrs0: Option<IMFAttributes> = None;
+                MFCreateAttributes(&mut attrs0, 0)?;
+                let attrs0 = attrs0.ok_or_else(windows::core::Error::from_win32)?;
+                let reader = MFCreateSourceReaderFromMediaSource(&src, &attrs0)?;
                 reader.SetStreamSelection(FIRST_VIDEO_STREAM, true)?;
                 // 要求 RGB32 输出：转换由系统内建解码器完成，省掉自己处理 NV12/YUY2。
                 let ty = MFCreateMediaType()?;
@@ -635,7 +639,7 @@ impl Camera {
                 return Err("视频流出错".into());
             }
             let Some(sample) = sample else { return Ok(None) };
-            let buffer = sample.ConvertToContiguousBuffer()?;
+            let buffer = sample.ConvertToContiguousBuffer().map_err(|e| format!("无法取到画面缓冲：{e}"))?;
             let Ok(buf2d) = buffer.clone().cast::<IMF2DBuffer>() else { return Err("画面不是可线性读取的缓冲".into()) };
             let mut ptr: *mut u8 = std::ptr::null_mut();
             let mut pitch = 0i32;

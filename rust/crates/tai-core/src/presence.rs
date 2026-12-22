@@ -606,14 +606,15 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
             };
             if let Some(frame) = frame {
                 last_frame = Instant::now();
-                if snap {
-                    save_snapshot(&shared.data_dir, &frame);
-                }
                 // 标定抓拍与空闲检测共用同一次测量：抓拍时也能看到当前占比，便于设参考值。
                 let prev = live.prev_cells();
                 let (feat, cells) = measure(&frame, &cfg, if prev.is_empty() { None } else { Some(&prev) });
                 if snap {
-                    live.note_measure(feat, cells);
+                    live.note_measure(feat, cells.clone());
+                    // 先量再写盘：写失败时 note_error 是这一轮的最新结论，设置页据此报错。
+                    if let Err(e) = save_snapshot(&shared.data_dir, &frame) {
+                        live.note_error(&e);
+                    }
                 }
                 if want {
                     let absent = live.note_frame(&cfg, feat, cells, Local::now().naive_local());
@@ -643,9 +644,17 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
 }
 
 /// 标定用的一帧存到 `Data/Presence/calibrate.png`（设置页画标定框用，用户主动抓拍才有）。
-fn save_snapshot(data_dir: &Path, frame: &Frame) {
-    if let Err(e) = write_png(&data_dir.join("Presence").join("calibrate.png"), frame) {
-        log::warn!("presence snapshot: {e}");
+fn save_snapshot(data_dir: &Path, frame: &Frame) -> Result<(), String> {
+    let path = data_dir.join("Presence").join("calibrate.png");
+    match write_png(&path, frame) {
+        Ok(()) => {
+            log::debug!("presence: snapshot -> {}", path.display());
+            Ok(())
+        }
+        Err(e) => {
+            log::warn!("presence snapshot: {e}");
+            Err(format!("标定图写入失败：{e}"))
+        }
     }
 }
 
