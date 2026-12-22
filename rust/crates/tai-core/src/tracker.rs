@@ -17,6 +17,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::config::Config;
 use crate::db::Db;
+use crate::presence::Live;
 use crate::filter::Filter;
 use crate::session::{Engine, Observation, Observed, Segment, State};
 
@@ -70,6 +71,8 @@ pub struct Shared {
     pub config: RwLock<Config>,
     pub filter: RwLock<Filter>,
     pub status: Mutex<Status>,
+    /// 摄像头在座检测的共享状态（跟踪线程读、摄像头线程写）；线程本身由外壳按开关启停。
+    pub presence: Arc<Live>,
     /// Recording paused by the user. Runtime only: not persisted, a restart records again.
     paused: AtomicBool,
     /// When the current pause began (None while recording). Browser records are cut here even before the tracker's
@@ -95,6 +98,7 @@ impl Shared {
             config: RwLock::new(config),
             filter: RwLock::new(filter),
             status: Mutex::new(Status { state: State::Idle, process: None }),
+            presence: Live::new(),
             paused: AtomicBool::new(false),
             paused_at: Mutex::new(None),
             on_update: Mutex::new(None),
@@ -343,15 +347,23 @@ impl OsProbe {
             let trackable = !f.is_system && shared.filter.read().should_track_app(&f.process, &f.exe_path);
             Observed { process: f.process, exe_path: f.exe_path, trackable }
         });
+        let locked = crate::win::is_session_locked();
+        let cfg = shared.config.read();
+        // 空闲一会儿之后请摄像头看一眼：标定区域里没人就立刻按离座处理（关掉功能时永远是 false）。
+        let absent = shared
+            .presence
+            .observe(&cfg.presence, idle, locked || paused || !sleep_watch, shared.status.lock().state == State::Away);
+        drop(cfg);
         Observation {
             now: t,
             foreground: fg,
             idle_ms: idle,
-            locked: crate::win::is_session_locked(),
+            locked,
             // Only sample audio when it matters (idle), it's a COM call.
             audio_playing: !paused && idle >= crate::session::AWAY_AFTER_MS && self.audio.is_playing(),
             sleep_watch,
             paused,
+            presence_absent: absent,
         }
     }
 }
@@ -366,7 +378,7 @@ impl OsProbe {
     }
 
     fn observe(&mut self, _: &Shared, t: NaiveDateTime, paused: bool, sleep_watch: bool) -> Observation {
-        Observation { now: t, foreground: None, idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused }
+        Observation { now: t, foreground: None, idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, presence_absent: false }
     }
 }
 
@@ -743,7 +755,7 @@ mod tests {
                     stop.store(true, Ordering::SeqCst);
                 }
                 let fg = Observed { process: "testapp".into(), exe_path: r"C:\nowhere\testapp.exe".into(), trackable: true };
-                Observation { now: t, foreground: Some(fg), idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused }
+                Observation { now: t, foreground: Some(fg), idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, presence_absent: false }
             });
         });
         assert_eq!(n, 7, "the loop kept ticking after the panics");
@@ -824,7 +836,7 @@ mod tests {
         run_loop(&shared, &stop, Duration::from_millis(5), |sh, t, _, sleep_watch| {
             n += 1;
             let fg = Some(Observed { process: "testapp".into(), exe_path: r"C:\nowhere\testapp.exe".into(), trackable: true });
-            let mut o = Observation { now: t, foreground: fg, idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused: false };
+            let mut o = Observation { now: t, foreground: fg, idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused: false, presence_absent: false };
             match n {
                 1 => {}
                 // no input for 400 s -> away since t2 - 400 s -> "sleep"

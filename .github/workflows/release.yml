@@ -74,6 +74,30 @@ jobs:
           }
           "version=$conf" >> $env:GITHUB_OUTPUT
 
+      # Compile first and lift the errors into check annotations: the runner log is not always readable through
+      # every token (the fork's Actions logs can be blocked), and annotations come back from the API. `cargo check`
+      # shares the release cache, so this costs little and it also runs the unit-test code paths (--all-targets).
+      - name: Frontend build (tauri build script needs dist/)
+        working-directory: rust/app
+        run: npx vite build
+
+      - name: Compile check
+        working-directory: rust
+        shell: pwsh
+        env:
+          CHECK_LOG: ${{ runner.temp }}\cargo-check.log
+        run: |
+          $env:CARGO_TERM_COLOR = 'never'
+          cargo check -p tai-app --all-targets 2>&1 | Tee-Object -FilePath $env:CHECK_LOG
+          if ($LASTEXITCODE -ne 0) {
+            $lines = Get-Content $env:CHECK_LOG | Select-String -Pattern '^(error(\[|:)|warning(\[|:)|\s+\-->|\s+\||\s+=|^thread|\s+(left|right):|assertion|failures:|note:)' |
+              Select-Object -First 80 | ForEach-Object { $_.Line.Trim() }
+            if (-not $lines) { $lines = Get-Content $env:CHECK_LOG -Tail 60 }
+            $msg = (($lines | Select-Object -First 80) -join '%0A')
+            Write-Host "::error::cargo check failed:%0A$msg"
+            exit 1
+          }
+
       - name: Build and create draft release
         if: github.ref_type == 'tag'
         uses: tauri-apps/tauri-action@v1

@@ -484,6 +484,277 @@ fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> anyhow::Result<()> {
 #[allow(dead_code)]
 fn _assert_handle_send(_: HANDLE) {}
 
+// ------------------------------------------------------------------ 系统托盘气泡（"通知"形式的提醒）
+
+/// 一条 Windows 系统通知：`Shell_NotifyIconW` 的 info 气泡（Win10/11 会渲染成 toast 并进通知中心）。
+///
+/// 为了弹它需要注册一个托盘图标，所以这里注册的是**不带图标、不带回调消息**的匿名条目（用 GUID 标识），
+/// `Drop` 时立刻注销 —— 任务栏不会多出可见图标。注册失败（组策略禁用通知、shell 还没起来）返回 `None`，
+/// 调用方应退回自己的置顶横幅，绝不影响统计。
+pub struct Balloon {
+    hwnd: windows::Win32::Foundation::HWND,
+    guid: windows::core::GUID,
+}
+
+/// 把字符串按 UTF-16 写进定长缓冲区（留好结尾的 0，超长就截断）。
+fn utf16_into(src: &str, dst: &mut [u16]) {
+    let mut it = src.encode_utf16();
+    for d in dst.iter_mut() {
+        match it.next() {
+            Some(c) => *d = c,
+            None => break,
+        }
+    }
+}
+
+impl Balloon {
+    /// `hwnd` = 宿主窗口句柄（`WebviewWindow::hwnd()` 的值），`guid` = 本进程内固定的 16 字节。
+    pub fn register(hwnd: isize, guid: [u8; 16]) -> Option<Self> {
+        use windows::Win32::UI::Shell::{
+            NIF_GUID, NIF_TIP, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, NIM_ADD, Shell_NotifyIconW,
+        };
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut c_void);
+        let guid = windows::core::GUID::from_u128(u128::from_le_bytes(guid));
+        let mut d = NOTIFYICONDATAW::default();
+        d.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = h;
+        d.guidItem = guid;
+        d.uFlags = NIF_GUID | NIF_TIP;
+        utf16_into("Tai", &mut d.szTip);
+        unsafe { d.Anonymous.uVersion = NOTIFYICON_VERSION_4 };
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &d) }.as_bool() {
+            log::debug!("balloon: register failed (notifications disabled?)");
+            return None;
+        }
+        Some(Self { hwnd: h, guid })
+    }
+
+    /// 发出气泡。`false` = 系统没接（未注册成功 / 通知被关闭），调用方退回横幅。
+    pub fn show(&self, title: &str, body: &str) -> bool {
+        use windows::Win32::UI::Shell::{
+            NIF_GUID, NIF_INFO, NIIF_INFO, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, NIM_MODIFY, Shell_NotifyIconW,
+        };
+        let mut d = NOTIFYICONDATAW::default();
+        d.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.hwnd;
+        d.guidItem = self.guid;
+        d.uFlags = NIF_GUID | NIF_INFO;
+        utf16_into(title, &mut d.szInfoTitle);
+        utf16_into(body, &mut d.szInfo);
+        d.dwInfoFlags = NIIF_INFO;
+        unsafe { d.Anonymous.uVersion = NOTIFYICON_VERSION_4 };
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool();
+        if !ok {
+            log::debug!("balloon: Shell_NotifyIconW(NIM_MODIFY) refused");
+        }
+        ok
+    }
+}
+
+impl Drop for Balloon {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Shell::{NIF_GUID, NOTIFYICONDATAW, NIM_DELETE, Shell_NotifyIconW};
+        let mut d = NOTIFYICONDATAW::default();
+        d.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.hwnd;
+        d.guidItem = self.guid;
+        d.uFlags = NIF_GUID;
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &d) }.as_bool();
+    }
+}
+
+// ------------------------------------------------------------------ 摄像头（在座检测）
+
+/// 一台已打开的摄像头。只在创建它的线程里使用（COM 对象不跨线程传递）。
+///
+/// 走 Media Foundation 的 `IMFSourceReader`：系统自带的解码/转换管线，绝大多数 UVC 摄像头都能直接给出 RGB32。
+/// 驱动或摄像头不支持时返回错误，由 [`crate::presence`] 退回原有的 5 分钟规则，绝不影响统计。
+pub struct Camera {
+    reader: windows::Win32::Media::MediaFoundation::IMFSourceReader,
+    device: String,
+    width: u32,
+    height: u32,
+}
+
+/// Media Foundation 只需在进程里初始化一次。
+fn mf_init() {
+    use std::sync::Once;
+    static ON: Once = Once::new();
+    ON.call_once(|| unsafe {
+        use windows::Win32::Media::MediaFoundation::{MFStartup, MF_VERSION};
+        if let Err(e) = MFStartup(MF_VERSION, 0) {
+            log::warn!("MFStartup failed: {e}");
+        }
+    });
+}
+
+/// 视频流的固定索引（`MF_SOURCE_READER_FIRST_VIDEO_STREAM` = -4，按 DWORD 传参）。
+const FIRST_VIDEO_STREAM: u32 = windows::Win32::Media::MediaFoundation::MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+/// 设备枚举用的属性集：只列视频捕获设备。
+fn video_source_attrs() -> windows::core::Result<windows::Win32::Media::MediaFoundation::IMFAttributes> {
+    use windows::Win32::Media::MediaFoundation::{
+        MFCreateAttributes, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, IMFAttributes,
+    };
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or_else(|| windows::core::Error::from_win32())?;
+        attrs.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE as *const _,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID as *const _,
+        )?;
+        Ok(attrs)
+    }
+}
+
+/// 摄像头名称列表（下标与 [`Camera::open`] 的参数一致）。
+pub fn camera_names() -> Vec<String> {
+    use windows::Win32::Media::MediaFoundation::MFEnumDeviceSources;
+    unsafe {
+        mf_init();
+        let Ok(attrs) = video_source_attrs() else { return Vec::new() };
+        let mut devs: *mut Option<windows::Win32::Media::MediaFoundation::IMFActivate> = std::ptr::null_mut();
+        let mut n = 0u32;
+        if MFEnumDeviceSources(&attrs, &mut devs, &mut n).is_err() || devs.is_null() {
+            return Vec::new();
+        }
+        let list = std::slice::from_raw_parts(devs, n as usize);
+        let mut out = Vec::new();
+        for d in list.iter().flatten() {
+            out.push(activate_name(d));
+        }
+        windows::Win32::System::Com::CoTaskMemFree(Some(devs as *const core::ffi::c_void));
+        out
+    }
+}
+
+/// 设备友好名（读不到返回空字符串，由调用方兜底）。
+fn activate_name(activate: &windows::Win32::Media::MediaFoundation::IMFActivate) -> String {
+    use windows::Win32::Media::MediaFoundation::{IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME};
+    use windows::core::Interface;
+    unsafe {
+        // IMFActivate 继承 IMFAttributes，但 windows-rs 只给派生接口生成自己的方法，属性要转成基接口读。
+        let Ok(attrs) = activate.cast::<IMFAttributes>() else { return String::new() };
+        let mut ptr = windows::core::PWSTR::null();
+        let mut len = 0u32;
+        if attrs.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME as *const _, &mut ptr, &mut len).is_err() || ptr.is_null() {
+            return String::new();
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr.0 as *const u16, len as usize)).trim().to_string();
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0 as *const core::ffi::c_void));
+        s
+    }
+}
+
+impl Camera {
+    /// 打开第 `index` 个摄像头（0 = 默认）。失败返回可直接展示给用户的短中文原因。
+    pub fn open(index: usize) -> Result<Self, String> {
+        use windows::core::Interface;
+        use windows::Win32::Media::MediaFoundation::{
+            MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
+            MFVideoFormat_RGB32, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, IMFActivate, IMFAttributes,
+        };
+        mf_init();
+        unsafe {
+            let attrs = video_source_attrs().map_err(|_| "无法初始化摄像头枚举".to_string())?;
+            let mut devs: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut n = 0u32;
+            MFEnumDeviceSources(&attrs, &mut devs, &mut n).map_err(|_| "没有可用的摄像头".to_string())?;
+            if devs.is_null() || n == 0 {
+                return Err("没有可用的摄像头".into());
+            }
+            let list = std::slice::from_raw_parts(devs, n as usize);
+            let Some(Some(activate)) = list.get(index).or_else(|| list.first()).cloned() else {
+                windows::Win32::System::Com::CoTaskMemFree(Some(devs as *const core::ffi::c_void));
+                return Err("没有可用的摄像头".into());
+            };
+            let device = activate_name(&activate);
+            let r = (|| -> windows::core::Result<Camera> {
+                let src = activate.ActivateObject::<windows::Win32::Media::MediaFoundation::IMFMediaSource>()?;
+                // 传一个空的属性集（等价于文档里的 NULL 用法，但 `Param` 只收接口引用）：源读取器走默认行为。
+                let mut attrs0: Option<IMFAttributes> = None;
+                MFCreateAttributes(&mut attrs0, 0)?;
+                let attrs0 = attrs0.ok_or_else(windows::core::Error::from_win32)?;
+                let reader = MFCreateSourceReaderFromMediaSource(&src, &attrs0)?;
+                reader.SetStreamSelection(FIRST_VIDEO_STREAM, true)?;
+                // 要求 RGB32 输出：转换由系统内建解码器完成，省掉自己处理 NV12/YUY2。
+                let ty = MFCreateMediaType()?;
+                let ta: IMFAttributes = ty.cast()?;
+                ta.SetGUID(&MF_MT_MAJOR_TYPE as *const _, &MFMediaType_Video as *const _)?;
+                ta.SetGUID(&MF_MT_SUBTYPE as *const _, &MFVideoFormat_RGB32 as *const _)?;
+                reader.SetCurrentMediaType(FIRST_VIDEO_STREAM, None, &ty)?;
+                let cur = reader.GetCurrentMediaType(FIRST_VIDEO_STREAM)?;
+                let ca: IMFAttributes = cur.cast()?;
+                let size = ca.GetUINT64(&MF_MT_FRAME_SIZE as *const _)?;
+                let (w, h) = ((size >> 32) as u32, (size & 0xffff_ffff) as u32);
+                if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                    return Err(windows::core::Error::from_win32());
+                }
+                Ok(Camera { reader, device, width: w, height: h })
+            })();
+            windows::Win32::System::Com::CoTaskMemFree(Some(devs as *const core::ffi::c_void));
+            r.map_err(|e| format!("摄像头打开失败：{e}"))
+        }
+    }
+
+    /// 设备名（可能为空）。
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// 抓一帧 RGBA。`Ok(None)` = 这次没有画面（超时 / 流结束），调用方可以稍后再试或关掉摄像头。
+    pub fn frame(&mut self) -> Result<Option<crate::presence::Frame>, String> {
+        use windows::core::Interface;
+        use windows::Win32::Media::MediaFoundation::{IMF2DBuffer, IMFSample};
+        unsafe {
+            let mut flags = 0u32;
+            let mut sample: Option<IMFSample> = None;
+            if let Err(e) = self.reader.ReadSample(FIRST_VIDEO_STREAM, 0, None, Some(&mut flags), None, Some(&mut sample)) {
+                return Err(format!("读取画面失败：{e}"));
+            }
+            // MF_SOURCE_READERF_ERROR = 1：流坏了，需要重建 reader。
+            if flags & 1 != 0 {
+                return Err("视频流出错".into());
+            }
+            let Some(sample) = sample else { return Ok(None) };
+            let buffer = sample.ConvertToContiguousBuffer().map_err(|e| format!("无法取到画面缓冲：{e}"))?;
+            let Ok(buf2d) = buffer.clone().cast::<IMF2DBuffer>() else { return Err("画面不是可线性读取的缓冲".into()) };
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            buf2d.Lock2D(&mut ptr, &mut pitch).map_err(|e| format!("锁定画面失败：{e}"))?;
+            let out = copy_rgb32(ptr, pitch, self.width, self.height);
+            let _ = buf2d.Unlock2D();
+            drop(sample);
+            Ok(out.and_then(|rgba| crate::presence::Frame::new(self.width, self.height, rgba)))
+        }
+    }
+}
+
+/// RGB32（内存里是 B G R A）→ RGBA。`pitch` 为负表示位图自下而上，需要倒着取行。
+fn copy_rgb32(src: *const u8, pitch: i32, w: u32, h: u32) -> Option<Vec<u8>> {
+    if src.is_null() || pitch == 0 {
+        return None;
+    }
+    let (pitch, bottom_up) = (pitch.unsigned_abs() as usize, pitch < 0);
+    if pitch / 4 < w as usize {
+        return None;
+    }
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        let row = if bottom_up { h as usize - 1 - y } else { y };
+        let s = unsafe { std::slice::from_raw_parts(src.add(row * pitch), w as usize * 4) };
+        let d = &mut out[y * w as usize * 4..(y + 1) * w as usize * 4];
+        for (dst, px) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
+            dst[3] = 255;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +770,42 @@ mod tests {
         assert!(processes_named(&file).iter().any(|(pid, path)| *pid == std::process::id() && path.eq_ignore_ascii_case(&p)));
         assert!(fixed_drives().iter().any(|d| p.to_ascii_uppercase().starts_with(&d.to_ascii_uppercase())));
         assert_eq!(decode_oem(b"abc"), "abc");
+    }
+
+    /// RGB32 → RGBA：通道交换、自下而上的位图要翻回来、行距不足时放弃。
+    #[test]
+    fn rgb32_frame_conversion() {
+        // 2x1 帧：像素 (B,G,R,A) = (40,160,200,0) → RGBA (200,160,40,255)
+        let src: Vec<u8> = vec![40, 160, 200, 0, 10, 20, 30, 255];
+        let out = copy_rgb32(src.as_ptr(), 8, 2, 1).unwrap();
+        assert_eq!(out, vec![200, 160, 40, 255, 30, 20, 10, 255]);
+        // 负行距 = 自下而上：两行要换过来
+        let src2: Vec<u8> = vec![0, 0, 0, 0, 255, 255, 255, 255];
+        let out2 = copy_rgb32(src2.as_ptr(), -4, 1, 2).unwrap();
+        assert_eq!(out2, vec![255, 255, 255, 255, 0, 0, 0, 255]);
+        // 行距比宽度还小 / 空指针 → None
+        assert!(copy_rgb32(src.as_ptr(), 4, 2, 1).is_none());
+        assert!(copy_rgb32(std::ptr::null(), 8, 2, 1).is_none());
+        assert!(copy_rgb32(src.as_ptr(), 0, 2, 1).is_none());
+    }
+
+    /// 真机上应能列出摄像头；CI / 无摄像头时返回空表而不崩溃。
+    #[test]
+    fn camera_enumeration_never_panics() {
+        let names = camera_names();
+        log::info!("cameras: {names:?}");
+        assert!(names.iter().all(|n| !n.contains('\u{0}')));
+        if names.is_empty() {
+            return;
+        }
+        match Camera::open(0) {
+            Ok(mut c) => match c.frame() {
+                Ok(Some(f)) => assert_eq!(f.rgba.len(), (f.width as usize) * (f.height as usize) * 4),
+                Ok(None) => {}
+                Err(e) => log::info!("camera frame: {e}"),
+            },
+            Err(e) => log::info!("camera open: {e}"),
+        }
     }
 
     #[test]

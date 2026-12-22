@@ -1,0 +1,113 @@
+# 功能二设计：健康提醒（软提醒，形式与位置完全可自定义）
+
+目标版本：`v2.0.2`（只递增第三段版本号；发布沿用 `.github/workflows/release.yml` 打 tag 的机制，
+NSIS `installMode: currentUser` + 同一 `identifier` + 不改数据库结构 → 覆盖安装旧版、数据全保留）。
+
+前提：功能一（摄像头在座检测）已在 `v2.0.1` 发布，`tai-core::presence` 提供 `Live::snap()` / `observe()`，
+`session.rs` 已有 `presence_absent` 旁路。提醒要用到"人到底在不在"，所以必须复用功能一的结论。
+
+## 1. 原则（硬性）
+
+1. **软提醒**：默认绝不抢焦点、不阻塞输入、不挡住工作区；只有用户显式选择「遮罩」形式时才允许覆盖屏幕，
+   并且必须自动淡出（可配时长），任何时候 Esc / 点一下即可关掉。
+2. **形式、位置、声音全部可自定义**，而且每一类提醒都能单独覆盖全局默认值。
+3. **不改变原有统计口径**：提醒只是"读"跟踪结果，不写库（除了提醒自身的计数，见 §5）。
+4. **安静条件优先**：离座 / 锁屏 / 暂停记录 / 全屏应用（游戏、演示）期间一律不打扰，可配置。
+5. 不新增 Cargo / npm 依赖（沙箱里编译不了，CI 的 `Cargo.lock` 会漂移）。系统通知走 `Shell_NotifyIcon` 的
+   balloon（`Win32_UI_Shell` 已启用），其余形式全在 WebView 里画。
+
+## 2. 提醒种类
+
+| id | 名称 | 触发（默认） | 文案里的变量 |
+| --- | --- | --- | --- |
+| `sedentary` | 久坐不动 | 连续使用满 45 分钟（期间没有离座过 5 分钟以上） | `{min}` 已连续多久 |
+| `stand` | 起身走走 | 连续使用满 90 分钟，且当天累计站立次数为 0 时提前提醒 | `{min}` |
+| `eyes` | 远眺 20-20-20 | 连续使用满 20 分钟 | `{min}` |
+| `typing` | 连续打字（腱鞘炎） | 连续按键不中断满 25 分钟（允许 30 秒空隙） | `{min}` |
+| `appdrift` | 同一应用待太久（专注度涣散） | 同一应用连续满 60 分钟，或 15 分钟内切换 > 20 次（涣散） | `{app}` `{min}` |
+| `backfromaway` | 回来时播报离开多久 | 从 Away/Locked 回到使用的第一个 tick | `{away}` 离开了多久 |
+| `water` | 喝水 | 每 2 小时（可选，默认关） | — |
+| `late` | 夜深了 | 本地时间过 23:30 且仍在使用（默认关） | — |
+
+`typing` 需要键盘节奏：`win.rs` 已有低级键盘钩子（`install_hooks` / `HookBus`，用于统计），
+在它上面加两个原子计数（最近一次按键时刻、本段按键总数）即可，不额外开钩子。
+
+## 3. 呈现形式（`form`）
+
+| 值 | 外观 | 焦点 | 说明 |
+| --- | --- | --- | --- |
+| `banner` | 屏幕角落的一条圆角横幅，几秒后自动收起 | 不抢 | 最像系统通知，但完全自绘，位置/尺寸/配色可控 |
+| `card` | 置顶小卡片，带图标 + 文案 + 「我知道了 / 10 分钟后再说」 | 不抢 | 常驻直到用户处理或超时 |
+| `sheet` | 半透明遮罩（整屏或选定区域），文案居中 | 可选抢焦点 | 唯一"强行看到"的形式，默认 8 秒自动淡出 |
+| `os` | Windows 托盘气泡（`Shell_NotifyIcon` NIF_INFO） | 不抢 | 走系统通知中心；失败自动退回 `banner` |
+
+同一套 `ReminderWindow` 前端页面渲染三种（`banner`/`card`/`sheet`），差异只在窗口样式与 CSS。
+
+## 4. 位置与外观参数（全局默认 + 每条覆盖）
+
+```jsonc
+"Reminders": {
+  "IsEnabled": true,
+  "Default": {                       // 全局默认呈现
+    "Form": "banner",                // banner | card | sheet | os
+    "Anchor": "bottom-right",        // 九宫格：top-left … bottom-right | mouse（跟随鼠标）| custom
+    "MarginX": 24, "MarginY": 24,    // Anchor=custom 时是绝对坐标（左上角，像素）
+    "Width": 340, "Height": 0,       // 0 = 按内容自适应
+    "Seconds": 8,                    // 自动消失时间（sheet 也用它淡出）
+    "Opacity": 0.96,                 // 0.5–1
+    "Sound": "none",                 // none | chime | soft | custom（custom 用 SoundFile）
+    "SoundFile": "",                 // 绝对路径，支持 wav/mp3/ogg
+    "Bell": true,                    // 响铃总开关（关了则 Sound 无效）
+    "AlwaysOnTop": true,
+    "ShowProgress": true             // 卡片右下角显示"还剩几秒"
+  },
+  "Quiet": { "WhenAway": true, "WhenLocked": true, "WhenPaused": true, "WhenFullscreen": true, "DoNotDisturb": [] },
+  "Rules": { "sedentary": { "IsEnabled": true, "Minutes": 45, "Form": "card", "…" : "只覆盖想改的字段" } }
+}
+```
+
+Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一套路：1.x 读到未知节直接忽略，
+2.0.2 读到没有这一节的旧配置补默认值 → 覆盖安装不炸。
+
+## 5. 内核结构（`tai-core::reminders`）
+
+- `Rules::tick(&mut self, obs: &Observation, presence: &Snap, now) -> Vec<Fired>`：纯状态机，
+  每秒由跟踪线程调用（和 `session::Engine` 同一个 tick 入口），只依赖注入的时间，方便单测。
+- `Fired { id, title, body, at, level }` → 写进 `Shared::reminders: Mutex<VecDeque<Fired>>`（容量 8，满了丢最旧），
+  同时 `on_reminder` 回调通知外壳（与 `on_status` 同一模式）。
+- 外壳命令：`reminders_poll()`（前端窗口取件，取走即出队）、`reminders_preview(form)`（设置页试显示）、
+  `reminders_log()`（今天已经提醒过什么，设置页底部显示，不写库）。
+- 前端：第二个 `WebviewWindow`（label `reminder`，`url = #/reminder`），`transparent + decorations(false) +
+  skip_taskbar(true) + always_on_top + focus(false)`；窗口位置/尺寸由外壳按 `Anchor` 算，支持 `mouse` 跟随。
+  主窗口只负责轮询到 pending 之后调用 `reminders_poll()` 并把内容 emit 给 `reminder` 窗口。
+  这样即使主窗口被隐藏，提醒照样出现。
+
+## 6. 设置页
+
+`设置 › 健康提醒`（新分区，带搜索关键词 久坐/站立/打字/眼睛/喝水/提醒/闹钟）：
+
+- 总开关 + 「先试一下」下拉（四种形式各点一次，立刻在屏幕上看到效果，5 秒后自动消失）。
+- 每条规则一行：开关、阈值（分钟）、"单独样式…"（打开与该规则绑定的样式面板）。
+- 样式面板：形式、锚点（九宫格可视化 + 跟随鼠标 + 自由拖拽）、尺寸、透明度、时长、声音（试听按钮）、置顶。
+- 安静条件与勿扰时段（HH:MM–HH:MM，可多条）。
+
+拖拽定位：在设置页里放一个"屏幕预览"矩形，拖动小框即时改 `Anchor=custom` + `MarginX/Y`，
+同时调用 `reminders_preview` 在真机上试显示。
+
+## 7. 待确认
+
+1. 「通知」是否必须是系统通知中心那种（`form=os`）？我会做成 best-effort：托盘气泡失败就退回横幅。
+2. 遮罩是否需要"必须点确认才能继续工作"的硬模式？（默认不做硬模式，符合"软提醒"）
+3. `backfromaway` 的文案：只显示"你离开了 23 分钟"，还是同时给一句起身/喝水建议？
+
+## 8. 与功能三（cron 闹钟）复用
+
+功能三要的「到期前 1 分钟置顶倒计时」正好是同一套 `reminder` 窗口的第三种用法：一个常驻（不自动淡出）、
+显示倒计时数字、可拖动定位的 `card`。所以提醒窗口的外壳层（建窗、定位、透明、置顶、免抢焦点）先在本功能里建好，
+`v2.0.3` 的闹钟只加自己的调度（cron 解析 + 到点行为：自动关闭 / 只能手动关闭）与样式覆盖，不动窗口层。
+按用户要求，闹钟与 Tai 的健康统计逻辑互不相干：独立配置节 `Alarm`，独立命令，不进 `reminders` 状态机。
+
+## 9. 发布
+
+代码合并进 PR #1 → `node rust/scripts/set-version.mjs 2.0.2` → 打 `v2.0.2` → Release 工作流自动出
+`Tai_2.0.2_x64-setup.exe` + `Tai_2.0.2_x64_portable.zip` 草稿 release（同 v2.0.1 的流程，已验证可用）。
