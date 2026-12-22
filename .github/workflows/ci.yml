@@ -57,10 +57,36 @@ jobs:
         working-directory: rust/app
         run: npx vite build
 
+      # Errors are also raised as check annotations, so a failure is readable through the API even when the
+      # runner log is not (some tokens cannot download Actions logs).
       - name: Test tai-core
         working-directory: rust
-        run: cargo test -p tai-core
+        shell: pwsh
+        env:
+          TEST_LOG: ${{ runner.temp }}\cargo-test.log
+        run: |
+          $env:CARGO_TERM_COLOR = 'never'
+          cargo test -p tai-core 2>&1 | Tee-Object -FilePath $env:TEST_LOG
+          if ($LASTEXITCODE -ne 0) {
+            $lines = Get-Content $env:TEST_LOG | Select-String -Pattern '^(error(\[|:)|\s+-->|\s+\||failures:|assertion|test .* FAILED|note:)' |
+              Select-Object -First 80 | ForEach-Object { $_.Line.Trim() }
+            if (-not $lines) { $lines = Get-Content $env:TEST_LOG -Tail 60 }
+            Write-Host "::error::cargo test failed:%0A$((($lines | Select-Object -First 80) -join '%0A'))"
+            exit 1
+          }
 
       - name: Clippy
         working-directory: rust
-        run: cargo clippy --workspace
+        shell: pwsh
+        env:
+          CLIPPY_LOG: ${{ runner.temp }}\cargo-clippy.log
+        run: |
+          $env:CARGO_TERM_COLOR = 'never'
+          cargo clippy --workspace 2>&1 | Tee-Object -FilePath $env:CLIPPY_LOG
+          if ($LASTEXITCODE -ne 0) {
+            $lines = Get-Content $env:CLIPPY_LOG | Select-String -Pattern '^(error(\[|:)|\s+-->|\s+\||note:)' |
+              Select-Object -First 80 | ForEach-Object { $_.Line.Trim() }
+            if (-not $lines) { $lines = Get-Content $env:CLIPPY_LOG -Tail 60 }
+            Write-Host "::error::clippy failed:%0A$((($lines | Select-Object -First 80) -join '%0A'))"
+            exit 1
+          }
