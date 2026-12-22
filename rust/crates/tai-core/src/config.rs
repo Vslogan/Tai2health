@@ -671,6 +671,7 @@ impl Config {
         flag("save window size", og.is_save_window_size, ng.is_save_window_size);
         flag("presence watch", old.presence.is_enabled, self.presence.is_enabled);
         flag("reminders", old.reminders.is_enabled, self.reminders.is_enabled);
+        flag("alarm", old.alarm.is_enabled, self.alarm.is_enabled);
         if old.reminders.rules != self.reminders.rules {
             let on = |r: &Rules| Rules::IDS.iter().filter(|id| r.get(id).is_some_and(|x| x.is_enabled)).count();
             out.push(format!("reminder rules {} -> {} on", on(&old.reminders.rules), on(&self.reminders.rules)));
@@ -681,10 +682,6 @@ impl Config {
         if old.reminders.quiet.dnd != self.reminders.quiet.dnd {
             out.push(format!("do-not-disturb {} -> {} windows", old.reminders.quiet.dnd.len(), self.reminders.quiet.dnd.len()));
         }
-        flag("alarm", old.alarm.is_enabled, self.alarm.is_enabled);
-        if old.alarm.items != self.alarm.items {
-            out.push(format!("alarms {} -> {} entries", old.alarm.items.len(), self.alarm.items.len()));
-        }
         let mut list = |name: &str, a: &[String], b: &[String]| {
             if a != b {
                 out.push(format!("{name} {} -> {} entries", a.len(), b.len()));
@@ -693,6 +690,9 @@ impl Config {
         list("ignored apps", &ob.ignore_process_list, &nb.ignore_process_list);
         list("ignored urls", &ob.ignore_url_list, &nb.ignore_url_list);
         list("whitelist entries", &ob.process_white_list, &nb.process_white_list);
+        if old.alarm.items != self.alarm.items {
+            out.push(format!("alarms {} -> {} entries", old.alarm.items.len(), self.alarm.items.len()));
+        }
         if old.links != self.links {
             let active = |c: &Config| c.links.iter().filter(|l| l.process_list.len() >= 2).count();
             out.push(format!("links {} ({} active) -> {} ({} active)", old.links.len(), active(old), self.links.len(), active(self)));
