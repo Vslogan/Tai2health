@@ -109,7 +109,7 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
 
 ## 9. 发布
 
-代码合并进 PR #1 → `node rust/scripts/set-version.mjs 2.0.2` → 打 `v2.0.2` → Release 工作流自动出
+代码合并进 PR #2（功能二与功能三一起走，所以版本号直接取 2.0.3）→ `node rust/scripts/set-version.mjs 2.0.3` → 打 `v2.0.3` → Release 工作流自动出
 `Tai_2.0.2_x64-setup.exe` + `Tai_2.0.2_x64_portable.zip` 草稿 release（同 v2.0.1 的流程，已验证可用）。
 
 ## 10. 实际实现（v2.0.2 落地的样子，与设计不同的地方）
@@ -126,8 +126,9 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
   capabilities 的 `windows` 里必须有 `reminder`，否则页面没有 IPC 权限。
 - **卡片也不抢焦点**：只有遮罩 `set_focus()`。横幅和卡片建好后统一 `SetWindowLongPtrW(GWL_EXSTYLE, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)`
   + `ShowWindow(SW_SHOWNOACTIVATE)`，正在打字的手不会被打断（点按钮照样有效，第一次点击即生效：`accept_first_mouse`）。
-- **`hard` 只在 `sheet` 上有意义**，并且 `Esc` / 「知道了」永远能关掉——硬模式是「必须回应」，不是「必须受苦」，
-  这条后门留着，避免用户把自己锁在提醒外面。
+- **`hard` 只在 `sheet` 上有意义**：开着它时 ✕ 被藏起来、`set_closable(false)`、`Esc` / `Enter` 一律不关——
+  硬模式就是「必须回应」。但「知道了」按钮永远画在面板上，所以不存在关不掉的东西；真出意外（webview 挂了），
+  托盘的收起项与「安静 10 分钟」照样能把窗口清掉。
 - **系统通知的宿主图标**：`Balloon::register` 用固定 GUID 注册一个隐藏托盘图标（`NIF_GUID | NIF_TIP`），进程内复用；
   注册或 `NIM_MODIFY` 被拒（用户关了通知、组策略禁了）就退回横幅，不额外提示。
 - **「稍后」固定 10 分钟**（弹层上的按钮），托盘另有一项「安静 10 分钟」= `Engine::hush_all`，把所有规则一起静音。
@@ -154,12 +155,16 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
   `hush(idx, now)` = 「安静到下次」，把这一次连同提示音一起跳过（下一次 occurrence 之后自动恢复）；
   保存配置时 `forget()` 作废缓存时刻，所以改 cron / 增删条目不会出现「按旧时刻补响」。
 - **不补响**：应用没开着、或总开关关着的时候过点，就让它过去——闹钟弹一条「你错过了 X 小时前的 Y」毫无意义。
+- **同一分钟多条一起到点会合并成一条弹层**（「交表 等 2 条闹钟」，正文把所有名字都列出来，`ids` 带回全部下标，
+  点一次「知道了」把它们一起确认掉）。不合并的话第二条会把第一条顶掉，用户只听见两声响、看见一张卡。
+- **`alarm_close(ids, hush)` 收的是下标数组**：卡片只有一个，合并弹层有多个。`hush = true` 是「安静到下次」，
+  对每一条都调 `Engine::hush`（本次到点连提示音一起跳过）。
 - **外壳每秒推一次**（在提醒工作线程里，跟窗口轮询同一个循环），所以不需要额外的线程与定时器；
   倒计时的数字由前端本地走秒，Rust 只在挂卡片时给一次真值，看起来才顺。
 - **弹层用一个 `Popup{payload, style, kind}` 入口**（`Msg::Popup`）：健康提醒填 `kind = "reminder"`，闹钟填 `"alarm"`。
   `kind` 存在的意义是闹钟的 `Clear` 不能顺手把刚弹出来的健康横幅收掉，反之亦然。
-- **必须手动关的那条不留键盘后门**（`Esc` / `Enter` 都不关），但按钮永远在，窗口也不会 `set_closable(false)`——
-  闹钟不是惩罚。`Style.Form = os` 对手动条目自动退回 `card`，因为系统通知会自动消失，与「必须点掉」矛盾。
+- **必须手动关的那条不留键盘后门**（`Esc` / `Enter` 都不关，✕ 也不画，`set_closable(false)`），只剩「知道了」一个出口——
+  闹钟的意义就在于必须回应。`Style.Form = os` 对手动条目自动退回 `card`，因为系统通知会被系统自己收掉，与「必须点掉」矛盾。
 - **新命令**：`alarm_status()`（每条的下一次时刻 + 说明）、`alarm_hint(cron)`（输入框旁边的即时校验）、
   `alarm_close(idx, hush)`、`alarm_preview(idx)`（设置页「试一下」，不动任何排程）。
 - **入口**：`设置 › 定时闹钟`（新分区，搜索关键词 闹钟/cron/定时/倒计时/交表/每小时）。

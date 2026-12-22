@@ -336,62 +336,40 @@ impl Worker {
         }
         let t = now();
         let evs = self.alarms.lock().tick(&items, on, t);
+        // 一个 tick 里最多只会出现一类事件（core 里 `rang` 挡着），但同一分钟可能有多条一起到点：
+        // 合并成一条弹层，否则第二条会把第一条顶掉，用户只听见两声响、看见一张卡。
+        let mut rings: Vec<(usize, &AlarmItem)> = Vec::new();
+        let mut due = t;
         for e in evs {
             match e {
-                alarms::Event::Show { idx, due } => {
-                    if let Some(it) = items.get(idx) {
-                        let secs = (due - t).num_seconds().max(0);
-                        let payload = json!({
-                            "kind": "alarm",
-                            "id": format!("alarm-card-{idx}"),
-                            "idx": idx,
-                            "title": it.label(),
-                            "body": format!("{} 到点", due.format("%H:%M")),
-                            "level": "info",
-                            "at": t.format("%H:%M").to_string(),
-                            "form": card_style.form,
-                            "opacity": card_style.opacity,
-                            "seconds": 0,
-                            "progress": false,
-                            "ackOnly": false,
-                            "sticky": true,
-                            "countdown": alarms::countdown_text(secs),
-                            "hint": alarms_hint(it),
-                        });
-                        self.present(Popup { payload, style: card_style.clone(), kind: "alarm" });
-                    }
+                alarms::Event::Show { idx, due: d } => {
+                    let Some(it) = items.get(idx) else { continue };
+                    due = d;
+                    let secs = (d - t).num_seconds().max(0);
+                    let payload = json!({
+                        "kind": "alarm",
+                        "id": format!("alarm-card-{idx}"),
+                        "idx": idx,
+                        "ids": vec![idx],
+                        "title": it.label(),
+                        "body": format!("{} 到点", d.format("%H:%M")),
+                        "level": "info",
+                        "at": t.format("%H:%M").to_string(),
+                        "form": card_style.form,
+                        "opacity": card_style.opacity,
+                        "seconds": 0,
+                        "progress": false,
+                        "ackOnly": false,
+                        "sticky": true,
+                        "countdown": alarms::countdown_text(secs),
+                        "hint": alarms_hint(it),
+                    });
+                    self.present(Popup { payload, style: card_style.clone(), kind: "alarm" });
                 }
-                alarms::Event::Ring { idx, due } => {
+                alarms::Event::Ring { idx, due: d } => {
                     if let Some(it) = items.get(idx) {
-                        let manual = it.is_manual();
-                        let mut st = ring_style.clone();
-                        if st.form == "os" {
-                            // 闹钟的「系统通知」和硬遮罩是两回事：手动模式要留在屏幕上，退回卡片。
-                            st.form = "card".into();
-                        }
-                        let body = if manual {
-                            format!("{} 到点了（原定 {}）。不点「知道了」我不会走。", it.label(), due.format("%H:%M"))
-                        } else {
-                            format!("{} 到点了（原定 {}）。", it.label(), due.format("%H:%M"))
-                        };
-                        let payload = json!({
-                            "kind": "alarm",
-                            "id": format!("alarm-{idx}"),
-                            "idx": idx,
-                            "title": it.label(),
-                            "body": body,
-                            "level": "warn",
-                            "at": t.format("%H:%M").to_string(),
-                            "form": st.form,
-                            "opacity": st.opacity,
-                            "seconds": if manual { 0 } else { st.seconds },
-                            "progress": st.show_progress && !manual,
-                            "ackOnly": manual,
-                            "sticky": manual || st.seconds <= 0,
-                            "countdown": null,
-                            "hint": alarms_hint(it),
-                        });
-                        self.present(Popup { payload, style: st, kind: "alarm" });
+                        rings.push((idx, it));
+                        due = d;
                     }
                 }
                 alarms::Event::Clear => {
@@ -401,6 +379,46 @@ impl Worker {
                 }
             }
         }
+        if rings.is_empty() {
+            return;
+        }
+        let manual = rings.iter().any(|(_, it)| it.is_manual());
+        let mut st = ring_style.clone();
+        if st.form == "os" {
+            // 闹钟的「系统通知」和硬遮罩是两回事：必须点掉的东西不能交给会自动消失的通知。
+            st.form = "card".into();
+        }
+        let names: Vec<String> = rings.iter().map(|(_, it)| it.label()).collect();
+        let title = if names.len() == 1 {
+            names[0].clone()
+        } else {
+            format!("{} 等 {} 条闹钟", names[0], names.len())
+        };
+        let mut body = format!("{} 到点了（原定 {}）。", names.join("、"), due.format("%H:%M"));
+        if manual {
+            let n = rings.iter().filter(|(_, it)| it.is_manual()).count();
+            body.push_str(&format!("其中 {n} 条不点「知道了」不会走。"));
+        }
+        let payload = json!({
+            "kind": "alarm",
+            "id": format!("alarm-{}", due.format("%H%M")),
+            // 合并弹层：一次「知道了」要把这些条目都算作已确认
+            "idx": rings[0].0,
+            "ids": rings.iter().map(|(i, _)| *i).collect::<Vec<usize>>(),
+            "title": title,
+            "body": body,
+            "level": if manual { "alert" } else { "warn" },
+            "at": t.format("%H:%M").to_string(),
+            "form": st.form,
+            "opacity": st.opacity,
+            "seconds": if manual { 0 } else { st.seconds },
+            "progress": st.show_progress && !manual,
+            "ackOnly": manual,
+            "sticky": manual || st.seconds <= 0,
+            "countdown": null,
+            "hint": rings.iter().map(|(_, it)| alarms_hint(it)).collect::<Vec<_>>().join(" · "),
+        });
+        self.present(Popup { payload, style: st, kind: "alarm" });
     }
 
     /// 拿到提醒窗口，没有就建一个（先隐藏，定位好了再显示，免得跳一下）。
@@ -698,14 +716,16 @@ pub fn alarm_hint(cron: String) -> String {
 
 /// 「关闭这张卡片」：`hush = true` 时连本次到点一起静音（安静到下次）。
 #[tauri::command]
-pub fn alarm_close(st: tauri::State<AppState>, idx: usize, hush: bool) {
+pub fn alarm_close(st: tauri::State<AppState>, ids: Vec<usize>, hush: bool) {
     let t = now();
     {
         let mut e = st.alarms.lock();
-        if hush {
-            e.hush(idx, t);
-        } else {
-            e.dismiss(idx);
+        for idx in ids {
+            if hush {
+                e.hush(idx, t);
+            } else {
+                e.dismiss(idx);
+            }
         }
     }
     if let Some(h) = st.reminders.lock().clone() {
@@ -732,6 +752,7 @@ pub fn alarm_preview(st: tauri::State<AppState>, idx: usize) -> bool {
         "kind": "alarm",
         "id": format!("alarm-{idx}"),
         "idx": idx,
+        "ids": vec![idx],
         "title": it.label(),
         "body": format!("这是预览：真的到点时会说「{} 到点了」。", due.format("%H:%M")),
         "level": "warn",

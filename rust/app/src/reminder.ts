@@ -11,6 +11,8 @@ interface Payload {
   id: string;
   /** 闹钟条目下标（kind=alarm 时有值，健康提醒为 null）。 */
   idx: number | null;
+  /** 同一分钟多条一起到点时是合并弹层：一次确认要把这些都算掉。 */
+  ids?: number[] | null;
   title: string;
   body: string;
   /** info / warn / alert：只影响左边那条色带。 */
@@ -60,9 +62,9 @@ function act(kind: "ack" | "later") {
   clear();
   if (!p) return;
   if (p.kind === "alarm") {
-    const idx = p.idx ?? 0;
     // 倒计时卡片上的「知道了」= 只收卡片（到点照样响）；「安静到下次」= 本次一起静音。
-    invoke("alarm_close", { idx, hush: kind === "later" }).catch(() => undefined);
+    const ids = p.ids?.length ? p.ids : p.idx == null ? [] : [p.idx];
+    invoke("alarm_close", { ids, hush: kind === "later" }).catch(() => undefined);
     return;
   }
   invoke(kind === "ack" ? "reminder_ack" : "reminder_snooze", kind === "ack" ? { id: p.id } : { id: p.id, mins: LATER_MINS }).catch(
