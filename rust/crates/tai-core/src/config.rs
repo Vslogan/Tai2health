@@ -216,6 +216,279 @@ impl Presence {
     }
 }
 
+/// 一条提醒长什么样（全局默认，或某条规则单独覆盖）。所有字段都能改，见 `docs/reminders-plan.md`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Style {
+    /// `banner`（角落横幅，不抢焦点）/ `card`（置顶小卡片，可点按钮）/ `sheet`（遮罩）/ `os`（系统通知，失败退回横幅）。
+    pub form: String,
+    /// `top-left` `top` `top-right` `left` `center` `right` `bottom-left` `bottom` `bottom-right` `mouse` `custom`。
+    pub anchor: String,
+    /// 距屏幕工作区边缘的像素（`custom` 时是左上角坐标）。
+    pub margin_x: i32,
+    pub margin_y: i32,
+    /// 弹层宽高，0 = 由内容自己决定。
+    pub width: i32,
+    pub height: i32,
+    /// 自动消失秒数（0 = 不自动消失，只能点掉）。
+    pub seconds: i32,
+    /// 背景不透明度（0.35..=1）。
+    pub opacity: f64,
+    /// 是否响铃（关了则 `Sound` 无效）。
+    pub bell: bool,
+    /// `none` / `chime` / `soft` / `custom`（用 `SoundFile`）。
+    pub sound: String,
+    /// 自定义音频的绝对路径（wav / mp3 / ogg）。
+    pub sound_file: String,
+    pub always_on_top: bool,
+    /// 卡片上显示"还剩几秒"的进度条。
+    pub show_progress: bool,
+    /// 遮罩硬模式：抢焦点、不自动消失、必须点确认（只有 `sheet` 有意义）。
+    pub hard: bool,
+}
+
+pub const FORMS: &[&str] = &["banner", "card", "sheet", "os"];
+pub const ANCHORS: &[&str] = &[
+    "top-left",
+    "top",
+    "top-right",
+    "left",
+    "center",
+    "right",
+    "bottom-left",
+    "bottom",
+    "bottom-right",
+    "mouse",
+    "custom",
+];
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            form: "banner".into(),
+            anchor: "bottom-right".into(),
+            margin_x: 24,
+            margin_y: 24,
+            width: 0,
+            height: 0,
+            seconds: 10,
+            opacity: 0.96,
+            bell: true,
+            sound: "chime".into(),
+            sound_file: String::new(),
+            always_on_top: true,
+            show_progress: true,
+            hard: false,
+        }
+    }
+}
+
+impl Style {
+    /// 认不出的值退回默认，避免手改配置把弹层画到屏幕外。
+    pub fn normalized(&self) -> Style {
+        let mut s = self.clone();
+        if !FORMS.contains(&s.form.as_str()) {
+            s.form = Style::default().form;
+        }
+        if !ANCHORS.contains(&s.anchor.as_str()) {
+            s.anchor = "bottom-right".into();
+        }
+        if !matches!(s.sound.as_str(), "none" | "chime" | "soft" | "custom") {
+            s.sound = "chime".into();
+        }
+        s.opacity = s.opacity.clamp(0.35, 1.0);
+        s.seconds = s.seconds.clamp(0, 3600);
+        s.margin_x = s.margin_x.clamp(-4096, 4096);
+        s.margin_y = s.margin_y.clamp(-4096, 4096);
+        s.width = s.width.clamp(0, 2048);
+        s.height = s.height.clamp(0, 2048);
+        if s.form == "sheet" {
+            // 遮罩本来就是铺满整屏，锚点只有一个意义：内容居中。
+            s.anchor = "center".into();
+        } else if s.hard {
+            s.hard = false;
+        }
+        s
+    }
+}
+
+/// 一条规则的开关与阈值。字段的含义随规则不同（见 `reminders.rs` 的注释）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Rule {
+    pub is_enabled: bool,
+    /// 主阈值，单位分钟（`late` 例外：从 0 点起的小时数 × 60，即当天几点开始管）。
+    pub minutes: i32,
+    /// 允许的最大间断（分钟）：中间离开超过它就重新计时。
+    pub gap_minutes: i32,
+    /// 触发之后多久允许再次触发（分钟），0 = 用主阈值。
+    pub every_minutes: i32,
+    /// 单独样式；`None` = 跟随全局默认。
+    pub style: Option<Style>,
+}
+
+impl Default for Rule {
+    fn default() -> Self {
+        Rule::off(45, 5)
+    }
+}
+
+impl Rule {
+    fn on(minutes: i32, gap: i32) -> Self {
+        Self { is_enabled: true, minutes, gap_minutes: gap, every_minutes: 0, style: None }
+    }
+    fn off(minutes: i32, gap: i32) -> Self {
+        Self { is_enabled: false, minutes, gap_minutes: gap, every_minutes: 0, style: None }
+    }
+
+    /// 再次触发的最小间隔（秒）。
+    pub fn cooldown_secs(&self) -> i64 {
+        (if self.every_minutes > 0 { self.every_minutes } else { self.minutes.max(1) }).max(1) as i64 * 60
+    }
+
+    pub fn gap_secs(&self) -> i64 {
+        self.gap_minutes.max(1) as i64 * 60
+    }
+}
+
+/// 八条健康规则（`Reminders.Rules`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Rules {
+    /// 久坐：连续使用满 `Minutes` 分钟。
+    pub sedentary: Rule,
+    /// 起身走走：连续使用满 `Minutes` 分钟（比久坐更久）。
+    pub stand: Rule,
+    /// 远眺（20-20-20）：每满 `Minutes` 分钟。
+    pub eyes: Rule,
+    /// 连续打字（腱鞘炎）：不间断敲满 `Minutes` 分钟（间断 > `GapMinutes` 重新计）。
+    pub typing: Rule,
+    /// 同一应用待太久 / 来回乱切（专注度涣散）。
+    pub appdrift: Rule,
+    /// 回来时播报离开了多久。
+    pub back: Rule,
+    /// 喝水。
+    pub water: Rule,
+    /// 夜深了（`Minutes` = 从 0 点起多少分钟开始管，默认 1410 = 23:30）。
+    pub late: Rule,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            sedentary: Rule::on(45, 5),
+            stand: Rule::off(90, 5),
+            eyes: Rule::off(20, 5),
+            typing: Rule::on(25, 1),
+            appdrift: Rule::on(60, 5),
+            back: Rule::on(1, 5),
+            water: Rule::off(120, 10),
+            late: Rule::off(1410, 60),
+        }
+    }
+}
+
+impl Rules {
+    pub const IDS: [&'static str; 8] = ["sedentary", "stand", "eyes", "typing", "appdrift", "back", "water", "late"];
+
+    pub fn get(&self, id: &str) -> Option<&Rule> {
+        Some(match id {
+            "sedentary" => &self.sedentary,
+            "stand" => &self.stand,
+            "eyes" => &self.eyes,
+            "typing" => &self.typing,
+            "appdrift" => &self.appdrift,
+            "back" => &self.back,
+            "water" => &self.water,
+            "late" => &self.late,
+            _ => None,
+        })
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Rule> {
+        Some(match id {
+            "sedentary" => &mut self.sedentary,
+            "stand" => &mut self.stand,
+            "eyes" => &mut self.eyes,
+            "typing" => &mut self.typing,
+            "appdrift" => &mut self.appdrift,
+            "back" => &mut self.back,
+            "water" => &mut self.water,
+            "late" => &mut self.late,
+            _ => None,
+        })
+    }
+
+    pub fn enabled(&self) -> usize {
+        Self::IDS.iter().filter(|id| self.get(id).is_some_and(|r| r.is_enabled)).count()
+    }
+}
+
+/// 什么时候别打扰人。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Quiet {
+    /// 已判离座期间（含摄像头确认的无人）。
+    pub when_away: bool,
+    pub when_locked: bool,
+    pub when_paused: bool,
+    /// 勿扰时段，`"23:00-07:00"` 形式，可多条，支持跨零点。
+    pub dnd: Vec<String>,
+}
+
+impl Default for Quiet {
+    fn default() -> Self {
+        Self { when_away: true, when_locked: true, when_paused: true, dnd: vec![] }
+    }
+}
+
+/// 健康提醒（`Data/AppConfig.json` 的 `Reminders` 节，2.0.2 新增；1.x 忽略未知键）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Reminders {
+    pub is_enabled: bool,
+    pub style: Style,
+    pub quiet: Quiet,
+    pub rules: Rules,
+}
+
+impl Default for Reminders {
+    fn default() -> Self {
+        Self { is_enabled: true, style: Style::default(), quiet: Quiet::default(), rules: Rules::default() }
+    }
+}
+
+impl Reminders {
+    /// 某条规则最终用的样式（自带覆盖或全局默认），已归一化。
+    pub fn style_for(&self, id: &str) -> Style {
+        self.rules.get(id).and_then(|r| r.style.clone()).unwrap_or_else(|| self.style.clone()).normalized()
+    }
+
+    /// `"HH:MM-HH:MM"` 里有一段时间正覆盖 `mins`（从 0 点起的分钟）吗？跨零点的写法按两端处理。
+    pub fn in_dnd(&self, mins: i32) -> bool {
+        self.quiet.dnd.iter().any(|spec| {
+            let mut it = spec.splitn(2, '-');
+            let (Some(a), Some(b)) = (it.next().and_then(parse_hhmm), it.next().and_then(parse_hhmm)) else { return false };
+            if a <= b {
+                mins >= a && mins < b
+            } else {
+                mins >= a || mins < b
+            }
+        })
+    }
+}
+
+fn parse_hhmm(v: &str) -> Option<i32> {
+    let v = v.trim();
+    let (h, m) = v.split_once(':')?;
+    let h: i32 = h.trim().parse().ok()?;
+    let m: i32 = m.trim().parse().ok()?;
+    if !(0..24).contains(&h) || !(0..60).contains(&m) {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
 impl Default for Link {
     fn default() -> Self {
         Self { name: "新的关联".into(), process_list: vec![] }
@@ -230,6 +503,8 @@ pub struct Config {
     pub behavior: Behavior,
     /// 摄像头在座检测（2.0.1 新增，默认关闭）。
     pub presence: Presence,
+    /// 健康提醒（2.0.2 新增）。
+    pub reminders: Reminders,
 }
 
 impl Config {
@@ -282,7 +557,7 @@ impl Config {
         let (g, b) = (&self.general, &self.behavior);
         let on = |v: bool| if v { "on" } else { "off" };
         format!(
-            "web stats {}, sleep watch {}, whitelist {} ({} entries), ignored apps {}, ignored urls {}, hide ignored in stats {}, links {} ({} active), autostart {}, log level {}, presence watch {}",
+            "web stats {}, sleep watch {}, whitelist {} ({} entries), ignored apps {}, ignored urls {}, hide ignored in stats {}, links {} ({} active), autostart {}, log level {}, presence watch {}, reminders {} ({} rules)",
             on(g.is_web_enabled),
             on(b.is_sleep_watch),
             on(b.is_white_list),
@@ -295,6 +570,8 @@ impl Config {
             on(g.is_startatboot),
             if g.log_level.is_empty() { "default" } else { g.log_level.as_str() },
             on(self.presence.is_enabled),
+            on(self.reminders.is_enabled),
+            self.reminders.rules.enabled(),
         )
     }
 
@@ -316,6 +593,17 @@ impl Config {
         flag("show window at startup", og.is_startup_show_main_window, ng.is_startup_show_main_window);
         flag("save window size", og.is_save_window_size, ng.is_save_window_size);
         flag("presence watch", old.presence.is_enabled, self.presence.is_enabled);
+        flag("reminders", old.reminders.is_enabled, self.reminders.is_enabled);
+        if old.reminders.rules != self.reminders.rules {
+            let on = |r: &Rules| Rules::IDS.iter().filter(|id| r.get(id).is_some_and(|x| x.is_enabled)).count();
+            out.push(format!("reminder rules {} -> {} on", on(&old.reminders.rules), on(&self.reminders.rules)));
+        }
+        if old.reminders.style != self.reminders.style {
+            out.push(format!("reminder style '{}'@{} -> '{}'@{}", old.reminders.style.form, old.reminders.style.anchor, self.reminders.style.form, self.reminders.style.anchor));
+        }
+        if old.reminders.quiet.dnd != self.reminders.quiet.dnd {
+            out.push(format!("do-not-disturb {} -> {} windows", old.reminders.quiet.dnd.len(), self.reminders.quiet.dnd.len()));
+        }
         let mut list = |name: &str, a: &[String], b: &[String]| {
             if a != b {
                 out.push(format!("{name} {} -> {} entries", a.len(), b.len()));
@@ -468,4 +756,56 @@ mod tests {
         assert_eq!(c, Config::default());
         assert!(p.with_extension("json.bad").exists());
     }
+
+    /// 2.0.2 的提醒配置：默认值、归一化、勿扰时段解析、JSON 往返。
+    #[test]
+    fn reminders_defaults_styles_and_dnd() {
+        let r = Reminders::default();
+        assert!(r.is_enabled);
+        assert_eq!(r.rules.enabled(), 4, "久坐 / 打字 / 同一应用 / 回来播报默认开");
+        assert_eq!(r.rules.sedentary.cooldown_secs(), 45 * 60);
+        assert_eq!(r.rules.typing.gap_secs(), 60);
+        // 全局默认样式：右下角横幅，10 秒自动收起，不抢焦点
+        assert_eq!((r.style.form.as_str(), r.style.anchor.as_str()), ("banner", "bottom-right"));
+        assert!(!r.style.hard, "遮罩硬模式必须用户主动打开");
+        // 认不出的值退回默认，别把弹层画到屏幕外
+        let bad = Style { form: "wat".into(), anchor: "moon".into(), sound: "loud".into(), opacity: 9.0, seconds: -5, hard: true, ..Style::default() };
+        let n = bad.normalized();
+        assert_eq!((n.form.as_str(), n.anchor.as_str(), n.sound.as_str()), ("banner", "bottom-right", "chime"));
+        assert_eq!((n.opacity, n.seconds), (1.0, 0));
+        assert!(!n.hard, "非遮罩形式不开硬模式");
+        // 规则自带样式优先，没带就用全局
+        let one = Reminders {
+            rules: Rules {
+                eyes: Rule { is_enabled: true, minutes: 20, style: Some(Style { anchor: "top".into(), ..Style::default() }), ..Rule::default() },
+                ..Rules::default()
+            },
+            ..Reminders::default()
+        };
+        assert_eq!(one.style_for("eyes").anchor, "top");
+        assert_eq!(one.style_for("water").anchor, "bottom-right");
+        assert_eq!(one.rules.enabled(), 5);
+        // 勿扰时段：正常区间与跨零点
+        let q = Reminders {
+            quiet: Quiet { dnd: vec!["23:00-07:00".into(), "12:30-13:00".into()], ..Quiet::default() },
+            ..Reminders::default()
+        };
+        assert!(q.in_dnd(23 * 60 + 10) && q.in_dnd(6 * 60) && !q.in_dnd(12 * 60));
+        assert!(q.in_dnd(12 * 60 + 45) && !q.in_dnd(13 * 60));
+        assert!(!q.in_dnd(-1) && !q.in_dnd(24 * 60), "越界时间不算勿扰");
+        let junk = Reminders { quiet: Quiet { dnd: vec!["bad".into(), "25:00-26:00".into()], ..Quiet::default() }, ..Reminders::default() };
+        assert!(!junk.in_dnd(600), "写错的时段直接忽略");
+        // JSON 往返 + 旧配置没有这一节时补默认
+        let c = Config { reminders: Reminders { is_enabled: false, ..Reminders::default() }, ..Config::default() };
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(text.contains(r#""Reminders":{"IsEnabled":false,"Style":{"Form":"banner""#), "{text}");
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.reminders, c.reminders);
+        let old: Config = serde_json::from_str(r#"{"General":{"Version":"1.5.9"}}"#).unwrap();
+        assert!(old.reminders.is_enabled && old.reminders.rules.sedentary.is_enabled);
+        // 诊断里只说开关与条数，不列出文案和路径
+        let sum = Config { reminders: one.reminders, ..Config::default() }.summary();
+        assert!(sum.contains("reminders on (5 rules)"), "{sum}");
+    }
+
 }

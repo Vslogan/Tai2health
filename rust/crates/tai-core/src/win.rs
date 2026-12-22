@@ -701,6 +701,11 @@ impl Drop for KeyWatch {
     }
 }
 
+/// 系统启动以来的毫秒数（和按键时间戳同一时基，差值就是间隔）。
+pub fn tick_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
 /// 主显示器工作区（已扣掉任务栏），物理像素 `(left, top, right, bottom)`。
 pub fn work_area() -> Option<(i32, i32, i32, i32)> {
     unsafe {

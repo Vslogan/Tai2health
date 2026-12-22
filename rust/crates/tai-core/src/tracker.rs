@@ -18,6 +18,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::config::Config;
 use crate::db::Db;
 use crate::presence::Live;
+use crate::reminders::{Engine as ReminderEngine, Fired, Signals};
 use crate::filter::Filter;
 use crate::session::{Engine, Observation, Observed, Segment, State};
 
@@ -73,6 +74,10 @@ pub struct Shared {
     pub status: Mutex<Status>,
     /// 摄像头在座检测的共享状态（跟踪线程读、摄像头线程写）；线程本身由外壳按开关启停。
     pub presence: Arc<Live>,
+    /// 健康提醒状态机：跟踪线程每秒推进，外壳命令读日志 / 写「稍后再说」。
+    pub reminders: Mutex<ReminderEngine>,
+    /// 有新提醒要说时的回调（外壳负责开窗或发系统通知）。在跟踪线程里执行，别做重活。
+    pub on_reminder: Mutex<Option<Box<dyn Fn(&Fired) + Send + Sync>>>,
     /// Recording paused by the user. Runtime only: not persisted, a restart records again.
     paused: AtomicBool,
     /// When the current pause began (None while recording). Browser records are cut here even before the tracker's
@@ -99,6 +104,8 @@ impl Shared {
             filter: RwLock::new(filter),
             status: Mutex::new(Status { state: State::Idle, process: None }),
             presence: Live::new(),
+            reminders: Mutex::new(ReminderEngine::default()),
+            on_reminder: Mutex::new(None),
             paused: AtomicBool::new(false),
             paused_at: Mutex::new(None),
             on_update: Mutex::new(None),
@@ -128,6 +135,30 @@ impl Shared {
 
     /// Feed the engine's sleep state after a tick: keeps the stretches for [`Shared::web_allowed_seconds`] and fires
     /// `on_web` on transitions.
+    /// 推进健康提醒状态机（每秒一次）。功能关掉时也走一遍，好把内部计数清零。
+    pub fn tick_reminders(&self, obs: &Observation, state: State, now: NaiveDateTime) -> Vec<Fired> {
+        #[cfg(windows)]
+        let (last_key_ms, tick_ms, hook_on) = {
+            let s = crate::win::key_stats();
+            (s.last_key_ms(), crate::win::tick_ms(), s.is_watching())
+        };
+        #[cfg(not(windows))]
+        let (last_key_ms, tick_ms, hook_on) = (0u64, 0u64, false);
+        let sig = Signals {
+            app: obs.foreground.as_ref().filter(|f| f.trackable).map(|f| f.process.clone()),
+            idle_ms: obs.idle_ms,
+            away: matches!(state, State::Away),
+            locked: obs.locked,
+            paused: obs.paused,
+            present: if obs.presence_absent { Some(false) } else { None },
+            last_key_ms,
+            tick_ms,
+            hook_on,
+        };
+        let cfg = self.config.read();
+        self.reminders.lock().tick(&cfg.reminders, now, &sig)
+    }
+
     pub fn update_web_gate(&self, now: NaiveDateTime, asleep_since: Option<NaiveDateTime>, gap: Option<(NaiveDateTime, NaiveDateTime)>) {
         let mut signals: Vec<&'static str> = Vec::new();
         {
@@ -426,10 +457,20 @@ fn run_loop(
             }
 
             let segs = engine.tick(&obs);
+            // 健康提醒：用同一次观察结果推进状态机（功能关掉时什么都不做）。
+            let fired = shared.tick_reminders(&obs, engine.state(), t);
             if let Some((from, to)) = engine.last_gap() {
                 log::info!("suspend gap: {from} -> {to} ({} min)", (to - from).num_minutes());
             }
             write(shared, segs);
+            if !fired.is_empty() {
+                let hook = shared.on_reminder.lock();
+                if let Some(hook) = hook.as_ref() {
+                    for f in &fired {
+                        hook(f);
+                    }
+                }
+            }
             shared.publish_status(Status { state: engine.state(), process: engine.current_process().map(str::to_owned) });
             shared.update_web_gate(t, engine.asleep_since(), engine.last_gap());
         }));
