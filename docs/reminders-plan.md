@@ -132,3 +132,34 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
   注册或 `NIM_MODIFY` 被拒（用户关了通知、组策略禁了）就退回横幅，不额外提示。
 - **「稍后」固定 10 分钟**（弹层上的按钮），托盘另有一项「安静 10 分钟」= `Engine::hush_all`，把所有规则一起静音。
 - 提醒记录 `Engine::today()` 只存内存、最多 20 条、不入库；设置页轮询 `reminder_status()` 看「今天说过几次 / 连续坐了多久 / 勿扰中 / 钩子在不在跑」。
+
+---
+
+## 11. 功能三：定时闹钟（v2.0.3 实际落地）
+
+设计里说的「复用同一套窗口」兑现了，其它都按新写的来。要点：
+
+- **配置节 `Alarm`**（`Data/AppConfig.json`，旧版本忽略未知键，新版本缺字段自动补默认）：
+  `IsEnabled` / `Style`（到点那条）/ `Card`（倒计时卡片）/ `Items[]`。每条 `Item = {Name, Cron, Ahead, Action, IsEnabled}`，
+  `Action` 只有 `auto`（到点弹一条、按 `Style.Seconds` 自己走）和 `manual`（必须点「知道了」，`Seconds` 被无视）。
+  默认 `Style.Anchor = center`、`Card.Anchor = bottom-right`、`Card.Seconds = 0`（常驻）。
+- **cron 引擎在 `tai-core/src/alarms.rs`**，纯计算、可在 CI 里测：标准五段 `分 时 日 月 周`，支持 `*`、`a`、`a-b`、`-n`、
+  `a/n`、`*/n`、逗号列表，月与周接受英文名（jan..dec / sun..sat），周允许写 `7 = 周日`；不支持秒、年、`@daily`。
+  取值用 `u64` 位掩码存，解析失败返回**一句中文原因**，设置页直接显示。
+- **只按本机墙上时间算**（`NaiveDateTime`），从「下一分钟」起找，所以同一分钟绝不重复触发；日和周**都**限定时取并集
+  （Vixie cron 的规则），`0 8 1 * 1` = 每月 1 号**或**每周一。往后 400 天找不到 occurrence（如 `0 0 30 2 *`）就当这条没配，
+  并在 `alarm_hint()` 里说明「这条在可预见的 400 天里不会触发」。
+- **状态机 `Engine::tick(items, on, now)` 只发三种事件**：`Show{idx,due}`（挂倒计时）、`Ring{idx,due}`（到点）、`Clear`（收掉）。
+  卡片只给**最接近的那一条**，多条同时接近时切换上屏；`dismiss(idx)` = 关掉这次卡片但到点照响，
+  `hush(idx, now)` = 「安静到下次」，把这一次连同提示音一起跳过（下一次 occurrence 之后自动恢复）；
+  保存配置时 `forget()` 作废缓存时刻，所以改 cron / 增删条目不会出现「按旧时刻补响」。
+- **不补响**：应用没开着、或总开关关着的时候过点，就让它过去——闹钟弹一条「你错过了 X 小时前的 Y」毫无意义。
+- **外壳每秒推一次**（在提醒工作线程里，跟窗口轮询同一个循环），所以不需要额外的线程与定时器；
+  倒计时的数字由前端本地走秒，Rust 只在挂卡片时给一次真值，看起来才顺。
+- **弹层用一个 `Popup{payload, style, kind}` 入口**（`Msg::Popup`）：健康提醒填 `kind = "reminder"`，闹钟填 `"alarm"`。
+  `kind` 存在的意义是闹钟的 `Clear` 不能顺手把刚弹出来的健康横幅收掉，反之亦然。
+- **必须手动关的那条不留键盘后门**（`Esc` / `Enter` 都不关），但按钮永远在，窗口也不会 `set_closable(false)`——
+  闹钟不是惩罚。`Style.Form = os` 对手动条目自动退回 `card`，因为系统通知会自动消失，与「必须点掉」矛盾。
+- **新命令**：`alarm_status()`（每条的下一次时刻 + 说明）、`alarm_hint(cron)`（输入框旁边的即时校验）、
+  `alarm_close(idx, hush)`、`alarm_preview(idx)`（设置页「试一下」，不动任何排程）。
+- **入口**：`设置 › 定时闹钟`（新分区，搜索关键词 闹钟/cron/定时/倒计时/交表/每小时）。
