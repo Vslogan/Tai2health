@@ -11,14 +11,16 @@
 //! 3. 占比 = 有肤色的格子数 / 格子数，与**标定时记下的人在场占比**比较，明显低于参考值 → 无人；
 //! 4. 再比较相邻两帧每格的平均亮度，区域内有明显动静 → 一律算"有人"（宁可晚判离座，不可错判）。
 //!
-//! 隐私：像素只在内存里参与计算，不写盘、不联网；只有用户主动点「抓拍」才会把一张缩略图存到
-//! `Data/Presence/calibrate.png` 用于画标定框，随时可删。摄像头只在空闲期间打开，用完最多保留
-//! `keep_secs` 秒就关闭（指示灯不会长亮）。
+//! 隐私与占用：像素只在内存里参与计算，**任何画面都不写盘、不联网**；设置页要用的标定底图也是
+//! 现拍现给（内存里的 PNG，随命令返回），关掉窗口就没有了。
+//!
+//! 摄像头按「拍照」的方式用：需要判断时开设备 → 丢掉热身帧（等自动对焦与自动曝光稳定）→ 取一张
+//! → 立刻关闭，一次大约 1~2 秒。空闲时设备完全是释放的，微信 / Teams / 系统相机随时能用，
+//! 指示灯不会长亮。`KeepSecs` 因此变成「一次拍照最多允许开着设备多少秒」的硬超时（代码里收在 5~12 秒）。
 //!
 //! 判不出来（没有摄像头、被其他程序占用、驱动不给 RGB32、画面过暗）一律返回 [`Guess::Unknown`]，
 //! 此时完全退回原版的 5 分钟规则，统计结果不受影响。
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -289,6 +291,8 @@ struct LiveState {
     updated: Option<Instant>,
     /// 连续没拍成的次数：放弃这一轮空闲检测用（见 [`Live::observe`]）。
     fails: u32,
+    /// 最近一次标定抓拍：`(宽, 高, PNG 字节)`。只在内存里，拍下一张时覆盖，关掉功能即清空。
+    shot: Option<(u32, u32, Vec<u8>)>,
 }
 
 /// 设置页 / 诊断看到的在座检测状态。
@@ -416,6 +420,18 @@ impl Live {
         self.state.lock().mode = mode.to_string();
     }
 
+    /// 记下这一帧给设置页画标定框用（内存里的缩略 PNG，**不写盘**）。
+    pub fn set_shot(&self, frame: &Frame) {
+        let (w, h, rgba) = preview_rgba(frame, PREVIEW_W);
+        let png = encode_png(w, h, &rgba);
+        self.state.lock().shot = if png.is_empty() { None } else { Some((w, h, png)) };
+    }
+
+    /// 取内存里的标定底图（下一次抓拍覆盖，功能关掉即清空）。
+    pub fn shot(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.state.lock().shot.clone()
+    }
+
     /// 记录一帧的判定（摄像头线程调用），返回是否已确认无人。
     pub fn note_frame(&self, cfg: &Presence, feat: Feat, cells: Vec<u32>, now: NaiveDateTime) -> bool {
         let g = guess(&feat, cfg.reference, cfg.absent_ratio());
@@ -454,6 +470,8 @@ impl Live {
         let mut st = self.state.lock();
         st.track = Track::default();
         st.fails = 0;
+        // 功能关掉 / 重启一轮：内存里的底图也一起丢，不在进程里留着照片。
+        st.shot = None;
     }
 
     /// 供设置页 / 诊断读取的快照。
@@ -544,16 +562,27 @@ impl Drop for Watcher {
 /// 轮询配置与请求的间隔（同时决定停止后最迟多久退出）。
 const POLL: Duration = Duration::from_millis(300);
 
+/// 一次拍照为了等自动对焦 / 自动曝光稳定，至少要看过几帧。
+#[cfg(windows)]
+const WARM_DISCARD: usize = 2;
+/// 开着设备至少等这么久才取那一张（相当于手机拍照的对焦时间）。
+#[cfg(windows)]
+const WARM: Duration = Duration::from_millis(900);
+/// 给设置页画标定框用的预览图最大宽度：标定框是按比例画的，图小一点更省内存与 IPC。
+const PREVIEW_W: u32 = 640;
+
+/// 摄像头线程：要判断的时候**拍一张就走**，绝不长时间占着设备。
+///
+/// 像手机拍照：开设备 → 丢掉热身帧（自动对焦、自动曝光需要时间）→ 取一张 → 立刻关掉。
+/// 整个会话通常 1~2 秒，成功、失败或超时都在同一处 `Drop` 设备，指示灯随之熄灭，
+/// 别的程序（微信、Teams、系统相机）随时能用这台摄像头。
+/// 标定图也只在内存里编码，随命令返回给设置页，**磁盘上不留任何照片**。
 fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
     let live = shared.presence.clone();
     log::info!("presence watcher started");
     #[cfg(windows)]
     {
         crate::win::com_init();
-        let mut cam: Option<crate::win::Camera> = None;
-        let mut last_frame = Instant::now();
-        // 「用哪台、什么格式」的指纹：设置页一改就重开，不用等应用重启。
-        let mut sig = String::new();
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(POLL);
             let cfg = shared.config.read().presence.clone();
@@ -561,89 +590,21 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
             let snap = live.snapshot_pending();
             if !cfg.is_enabled {
                 live.reset();
-                if cam.take().is_some() {
-                    live.set_camera_on(false);
-                }
-                continue;
-            }
-            // 既没人要结果，也没标定请求：超过保留时间就关摄像头（熄掉指示灯）。
-            if !want && !snap {
-                if cam.is_some() && last_frame.elapsed() > Duration::from_secs(cfg.keep_secs.max(5) as u64) {
-                    log::debug!("presence: camera idle, closing");
-                    cam = None;
-                    live.set_camera_on(false);
-                }
-                continue;
-            }
-            let want_sig = format!("{}|{}|{}|{}", cfg.device, cfg.device_index, cfg.format, cfg.max_w);
-            if cam.is_some() && want_sig != sig {
-                log::info!("presence: camera target changed, reopening");
-                cam = None;
                 live.set_camera_on(false);
-                live.set_mode("");
+                continue;
             }
-            if cam.is_none() {
-                let t = crate::win::Target {
-                    link: cfg.device.clone(),
-                    index: cfg.device_index,
-                    format: cfg.format.clone(),
-                    max_w: cfg.max_w,
-                };
-                match crate::win::Camera::open(&t) {
-                    Ok(c) => {
-                        log::info!("presence: camera open ({}) via {}", if c.device().is_empty() { "未命名设备" } else { c.device() }, c.mode());
-                        live.set_device(c.device());
-                        live.set_mode(c.mode());
-                        sig = want_sig;
-                        live.set_camera_on(true);
-                        cam = Some(c);
-                    }
-                    Err(e) => {
-                        log::warn!("presence: camera open failed: {e}");
-                        live.set_mode("");
-                        live.note_error(&e);
-                        if snap {
-                            live.snapshot_finish(live.snap_seq_load());
-                        }
-                        std::thread::sleep(Duration::from_secs(2));
-                        continue;
-                    }
-                }
+            // 没人要结果就根本不碰设备：这是「不独占摄像头」的关键。
+            if !want && !snap {
+                continue;
             }
-            let c = match cam.as_mut() {
-                Some(c) => c,
-                None => continue,
-            };
-            // 第一帧往往是自动曝光还没稳的画面：丢掉再取。
-            let _ = c.frame();
-            let frame = match c.frame() {
-                Ok(Some(f)) => Some(f),
-                Ok(None) => {
-                    live.set_mode("");
-                    live.note_error("摄像头没有返回画面");
-                    cam = None;
-                    live.set_camera_on(false);
-                    None
-                }
-                Err(e) => {
-                    log::warn!("presence: {e}");
-                    live.note_error(&e);
-                    cam = None;
-                    live.set_camera_on(false);
-                    None
-                }
-            };
+            let frame = capture(&cfg, &live, &stop);
             if let Some(frame) = frame {
-                last_frame = Instant::now();
                 // 标定抓拍与空闲检测共用同一次测量：抓拍时也能看到当前占比，便于设参考值。
                 let prev = live.prev_cells();
                 let (feat, cells) = measure(&frame, &cfg, if prev.is_empty() { None } else { Some(&prev) });
                 if snap {
                     live.note_measure(feat, cells.clone());
-                    // 先量再写盘：写失败时 note_error 是这一轮的最新结论，设置页据此报错。
-                    if let Err(e) = save_snapshot(&shared.data_dir, &frame) {
-                        live.note_error(&e);
-                    }
+                    live.set_shot(&frame);
                 }
                 if want {
                     let absent = live.note_frame(&cfg, feat, cells, Local::now().naive_local());
@@ -659,7 +620,6 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
                 live.snapshot_finish(live.snap_seq_load());
             }
         }
-        drop(cam.take());
         live.set_camera_on(false);
     }
     #[cfg(not(windows))]
@@ -672,31 +632,98 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
     log::info!("presence watcher stopped");
 }
 
-/// 标定用的一帧存到 `Data/Presence/calibrate.png`（设置页画标定框用，用户主动抓拍才有）。
-fn save_snapshot(data_dir: &Path, frame: &Frame) -> Result<(), String> {
-    let path = data_dir.join("Presence").join("calibrate.png");
-    match write_png(&path, frame) {
-        Ok(()) => {
-            log::debug!("presence: snapshot -> {}", path.display());
-            Ok(())
-        }
+/// 拍一张：开设备 → 热身 → 留最后一帧 → 关设备。失败返回 `None`（原因已写进 [`Live`]）。
+#[cfg(windows)]
+fn capture(cfg: &Presence, live: &Live, stop: &AtomicBool) -> Option<Frame> {
+    let t = crate::win::Target { link: cfg.device.clone(), index: cfg.device_index, format: cfg.format.clone(), max_w: cfg.max_w };
+    let mut cam = match crate::win::Camera::open(&t) {
+        Ok(c) => c,
         Err(e) => {
-            log::warn!("presence snapshot: {e}");
-            Err(format!("标定图写入失败：{e}"))
+            log::warn!("presence: camera open failed: {e}");
+            live.set_mode("");
+            live.note_error(&e);
+            return None;
+        }
+    };
+    live.set_device(cam.device());
+    live.set_mode(cam.mode());
+    live.set_camera_on(true);
+    // 硬超时：`KeepSecs` 现在表示「一次拍照最多允许开着设备多少秒」。再往上也不给：拍不成就该立刻松手，
+    // 让别的程序能用这台摄像头（旧配置里的 45 秒按这个上限收敛）。
+    let deadline = Instant::now() + Duration::from_secs(cfg.keep_secs.clamp(5, 12) as u64);
+    let settled = Instant::now() + WARM;
+    let mut got: Option<Frame> = None;
+    let mut frames = 0usize;
+    let mut err: Option<String> = None;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match cam.frame() {
+            Ok(Some(f)) => {
+                frames += 1;
+                got = Some(f);
+                if frames > WARM_DISCARD && Instant::now() >= settled {
+                    break;
+                }
+            }
+            // 这一次没有画面（源还在缓冲）：稍等一下再试，不要空转。
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(e) => {
+                log::warn!("presence: {e}");
+                err = Some(e);
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            if err.is_none() {
+                err = Some("摄像头响应超时（可能被别的程序占着）".into());
+            }
+            break;
         }
     }
+    // 无论成功失败都在这里关掉设备（`Drop` 会 `Shutdown` 源并释放接口）。
+    drop(cam);
+    live.set_camera_on(false);
+    if got.is_none() {
+        live.set_mode("");
+        live.note_error(&err.unwrap_or_else(|| "摄像头没有返回画面".to_string()));
+    }
+    got
 }
 
-fn write_png(path: &Path, frame: &Frame) -> anyhow::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+/// 在内存里把 RGBA 编码成 PNG。**不落盘**：设置页的底图由命令直接返回字节。
+fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        if let Ok(mut buf) = enc.write_header() {
+            let _ = buf.write_image_data(rgba);
+        }
     }
-    let f = std::fs::File::create(path)?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), frame.width, frame.height);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(&frame.rgba)?;
-    Ok(())
+    out
+}
+
+/// 最近邻缩小。标定框用的是比例坐标，所以预览图小一点不影响画框，但明显省内存。
+fn preview_rgba(frame: &Frame, max_w: u32) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (frame.width.max(1), frame.height.max(1));
+    let nw = (if max_w > 0 && w > max_w { max_w } else { w }).clamp(1, w);
+    let nh = (((h as u64 * nw as u64) / w as u64).max(1) as u32).min(h);
+    let mut out = vec![0u8; nw as usize * nh as usize * 4];
+    for y in 0..nh as usize {
+        let sy = (((y as u64 + 1) * h as u64 - 1) / nh as u64).min(h as u64 - 1) as usize;
+        for x in 0..nw as usize {
+            let sx = (((x as u64 + 1) * w as u64 - 1) / nw as u64).min(w as u64 - 1) as usize;
+            let s = (sy * w as usize + sx) * 4;
+            let d = (y * nw as usize + x) * 4;
+            if s + 4 <= frame.rgba.len() {
+                out[d..d + 4].copy_from_slice(&frame.rgba[s..s + 4]);
+            }
+        }
+    }
+    (nw, nh, out)
 }
 
 /// 一句话状态，写进日志与诊断信息（不含任何画面内容）。
@@ -716,6 +743,35 @@ pub fn summary(s: &Snap) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// 拍照给设置页的底图：按比例缩小、只在内存里编码成 PNG，宽高写在 IHDR 里能被读回。
+    #[test]
+    fn preview_is_scaled_and_encoded_in_memory() {
+        let f = Frame::new(4, 2, vec![7u8; 4 * 4 * 2]).unwrap();
+        let (w, h, px) = preview_rgba(&f, 2);
+        assert_eq!((w, h), (2, 1), "按比例缩");
+        assert_eq!(px.len(), 2 * 1 * 4);
+        assert_eq!(&px[..4], &[7, 7, 7, 7]);
+        let png = encode_png(w, h, &px);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "要是 PNG");
+        assert_eq!(&png[16..24], &[0, 0, 0, 2, 0, 0, 0, 1], "IHDR 里的宽高");
+        let big = Frame::new(1280, 720, vec![3u8; 1280 * 720 * 4]).unwrap();
+        let (bw, bh, _) = preview_rgba(&big, PREVIEW_W);
+        assert_eq!((bw, bh), (PREVIEW_W, 360), "超过上限要缩，比例不变");
+    }
+
+    /// 照片不落地：底图只在 `Live` 里存着，功能关掉（`reset`）就必须没有。
+    #[test]
+    fn shot_stays_in_memory_and_dies_on_reset() {
+        let live = Live::new();
+        let f = Frame::new(2, 2, vec![9u8; 2 * 2 * 4]).unwrap();
+        live.set_shot(&f);
+        let (w, h, png) = live.shot().expect("抓拍后应有底图");
+        assert_eq!((w, h), (2, 2));
+        assert!(!png.is_empty());
+        live.reset();
+        assert!(live.shot().is_none(), "关掉功能不该在进程里留着照片");
+    }
     use super::*;
     use chrono::NaiveDate;
     use crate::config::Roi;
