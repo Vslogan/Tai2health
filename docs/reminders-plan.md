@@ -110,7 +110,7 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
 ## 9. 发布
 
 代码合并进 PR #2（功能二与功能三一起走，所以版本号直接取 2.0.3）→ `node rust/scripts/set-version.mjs 2.0.3` → 打 `v2.0.3` → Release 工作流自动出
-`Tai_2.0.2_x64-setup.exe` + `Tai_2.0.2_x64_portable.zip` 草稿 release（同 v2.0.1 的流程，已验证可用）。
+`Tai_2.0.3_x64-setup.exe` + `Tai_2.0.3_x64_portable.zip` 草稿 release（同 v2.0.1 的流程，已验证可用）。
 
 ## 10. 实际实现（v2.0.2 落地的样子，与设计不同的地方）
 
