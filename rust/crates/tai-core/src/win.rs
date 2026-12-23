@@ -496,6 +496,11 @@ pub struct Balloon {
     guid: windows::core::GUID,
 }
 
+// SAFETY: 这里的 `HWND` 只是一个标识值（我们从不解引用它，只把它填进 `NOTIFYICONDATAW.hWnd`），
+// 而 `Shell_NotifyIconW` 本身允许从任意线程调用。整个进程里只有提醒工作线程持有它，
+// `Drop`（注销条目）也只发生在那条线程上，所以把它 move 进线程是安全的。
+unsafe impl Send for Balloon {}
+
 /// 把字符串按 UTF-16 写进定长缓冲区（留好结尾的 0，超长就截断）。
 fn utf16_into(src: &str, dst: &mut [u16]) {
     let mut it = src.encode_utf16();
@@ -521,7 +526,7 @@ impl Balloon {
         d.guidItem = guid;
         d.uFlags = NIF_GUID | NIF_TIP;
         utf16_into("Tai", &mut d.szTip);
-        unsafe { d.Anonymous.uVersion = NOTIFYICON_VERSION_4 };
+        d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &d) }.as_bool() {
             log::debug!("balloon: register failed (notifications disabled?)");
             return None;
@@ -542,7 +547,7 @@ impl Balloon {
         utf16_into(title, &mut d.szInfoTitle);
         utf16_into(body, &mut d.szInfo);
         d.dwInfoFlags = NIIF_INFO;
-        unsafe { d.Anonymous.uVersion = NOTIFYICON_VERSION_4 };
+        d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool();
         if !ok {
             log::debug!("balloon: Shell_NotifyIconW(NIM_MODIFY) refused");
@@ -560,6 +565,214 @@ impl Drop for Balloon {
         d.guidItem = self.guid;
         d.uFlags = NIF_GUID;
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &d) }.as_bool();
+    }
+}
+
+// ------------------------------------------------------------------ 键盘节奏（连续打字提醒用）
+
+/// 连续打字提醒需要的全部信息：**上次按键的时刻**和**按了多少次**。
+///
+/// 低级钩子回调里只看 `WM_KEYDOWN` 的消息号和"是不是松键"标志位，**不读 `vkCode`** ——
+/// 也就是说程序自始至终不知道用户按了哪个键，只数节奏。
+#[derive(Debug, Default)]
+pub struct KeyStats {
+    /// `GetTickCount64` 毫秒；0 = 这条线程还没见过按键。
+    last_key: std::sync::atomic::AtomicU64,
+    keys: std::sync::atomic::AtomicU64,
+    /// 钩子是否真的挂上了（没挂上时提醒逻辑必须放弃"打字"这条规则，而不是当成一直闲着）。
+    watching: std::sync::atomic::AtomicBool,
+}
+
+impl KeyStats {
+    fn note(&self, ms: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.last_key.store(ms, Relaxed);
+        self.keys.fetch_add(1, Relaxed);
+    }
+    /// 最近一次按键的 `GetTickCount64` 毫秒（0 = 从没按过 / 钩子刚挂上）。
+    pub fn last_key_ms(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.last_key.load(Relaxed)
+    }
+    /// 累计按键次数（只增不减，调用方自己算差值）。
+    pub fn keys(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.keys.load(Relaxed)
+    }
+    pub fn is_watching(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.watching.load(Relaxed)
+    }
+}
+
+/// 进程内唯一的一份按键计数：钩子线程写，跟踪线程读（`SetWindowsHookEx` 传不了用户参数，只能走静态）。
+pub fn key_stats() -> &'static KeyStats {
+    use std::sync::OnceLock;
+    static S: OnceLock<KeyStats> = OnceLock::new();
+    S.get_or_init(KeyStats::default)
+}
+
+unsafe extern "system" fn key_proc(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, WM_KEYDOWN, WM_SYSKEYDOWN};
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        // nCode>=0 时 lParam 一定指向 KBDLLHOOKSTRUCT；这里只确认指针有效，绝不读 vkCode —— 我们只要节奏，不想知道按了什么键。
+        let valid = !(lparam.0 as *const core::ffi::c_void).is_null();
+        if valid && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+            key_stats().note(GetTickCount64());
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// 挂/摘 `WH_KEYBOARD_LL` 的线程。开着"连续打字"这条提醒才启动，关掉就摘钩子。
+pub struct KeyWatch {
+    tid: u32,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeyWatch {
+    /// 启动失败（安全软件拦钩子、桌面切换中、非 Windows）返回 `None`，"连续打字"这条规则会自动停用。
+    pub fn start() -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, bool)>();
+        let thread = std::thread::Builder::new()
+            .name("tai-keys".into())
+            .spawn(move || {
+                let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+                let ok = unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HOOKPROC, MSG, WH_KEYBOARD_LL,
+                    };
+                    let proc: HOOKPROC = Some(key_proc);
+                    match SetWindowsHookExW(WH_KEYBOARD_LL, proc, None, 0) {
+                        Ok(hook) => {
+                            key_stats().watching.store(true, Ordering::Relaxed);
+                            let _ = tx.send((tid, true));
+                            log::info!("typing hook installed");
+                            let mut msg = MSG::default();
+                            // WM_QUIT（stop() 发来）或出错时 GetMessageW 返回 0，循环结束。
+                            while !stop2.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                            key_stats().watching.store(false, Ordering::Relaxed);
+                            let _ = UnhookWindowsHookEx(hook);
+                            log::info!("typing hook removed");
+                            true
+                        }
+                        Err(e) => {
+                            log::warn!("keyboard hook refused: {e}");
+                            false
+                        }
+                    }
+                };
+                if !ok {
+                    let _ = tx.send((tid, false));
+                }
+            })
+            .ok()?;
+        let (tid, hooked) = rx.recv().ok()?;
+        if !hooked {
+            let _ = thread.join();
+            return None;
+        }
+        Some(Self { tid, stop, thread: Some(thread) })
+    }
+
+    pub fn stop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        unsafe {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for KeyWatch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 系统启动以来的毫秒数（和按键时间戳同一时基，差值就是间隔）。
+pub fn tick_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+/// 鼠标当前位置（物理像素）；取不到时返回 `None`（跟随鼠标的提醒退回锚点定位）。
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut p = POINT::default();
+        GetCursorPos(&mut p).ok().map(|_| (p.x, p.y))
+    }
+}
+
+/// 主显示器工作区（已扣掉任务栏），物理像素 `(left, top, right, bottom)`。
+pub fn work_area() -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+        let mut r = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?;
+        if r.right <= r.left || r.bottom <= r.top {
+            None
+        } else {
+            Some((r.left, r.top, r.right, r.bottom))
+        }
+    }
+}
+
+/// 横幅窗口不该抢焦点：加上 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`（后者让它不进任务栏/Alt-Tab），
+/// 并按 `SW_SHOWNOACTIVATE` 显示。`on = false` 时把 NOACTIVATE 摘掉（遮罩要能接键盘）。
+pub fn no_activate(hwnd: isize, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_SHOWNOACTIVATE, SW_SHOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let h = HWND(hwnd as *mut c_void);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let want = if on { ex | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize) } else { ex & !(WS_EX_NOACTIVATE.0 as isize) };
+        if want != ex {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+        }
+        let _ = ShowWindow(h, if on { SW_SHOWNOACTIVATE } else { SW_SHOW });
+    }
+}
+
+/// 响一声。`sound` = `chime` / `soft` / `custom`（`file` 存在时用文件，否则退回 chime），其它值静音。
+/// `PlaySoundW` 本身是异步 + 失败无害，声音放不出来也不影响提醒显示。
+pub fn ring(sound: &str, file: &str) {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME};
+    let custom = sound == "custom" && !file.is_empty() && Path::new(file).is_file();
+    let name: Vec<u16> = if custom {
+        file.encode_utf16().chain(std::iter::once(0)).collect()
+    } else if sound == "soft" {
+        "SystemAsterisk".encode_utf16().chain(std::iter::once(0)).collect()
+    } else if sound == "chime" {
+        "SystemExclamation".encode_utf16().chain(std::iter::once(0)).collect()
+    } else {
+        return;
+    };
+    let flags = if custom { SND_FILENAME | SND_ASYNC } else { SND_ALIAS | SND_ASYNC };
+    unsafe {
+        let _ = PlaySoundW(PCWSTR(name.as_ptr()), None, flags);
     }
 }
 

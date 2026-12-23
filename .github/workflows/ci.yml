@@ -84,8 +84,12 @@ jobs:
           $env:CARGO_TERM_COLOR = 'never'
           cargo clippy --workspace 2>&1 | Tee-Object -FilePath $env:CLIPPY_LOG
           if ($LASTEXITCODE -ne 0) {
+            # Errors first: warnings are numerous and would otherwise push the real cause past the annotation limit.
+            $errs = Get-Content $env:CLIPPY_LOG | Select-String -Pattern '^(error(\[|:)|warning: unused|\s+\--> )' |
+              Select-String -Pattern '^(error(\[|:)|\s+\--> )' | Select-Object -First 40 | ForEach-Object { $_.Line.Trim() }
             $lines = Get-Content $env:CLIPPY_LOG | Select-String -Pattern '^(error(\[|:)|warning(\[|:)|\s+\-->|\s+\||\s+=|^thread|\s+(left|right):|assertion|failures:|note:)' |
               Select-Object -First 80 | ForEach-Object { $_.Line.Trim() }
+            if ($errs) { $lines = @('--- errors ---') + $errs + @('--- full context ---') + $lines }
             if (-not $lines) { $lines = Get-Content $env:CLIPPY_LOG -Tail 60 }
             Write-Host "::error::clippy failed:%0A$((($lines | Select-Object -First 80) -join '%0A'))"
             exit 1

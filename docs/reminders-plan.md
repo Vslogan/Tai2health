@@ -109,5 +109,65 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
 
 ## 9. 发布
 
-代码合并进 PR #1 → `node rust/scripts/set-version.mjs 2.0.2` → 打 `v2.0.2` → Release 工作流自动出
-`Tai_2.0.2_x64-setup.exe` + `Tai_2.0.2_x64_portable.zip` 草稿 release（同 v2.0.1 的流程，已验证可用）。
+代码合并进 PR #2（功能二与功能三一起走，所以版本号直接取 2.0.3）→ `node rust/scripts/set-version.mjs 2.0.3` → 打 `v2.0.3` → Release 工作流自动出
+`Tai_2.0.3_x64-setup.exe` + `Tai_2.0.3_x64_portable.zip` 草稿 release（同 v2.0.1 的流程，已验证可用）。
+
+## 10. 实际实现（v2.0.2 落地的样子，与设计不同的地方）
+
+- **`Quiet` 三个开关的真实含义**：不是「这段时间要不要静音」——离开 / 锁屏 / 暂停期间一律静音（人在别处，弹了也看不见）。
+  开关决定的是**这段时间算不算休息**：开着 = 清零连续计时，回来从头算（并播报「回来了」）；关掉 = 期间安静但时间继续走，
+  回到电脑前立刻收到那条已经超时的提醒。
+- **配置 JSON 的键是 PascalCase**（`Rules.Sedentary`、`Style.MarginX`…），而引擎内部的规则 id 是小写
+  （`sedentary`，`Fired.id` / `reminder_snooze(id)` / `Style` 覆盖都用它）。前端两套都要认。
+- **尺寸与边距按逻辑像素理解**：建窗后用 `window.scale_factor()` 换算成物理像素，再按主屏工作区（`SPI_GETWORKAREA`，已扣任务栏）
+  摆放并夹紧，所以高分屏不会跑到屏幕外。`sheet` 忽略锚点（`normalized()` 强制 `center`），且 `Width/Height = 0` 时铺满整个工作区。
+- **窗口只有一个**：label `reminder`，按需创建、收掉即 `destroy()`。前端是独立入口 `reminder.html` + `src/reminder.ts`
+  （vite 多入口，不用 Vue，产物 2 kB），所以提醒窗口不会跑主界面的启动流程、不占 IPC 轮询。
+  capabilities 的 `windows` 里必须有 `reminder`，否则页面没有 IPC 权限。
+- **卡片也不抢焦点**：只有遮罩 `set_focus()`。横幅和卡片建好后统一 `SetWindowLongPtrW(GWL_EXSTYLE, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)`
+  + `ShowWindow(SW_SHOWNOACTIVATE)`，正在打字的手不会被打断（点按钮照样有效，第一次点击即生效：`accept_first_mouse`）。
+- **`hard` 只在 `sheet` 上有意义**：开着它时 ✕ 被藏起来、`set_closable(false)`、`Esc` / `Enter` 一律不关——
+  硬模式就是「必须回应」。但「知道了」按钮永远画在面板上，所以不存在关不掉的东西；真出意外（webview 挂了），
+  托盘的收起项与「安静 10 分钟」照样能把窗口清掉。
+- **系统通知的宿主图标**：`Balloon::register` 用固定 GUID 注册一个隐藏托盘图标（`NIF_GUID | NIF_TIP`），进程内复用；
+  注册或 `NIM_MODIFY` 被拒（用户关了通知、组策略禁了）就退回横幅，不额外提示。
+- **「稍后」固定 10 分钟**（弹层上的按钮），托盘另有一项「安静 10 分钟」= `Engine::hush_all`，把所有规则一起静音。
+- 提醒记录 `Engine::today()` 只存内存、最多 20 条、不入库；设置页轮询 `reminder_status()` 看「今天说过几次 / 连续坐了多久 / 勿扰中 / 钩子在不在跑」。
+
+---
+
+## 11. 功能三：定时闹钟（v2.0.3 实际落地）
+
+设计里说的「复用同一套窗口」兑现了，其它都按新写的来。要点：
+
+- **配置节 `Alarm`**（`Data/AppConfig.json`，旧版本忽略未知键，新版本缺字段自动补默认）：
+  `IsEnabled` / `Style`（到点那条）/ `Card`（倒计时卡片）/ `Items[]`。每条 `Item = {Name, Cron, Ahead, Action, IsEnabled}`，
+  `Action` 只有 `auto`（到点弹一条、按 `Style.Seconds` 自己走）和 `manual`（必须点「知道了」，`Seconds` 被无视）。
+  默认 `Style.Anchor = center`、`Card.Anchor = bottom-right`、`Card.Seconds = 0`（常驻）。
+- **cron 引擎在 `tai-core/src/alarms.rs`**，纯计算、可在 CI 里测：标准五段 `分 时 日 月 周`，支持 `*`、`a`、`a-b`、`-n`、
+  `a/n`、`*/n`、逗号列表，月与周接受英文名（jan..dec / sun..sat），周允许写 `7 = 周日`；不支持秒、年、`@daily`。
+  取值用 `u64` 位掩码存，解析失败返回**一句中文原因**，设置页直接显示。
+- **只按本机墙上时间算**（`NaiveDateTime`），从「下一分钟」起找，所以同一分钟绝不重复触发；日和周**都**限定时取并集
+  （Vixie cron 的规则），`0 8 1 * 1` = 每月 1 号**或**每周一。往后 400 天找不到 occurrence（如 `0 0 30 2 *`）就当这条没配，
+  并在 `alarm_hint()` 里说明「这条在可预见的 400 天里不会触发」。
+- **状态机 `Engine::tick(items, on, now)` 只发三种事件**：`Show{idx,due}`（挂倒计时）、`Ring{idx,due}`（到点）、`Clear`（收掉）。
+  卡片只给**最接近的那一条**，多条同时接近时切换上屏；`dismiss(idx)` = 关掉这次卡片但到点照响（只对**正在显示卡片**的那条生效，
+  响完之后再点「知道了」不会顺手把下一次的倒计时也静音掉——那时 `next` 已经指向明天了），
+  `hush(idx, now)` = 「安静到下次」，把这一次连同提示音一起跳过（下一次 occurrence 之后自动恢复）；
+  保存配置时 `forget()` 作废缓存时刻并收掉卡片，所以改 cron / 增删条目既不会「按旧时刻补响」，也不会留下一张指向旧条目的僵尸卡片
+  （收卡片走 `hide_kind("alarm")`，只动闹钟，绝不顺手把屏幕上正挂着的健康横幅关掉）。
+- **不补响**：应用没开着、或总开关关着的时候过点，就让它过去——闹钟弹一条「你错过了 X 小时前的 Y」毫无意义。
+- **同一分钟多条一起到点会合并成一条弹层**（「交表 等 2 条闹钟」，正文把所有名字都列出来，`ids` 带回全部下标，
+  点一次「知道了」把它们一起确认掉）。不合并的话第二条会把第一条顶掉，用户只听见两声响、看见一张卡。
+- **`alarm_close(ids, hush, card)` 收的是下标数组**：卡片只有一个，合并弹层有多个。`hush = true` 是「安静到下次」，
+  对每一条都调 `Engine::hush`（本次到点连提示音一起跳过）；`card = true` 才记 `dismiss`（弹层是不是倒计时卡片，
+  前端用 `id` 前缀判断）。
+- **外壳每秒推一次**（在提醒工作线程里，跟窗口轮询同一个循环），所以不需要额外的线程与定时器；
+  倒计时的数字由前端本地走秒，Rust 只在挂卡片时给一次真值，看起来才顺。
+- **弹层用一个 `Popup{payload, style, kind}` 入口**（`Msg::Popup`）：健康提醒填 `kind = "reminder"`，闹钟填 `"alarm"`。
+  `kind` 存在的意义是闹钟的 `Clear` 不能顺手把刚弹出来的健康横幅收掉，反之亦然。
+- **必须手动关的那条不留键盘后门**（`Esc` / `Enter` 都不关，✕ 也不画，`set_closable(false)`），只剩「知道了」一个出口——
+  闹钟的意义就在于必须回应。`Style.Form = os` 对手动条目自动退回 `card`，因为系统通知会被系统自己收掉，与「必须点掉」矛盾。
+- **新命令**：`alarm_status()`（每条的下一次时刻 + 说明）、`alarm_hint(cron)`（输入框旁边的即时校验）、
+  `alarm_close(ids, hush, card)`、`alarm_preview(idx)`（设置页「试一下」，不动任何排程，但按条目自己的 `manual` 决定要不要留成必须点掉）。
+- **入口**：`设置 › 定时闹钟`（新分区，搜索关键词 闹钟/cron/定时/倒计时/交表/每小时）。

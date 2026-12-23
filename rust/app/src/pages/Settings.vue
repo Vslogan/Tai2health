@@ -28,6 +28,8 @@ import ThemePicker from "../components/settings/ThemePicker.vue";
 import DateRange from "../components/settings/DateRange.vue";
 import LinkGroups from "../components/settings/LinkGroups.vue";
 import PresenceDialog from "../components/settings/PresenceDialog.vue";
+import ReminderDialog from "../components/settings/ReminderDialog.vue";
+import AlarmDialog from "../components/settings/AlarmDialog.vue";
 import SettingsGlance from "../components/settings/SettingsGlance.vue";
 import RuleStats from "../components/settings/RuleStats.vue";
 import UsageHistory from "../components/settings/UsageHistory.vue";
@@ -144,6 +146,8 @@ const SECTIONS = [
   { id: "overview", label: "概览", icon: "home" },
   { id: "web", label: "网站统计", icon: "globe" },
   { id: "behavior", label: "行为", icon: "eyeoff" },
+  { id: "reminders", label: "健康提醒", icon: "heart" },
+  { id: "alarms", label: "定时闹钟", icon: "clock" },
   { id: "links", label: "关联", icon: "link" },
   { id: "data", label: "数据", icon: "database" },
   { id: "about", label: "关于", icon: "info" },
@@ -157,6 +161,8 @@ const SECTION_ACCENT: Record<SectionId, string> = {
   overview: "var(--chart-1)",
   web: "var(--web)",
   behavior: "var(--chart-3)",
+  reminders: "var(--chart-2)",
+  alarms: "var(--chart-8)",
   links: "var(--chart-4)",
   data: "var(--chart-2)",
   about: "var(--chart-8)",
@@ -187,6 +193,29 @@ const indexDetail = computed<Partial<Record<SectionId, { t: string; c?: string; 
 });
 
 // ------------------------------------------------------------------ 摄像头在座检测（2.0.1）
+const reminderDialog = ref(false);
+const alarmDialog = ref(false);
+/** 闹钟一句话总结：几条开着、最近的下次在什么时候。 */
+const alarmSummary = computed(() => {
+  const al = cfg.value?.Alarm;
+  if (!al) return "";
+  if (!al.IsEnabled) return "已关闭";
+  const on = al.Items.filter((i) => i.IsEnabled).length;
+  if (!on) return "还没配 cron";
+  const manual = al.Items.filter((i) => i.IsEnabled && i.Action === "manual").length;
+  return `${on} 条${manual ? ` · ${manual} 条必须手动关` : ""}`;
+});
+/** 健康提醒一句话总结（规则开着几条、什么形式、几段勿扰）：不查后端，纯看当前配置。 */
+const reminderSummary = computed(() => {
+  const r = cfg.value?.Reminders;
+  if (!r) return "";
+  if (!r.IsEnabled) return "已关闭";
+  const on = Object.values(r.Rules).filter((x) => x.IsEnabled).length;
+  const form = { banner: "横幅", card: "卡片", sheet: "遮罩", os: "系统通知" }[r.Style.Form] ?? r.Style.Form;
+  const where = { center: "屏幕正中", mouse: "跟随鼠标", custom: "自定义位置" }[r.Style.Anchor] ?? r.Style.Anchor;
+  return `${on} 条规则 · ${form} · ${where}${r.Quiet.Dnd.length ? ` · 勿扰 ${r.Quiet.Dnd.length} 段` : ""}`;
+});
+
 const presenceDialog = ref(false);
 const presenceState = ref<string>("");
 const presenceError = ref("");
@@ -686,6 +715,60 @@ const REGEX_FOOT = "条目包含 ^ $ . * + ? ( ) [ ] { } | \\ 等字符时按正
           </SettingRow>
         </SettingSection>
 
+        <!-- 健康提醒 -->
+        <SettingSection
+          id="reminders"
+          :accent="SECTION_ACCENT.reminders"
+          title="健康提醒"
+          description="久坐、眼睛、手腕、喝水与夜深"
+          footer="提醒只在界面上停留，不记录任何输入内容；今天说过什么只存在内存里，重启即清，不进数据库。"
+        >
+          <SettingRow
+            icon="heart"
+            label="健康提醒"
+            description="到点弹一条横幅、卡片或遮罩；横幅和卡片都不抢焦点，正在打字的手不会被打断"
+            keywords="提醒 久坐 起身 眼睛 远眺 手腕 打字 喝水 夜深 遮罩 横幅 勿扰 snooze reminder"
+            :detail="reminderSummary"
+            :stack="cfg.Reminders.IsEnabled"
+            @click="cfg.Reminders.IsEnabled && (reminderDialog = true)"
+          >
+            <template #control><Switch v-model="cfg.Reminders.IsEnabled" size="sm" /></template>
+            <template v-if="cfg.Reminders.IsEnabled" #default>
+              <div class="pv">
+                <Button size="sm" icon="bell" @click="reminderDialog = true">规则、样式与勿扰…</Button>
+                <span class="pv-hint">{{ reminderSummary }} · 改动随设置自动保存</span>
+              </div>
+            </template>
+          </SettingRow>
+        </SettingSection>
+
+        <!-- 定时闹钟 -->
+        <SettingSection
+          id="alarms"
+          :accent="SECTION_ACCENT.alarms"
+          title="定时闹钟"
+          description="按 cron 到点弹一条，可提前挂倒计时"
+          footer="闹钟与健康提醒各自独立（配置里的 Alarm 节），只是共用同一个弹层窗口。cron 按本机时间算，标准五段：分 时 日 月 周，支持 * , - / 和英文名（mon、jan…），不支持秒和年。"
+        >
+          <SettingRow
+            icon="clock"
+            label="定时闹钟"
+            description="到点弹卡片、横幅或遮罩；也可以提前几分钟挂一个倒计时，时间到必须点掉才走"
+            keywords="闹钟 cron 定时 倒计时 提醒 交表 休息 每小时"
+            :detail="alarmSummary"
+            :stack="cfg.Alarm.IsEnabled && cfg.Alarm.Items.length > 0"
+            @click="cfg.Alarm.IsEnabled && (alarmDialog = true)"
+          >
+            <template #control><Switch v-model="cfg.Alarm.IsEnabled" size="sm" /></template>
+            <template v-if="cfg.Alarm.IsEnabled" #default>
+              <div class="pv">
+                <Button size="sm" icon="plus" @click="alarmDialog = true">闹钟与样式…</Button>
+                <span class="pv-hint">{{ alarmSummary }} · 每条旁边会显示「下次」是几点</span>
+              </div>
+            </template>
+          </SettingRow>
+        </SettingSection>
+
         <!-- 关联 -->
         <SettingSection id="links" :accent="SECTION_ACCENT.links" title="关联" :description="`${cfg.Links.length} 组 · ${cfg.Links.filter((l) => l.ProcessList.length >= 2).length} 组生效`" footer="关联中的任一应用在前台计时时，同组其他正在运行的应用也会同步计时，例如写代码时同时统计终端。同步计的时间只显示在该应用的详情里，不算进总时长。每组至少需要两个进程名才会生效。">
           <LinkGroups v-model="cfg.Links" />
@@ -785,6 +868,8 @@ const REGEX_FOOT = "条目包含 ^ $ . * + ? ( ) [ ] { } | \\ 等字符时按正
 
       <!-- 摄像头标定窗口（2.0.1）：只有开着功能才会挂上 -->
       <PresenceDialog v-if="cfg" v-model:open="presenceDialog" :presence="cfg.Presence" />
+      <ReminderDialog v-if="cfg" v-model:open="reminderDialog" :reminders="cfg.Reminders" />
+      <AlarmDialog v-if="cfg" v-model:open="alarmDialog" :alarm="cfg.Alarm" />
 
       <!-- ============================== glance (wide) -->
       <div class="side">

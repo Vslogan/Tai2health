@@ -165,6 +165,110 @@ export interface PresenceSnapshot {
   score: number;
   state: PresenceSnap;
 }
+/** 一条闹钟（cron 是标准五段：分 时 日 月 周）。 */
+export interface AlarmItem {
+  Name: string;
+  Cron: string;
+  /** 提前几分钟挂倒计时卡片（0 = 只在到点时弹）。 */
+  Ahead: number;
+  /** auto = 到点弹一条会自己消失的；manual = 只能手动点掉。 */
+  Action: string;
+  IsEnabled: boolean;
+}
+/** 定时闹钟（2.0.3 新增，独立于统计与健康提醒）。 */
+export interface Alarm {
+  IsEnabled: boolean;
+  /** 到点那条的样式。 */
+  Style: ReminderStyle;
+  /** 倒计时卡片的样式。 */
+  Card: ReminderStyle;
+  Items: AlarmItem[];
+}
+/** `alarm_status()` 的一行。 */
+export interface AlarmRow {
+  idx: number;
+  next: string | null;
+  hint: string;
+}
+
+/** 一条提醒长什么样（全局默认，或某条规则单独覆盖）。尺寸/边距都是逻辑像素，0 = 用兜底值。 */
+export interface ReminderStyle {
+  /** banner / card / sheet / os。 */
+  Form: string;
+  /** top-left / top / top-right / left / center / right / bottom-left / bottom / bottom-right / mouse / custom。 */
+  Anchor: string;
+  MarginX: number;
+  MarginY: number;
+  Width: number;
+  Height: number;
+  /** 自动消失秒数（0 = 不自动消失）。 */
+  Seconds: number;
+  Opacity: number;
+  Bell: boolean;
+  /** none / chime / soft / custom。 */
+  Sound: string;
+  SoundFile: string;
+  AlwaysOnTop: boolean;
+  ShowProgress: boolean;
+  /** 遮罩硬模式：抢焦点、必须点确认（只有 sheet 有意义）。 */
+  Hard: boolean;
+}
+export interface ReminderRule {
+  IsEnabled: boolean;
+  /** 主阈值（分钟）；late 例外 = 从 0 点起的小时数。 */
+  Minutes: number;
+  /** 允许的最大间断（分钟）：离开超过它就重新计时。 */
+  GapMinutes: number;
+  /** 触发后多久才再次提醒（分钟），0 = 用主阈值。 */
+  EveryMinutes: number;
+  /** 单独样式；缺省 = 跟随全局。 */
+  Style?: ReminderStyle | null;
+}
+/** 键是 PascalCase（`#[serde(rename_all = "PascalCase")]`），小写的 id 只出现在提醒记录里。 */
+export interface ReminderRules {
+  Sedentary: ReminderRule;
+  Stand: ReminderRule;
+  Eyes: ReminderRule;
+  Typing: ReminderRule;
+  Appdrift: ReminderRule;
+  Back: ReminderRule;
+  Water: ReminderRule;
+  Late: ReminderRule;
+}
+export interface ReminderQuiet {
+  WhenAway: boolean;
+  WhenLocked: boolean;
+  WhenPaused: boolean;
+  /** 形如 "23:00-07:00"，可多条，支持跨零点。 */
+  Dnd: string[];
+}
+/** 健康提醒（2.0.2 新增）。 */
+export interface Reminders {
+  IsEnabled: boolean;
+  Style: ReminderStyle;
+  Quiet: ReminderQuiet;
+  Rules: ReminderRules;
+}
+/** `reminder_status()` 的返回。 */
+export interface ReminderStatus {
+  enabled: boolean;
+  /** 键盘钩子在跑（「连续打字」才准）。 */
+  keys: boolean;
+  activeSecs: number;
+  /** 现在正处在勿扰时段里。 */
+  dnd: boolean;
+  firedToday: number;
+}
+/** `reminder_log()` 的一条。 */
+export interface ReminderFired {
+  id: string;
+  title: string;
+  body: string;
+  level: string;
+  at: string;
+  style: ReminderStyle;
+}
+
 export interface Config {
   Links: Link[];
   General: {
@@ -195,6 +299,10 @@ export interface Config {
   };
   /** 摄像头在座检测（2.0.1）；旧配置里没有这一节时后端补默认值。 */
   Presence: Presence;
+  /** 健康提醒（2.0.2）；同样由后端补默认值。 */
+  Reminders: Reminders;
+  /** 定时闹钟（2.0.3）。 */
+  Alarm: Alarm;
 }
 
 // ------------------------------------------------------------------ Apps page catalogue (design 14 §7)
@@ -650,6 +758,25 @@ export const api = {
   presenceSnapshot: () => call<PresenceSnapshot>("presence_snapshot"),
   /** 立刻按当前区域测一帧。 */
   presenceCheck: () => call<PresenceSnap>("presence_check"),
+
+  // ---- 健康提醒 (2.0.2, tai-core reminders.rs)
+  reminderStatus: () => call<ReminderStatus>("reminder_status"),
+  /** 今天已经提醒过什么（倒序，只存在内存里，重启即清）。 */
+  reminderLog: () => call<ReminderFired[]>("reminder_log"),
+  reminderSnooze: (id: string, mins: number) => call<void>("reminder_snooze", { id, mins }),
+  reminderAck: (id: string) => call<void>("reminder_ack", { id }),
+  /** 只收起当前弹层，不记冷却（设置页「收起当前提醒」）。 */
+  reminderHide: () => call<void>("reminder_hide"),
+  /** 用给定样式弹一条示例提醒（省略 = 用配置里存的那套）。 */
+  reminderPreview: (style?: ReminderStyle | null) => call<boolean>("reminder_preview", { style: style ?? null }),
+
+  // ---- 定时闹钟 (2.0.3, tai-core alarms.rs)
+  /** 每条闹钟的下一次时刻 + cron 校验说明。 */
+  alarmStatus: () => call<AlarmRow[]>("alarm_status"),
+  /** 输入框旁边那句「下次：…」（解析失败也是中文一句）。 */
+  alarmHint: (cron: string) => call<string>("alarm_hint", { cron }),
+  alarmClose: (ids: number[], hush: boolean, card: boolean) => call<void>("alarm_close", { ids, hush, card }),
+  alarmPreview: (idx: number) => call<boolean>("alarm_preview", { idx }),
 
   clearRange: (start: string, end: string) => call<void>("clear_range", { start, end }),
   ignoredData: () => call<IgnoredData>("ignored_data"),

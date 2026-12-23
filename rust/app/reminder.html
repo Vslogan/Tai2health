@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tai 提醒</title>
+    <style>
+      /* 提醒弹层：窗口本身无边框、透明，页面只画这一块。配色固定走深色，压在任何画面上都读得清。 */
+      :root {
+        --op: 0.96;
+        --accent: #5b8cff;
+        --bg: rgba(24, 26, 32, var(--op));
+        --fg: #f2f4f8;
+        --muted: #a8b0c0;
+        --line: rgba(255, 255, 255, 0.14);
+        --btn: rgba(255, 255, 255, 0.1);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+      #root {
+        height: 100%;
+      }
+      .wrap {
+        height: 100%;
+        display: flex;
+      }
+      .wrap.banner,
+      .wrap.card {
+        align-items: stretch;
+      }
+      .wrap.sheet {
+        align-items: center;
+        justify-content: center;
+        background: rgba(8, 10, 14, 0.62);
+      }
+      .panel {
+        position: relative;
+        flex: 1;
+        display: flex;
+        gap: 10px;
+        padding: 14px 14px 14px 16px;
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+        overflow: hidden;
+      }
+      .wrap.sheet .panel {
+        flex: none;
+        width: min(420px, 86%);
+        flex-direction: column;
+        gap: 6px;
+        padding: 22px 24px 18px;
+        border-radius: 16px;
+      }
+      .rail {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        width: 4px;
+        background: var(--accent);
+      }
+      .txt {
+        flex: 1;
+        min-width: 0;
+      }
+      .head {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        /* 右上角留给 ✕，时间别钻到按钮底下 */
+        padding-right: 18px;
+      }
+      /* 闹钟倒计时的主体就是这个数字 */
+      .cd {
+        margin: 2px 0 0;
+        font-size: 34px;
+        font-weight: 650;
+        line-height: 1.15;
+        letter-spacing: 0.5px;
+        font-variant-numeric: tabular-nums;
+      }
+      .hintl {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .ttl {
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 0.2px;
+      }
+      .wrap.sheet .ttl {
+        font-size: 19px;
+      }
+      .at {
+        margin-left: auto;
+        font-size: 11px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .bdy {
+        margin: 5px 0 0;
+        font-size: 12.5px;
+        line-height: 1.55;
+        color: #d7dce6;
+        white-space: pre-wrap;
+      }
+      .wrap.sheet .bdy {
+        font-size: 14px;
+      }
+      .acts {
+        display: none;
+        gap: 8px;
+        margin-top: 16px;
+      }
+      .wrap.card .acts,
+      .wrap.sheet .acts {
+        display: flex;
+        justify-content: flex-end;
+      }
+      button {
+        font: inherit;
+        color: var(--fg);
+        background: var(--btn);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 6px 12px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: rgba(255, 255, 255, 0.18);
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: transparent;
+        color: #fff;
+      }
+      button.primary:hover {
+        filter: brightness(1.08);
+      }
+      .x {
+        position: absolute;
+        right: 8px;
+        top: 7px;
+        padding: 1px 6px;
+        font-size: 12px;
+        line-height: 1.4;
+        border-radius: 6px;
+        background: transparent;
+        border: none;
+        color: var(--muted);
+      }
+      .x:hover {
+        color: var(--fg);
+        background: rgba(255, 255, 255, 0.12);
+      }
+      .wrap.sheet .x {
+        display: none;
+      }
+      .wrap.hard .x {
+        display: none;
+      }
+      .prog {
+        position: absolute;
+        left: 0;
+        bottom: 0;
+        height: 2px;
+        width: 100%;
+        background: rgba(255, 255, 255, 0.08);
+      }
+      .prog i {
+        display: block;
+        height: 100%;
+        width: 100%;
+        background: var(--accent);
+        transform-origin: left center;
+        animation: drain linear forwards;
+      }
+      @keyframes drain {
+        from {
+          transform: scaleX(1);
+        }
+        to {
+          transform: scaleX(0);
+        }
+      }
+      .tip {
+        margin-top: 12px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/reminder.ts"></script>
+  </body>
+</html>
