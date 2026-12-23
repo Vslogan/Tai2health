@@ -496,6 +496,11 @@ pub struct Balloon {
     guid: windows::core::GUID,
 }
 
+// SAFETY: 这里的 `HWND` 只是一个标识值（我们从不解引用它，只把它填进 `NOTIFYICONDATAW.hWnd`），
+// 而 `Shell_NotifyIconW` 本身允许从任意线程调用。整个进程里只有提醒工作线程持有它，
+// `Drop`（注销条目）也只发生在那条线程上，所以把它 move 进线程是安全的。
+unsafe impl Send for Balloon {}
+
 /// 把字符串按 UTF-16 写进定长缓冲区（留好结尾的 0，超长就截断）。
 fn utf16_into(src: &str, dst: &mut [u16]) {
     let mut it = src.encode_utf16();
