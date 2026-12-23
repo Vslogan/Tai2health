@@ -996,7 +996,7 @@ struct Native {
 pub fn camera_devices(formats: bool) -> Vec<Device> {
     com_init();
     mf_init();
-    unsafe {
+    {
         let Ok(attrs) = video_source_attrs() else { return Vec::new() };
         let Some(list) = activate_list(&attrs) else { return Vec::new() };
         let mut out = Vec::new();
@@ -1251,7 +1251,7 @@ fn negotiate(
     for &i in order.iter().take(8) {
         let nat = &list[i];
         // 1) 先原样设上原生类型（属性齐全，一般不会被打回）
-        if let Err(e) = reader.SetCurrentMediaType(FIRST_VIDEO_STREAM, None, &nat.ty) {
+        if let Err(e) = unsafe { reader.SetCurrentMediaType(FIRST_VIDEO_STREAM, None, &nat.ty) } {
             last = fail(&format!("选用 {}", nat.info.label()), e);
             continue;
         }
