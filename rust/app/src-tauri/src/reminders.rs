@@ -726,11 +726,13 @@ pub fn alarm_hint(cron: String) -> String {
     }
 }
 
-/// 「关闭这张卡片」：`hush = true` 时连本次到点一起静音（安静到下次）。
+/// 关掉弹层。`card` = 屏幕上那张是倒计时卡片：`dismiss` 只是这次不再挂出来，到点照响；
+/// `hush` = 「安静到下次」，本次到点连提示音一起跳过。已经响过的那条点「知道了」什么都不用记，
+/// 否则 `dismiss` 会拿**下一次**的时刻当本次用，把明天的倒计时卡片也静音掉。
 #[tauri::command]
-pub fn alarm_close(st: tauri::State<AppState>, ids: Vec<usize>, hush: bool) {
+pub fn alarm_close(st: tauri::State<AppState>, ids: Vec<usize>, hush: bool, card: bool) {
     let t = now();
-    {
+    if hush || card {
         let mut e = st.alarms.lock();
         for idx in ids {
             if hush {

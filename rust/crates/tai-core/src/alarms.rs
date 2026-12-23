@@ -163,7 +163,13 @@ impl Engine {
 
     /// 卡片被点掉：这一次不再挂出来，到点照样响。`showing` 留给下一次 tick 发 Clear
     ///（外壳自己会立刻收起窗口，这里只需要不再重复挂回来）。
+    ///
+    /// 只对**正在显示卡片**的那条生效：已经响过的那条再点一次不该把下一次 occurrence 的
+    /// 倒计时也顺手静音掉（`next` 那时已经指向明天了）。
     pub fn dismiss(&mut self, idx: usize) {
+        if self.showing != Some(idx) {
+            return;
+        }
         if let Some(due) = self.next.get(&idx).copied() {
             self.dismissed.insert(idx, due);
         }
@@ -527,6 +533,9 @@ mod tests {
         assert!(e.tick(&items, true, at(1, 5, 14, 50)).is_empty());
         // 到点照常响
         assert_eq!(e.tick(&items, true, at(1, 5, 15, 0)), vec![Event::Ring { idx: 0, due: at(1, 5, 15, 0) }]);
+        // 响完再点一次「知道了」不该把明天的卡片也顺手静音（那时 next 已经指向下一天了）
+        e.dismiss(0);
+        assert!(e.tick(&items, true, at(1, 6, 14, 40)).contains(&Event::Show { idx: 0, due: at(1, 6, 15, 0) }));
     }
 
     #[test]

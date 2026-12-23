@@ -416,8 +416,13 @@ pub fn run() {
                         // 所有规则一起闭嘴十分钟：开会、赶 deadline 时用得上，不影响之后的计时。
                         let st = app.state::<AppState>();
                         let t = chrono::Local::now().naive_local();
-                        st.shared.reminders.lock().hush_all(t, 10);
-                        if let Some(h) = st.reminders.lock().clone() {
+                        let shared = st.shared.clone();
+                        // 先把句柄取出来再放开 `st`：`if let` 的临时量会活到整个分支结束，
+                        // 直接把 `st.reminders.lock().clone()` 写进 `if let` 会让借用的守卫活过 `st` 本身（E0597）。
+                        let host = st.reminders.lock().clone();
+                        drop(st);
+                        shared.reminders.lock().hush_all(t, 10);
+                        if let Some(h) = host {
                             h.hide();
                         }
                     }

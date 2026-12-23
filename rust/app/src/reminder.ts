@@ -64,7 +64,9 @@ function act(kind: "ack" | "later") {
   if (p.kind === "alarm") {
     // 倒计时卡片上的「知道了」= 只收卡片（到点照样响）；「安静到下次」= 本次一起静音。
     const ids = p.ids?.length ? p.ids : p.idx == null ? [] : [p.idx];
-    invoke("alarm_close", { ids, hush: kind === "later" }).catch(() => undefined);
+    // 只有「还在倒计时的卡片」需要记 dismiss；已经响过的那条点掉就算完了（不然会把下一次的卡片也静音）。
+    const card = p.id.startsWith("alarm-card");
+    invoke("alarm_close", { ids, hush: kind === "later", card }).catch(() => undefined);
     return;
   }
   invoke(kind === "ack" ? "reminder_ack" : "reminder_snooze", kind === "ack" ? { id: p.id } : { id: p.id, mins: LATER_MINS }).catch(

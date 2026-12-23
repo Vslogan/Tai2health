@@ -775,7 +775,7 @@ export const api = {
   alarmStatus: () => call<AlarmRow[]>("alarm_status"),
   /** 输入框旁边那句「下次：…」（解析失败也是中文一句）。 */
   alarmHint: (cron: string) => call<string>("alarm_hint", { cron }),
-  alarmClose: (ids: number[], hush: boolean) => call<void>("alarm_close", { ids, hush }),
+  alarmClose: (ids: number[], hush: boolean, card: boolean) => call<void>("alarm_close", { ids, hush, card }),
   alarmPreview: (idx: number) => call<boolean>("alarm_preview", { idx }),
 
   clearRange: (start: string, end: string) => call<void>("clear_range", { start, end }),
