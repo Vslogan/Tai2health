@@ -225,6 +225,9 @@ onBeforeUnmount(() => {
         </div>
         <p v-if="fmtSizes.length" class="tip">这台支持：{{ fmtSizes.join("，") }}{{ (cam?.formats.length ?? 0) > 8 ? "…" : "" }}</p>
         <p v-else class="tip">默认只列设备名；点「读取支持格式」会临时开一下设备（指示灯可能闪一下），列出来才能点名格式。</p>
+        <p v-if="p.Format && fourccs.length && !fourccs.includes(p.Format)" class="tip warn">
+          这台设备没报过 {{ p.Format }}，实际会退回自动挑选（下面状态行会写最终用了哪种）。
+        </p>
       </div>
 
       <div class="stage" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up">
@@ -491,6 +494,9 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   padding: 2px 9px;
   cursor: pointer;
+}
+.tip.warn {
+  color: var(--destructive);
 }
 .pill.on {
   color: var(--primary-text);
