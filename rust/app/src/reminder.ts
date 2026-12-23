@@ -96,16 +96,22 @@ function render(f: Payload) {
   const accent = ACCENT[f.level] ?? ACCENT.info;
   const isAlarm = f.kind === "alarm";
   const showX = f.ackOnly ? "" : `<button class="x" data-act="ack" title="${isAlarm ? "关闭" : "知道了"}">✕</button>`;
-  const laterLabel = isAlarm ? "安静到下次" : `稍后 ${LATER_MINS} 分钟`;
-  const okLabel = isAlarm ? "知道了" : "知道了";
+  // 按钮跟着语义走：倒计时卡片没什么可「确认」的，只留「安静到下次」（✕ = 只收卡片，到点照响）；
+  // 到点那条才需要「知道了」。健康横幅本来就没有按钮（不挡手，看完自己走）。
+  const isCard = isAlarm && f.id.startsWith("alarm-card");
+  const buttons: { act: "ack" | "later"; label: string; primary?: boolean }[] = [];
+  if (isCard) buttons.push({ act: "later", label: "安静到下次", primary: true });
+  else if (isAlarm) buttons.push({ act: "ack", label: "知道了", primary: true });
+  else {
+    buttons.push({ act: "later", label: `稍后 ${LATER_MINS} 分钟` });
+    buttons.push({ act: "ack", label: "知道了", primary: true });
+  }
   const acts =
-    form === "banner"
+    form === "banner" || !buttons.length
       ? ""
-      : `<div class="acts">
-          ${isAlarm && f.id.startsWith("alarm-card") ? `<button data-act="later">${esc(laterLabel)}</button>` : ""}
-          ${!isAlarm ? `<button data-act="later">${esc(laterLabel)}</button>` : ""}
-          <button class="primary" data-act="ack">${esc(okLabel)}</button>
-        </div>`;
+      : `<div class="acts">${buttons
+          .map((b) => `<button${b.primary ? ' class="primary"' : ""} data-act="${b.act}">${esc(b.label)}</button>`)
+          .join("")}</div>`;
   const dur = Math.max(1, f.seconds);
   const cd = f.countdown ? `<div class="cd">${esc(f.countdown)}</div>` : "";
   const hint = f.countdown || !f.hint ? "" : `<div class="hintl">${esc(f.hint)}</div>`;

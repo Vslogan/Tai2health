@@ -49,6 +49,8 @@ enum Msg {
     Show(Box<Fired>),
     Popup(Box<Popup>),
     Hide,
+    /// 只收掉某一类弹层（闹钟改配置时不该顺手把健康横幅关掉）。
+    HideKind(&'static str),
     Quit,
 }
 
@@ -109,6 +111,11 @@ impl ReminderHost {
     /// 立刻收起当前提醒（设置页关掉、托盘「安静一会儿」）。
     pub fn hide(&self) {
         self.send(Msg::Hide);
+    }
+
+    /// 只收掉 `kind` 那一类（`reminder` / `alarm`），屏幕上不是它就什么都不做。
+    pub(crate) fn hide_kind(&self, kind: &'static str) {
+        self.send(Msg::HideKind(kind));
     }
 
     /// 设置页的「立即预览」：用给定样式显示一条示例提醒。
@@ -215,6 +222,11 @@ impl Worker {
                 Ok(Msg::Show(f)) => self.show(*f),
                 Ok(Msg::Popup(p)) => self.present(*p),
                 Ok(Msg::Hide) => self.hide(),
+                Ok(Msg::HideKind(k)) => {
+                    if self.kind == k {
+                        self.hide();
+                    }
+                }
                 Ok(Msg::Quit) => break,
                 Err(RecvTimeoutError::Timeout) => {
                     if Instant::now() >= self.next_alarm {
@@ -599,7 +611,7 @@ pub fn reminder_status(st: tauri::State<AppState>) -> Status {
         enabled: cfg.reminders.is_enabled,
         keys: st.keys.lock().watching(),
         active_secs: e.active_secs(t),
-        dnd: cfg.reminders.in_dnd(t.hour() * 60 + t.minute()),
+        dnd: cfg.reminders.in_dnd(t.hour() as i32 * 60 + t.minute() as i32),
         fired_today: e.today().len(),
     }
 }
@@ -729,7 +741,7 @@ pub fn alarm_close(st: tauri::State<AppState>, ids: Vec<usize>, hush: bool) {
         }
     }
     if let Some(h) = st.reminders.lock().clone() {
-        h.hide();
+        h.hide_kind("alarm");
     }
 }
 
@@ -759,14 +771,14 @@ pub fn alarm_preview(st: tauri::State<AppState>, idx: usize) -> bool {
         "at": t.format("%H:%M").to_string(),
         "form": st2.form,
         "opacity": st2.opacity,
-        "seconds": 20,
-        "progress": st2.show_progress,
-        "ackOnly": false,
-        "sticky": false,
+        "seconds": if manual { 0 } else { 20 },
+        "progress": st2.show_progress && !manual,
+        // 「必须手动点掉」的条目，预览就该是必须手动点掉的样子
+        "ackOnly": manual,
+        "sticky": manual,
         "countdown": null,
         "hint": alarms_hint(it),
     });
-    let _ = manual;
     match st.reminders.lock().clone() {
         Some(h) => {
             h.popup(Popup { payload, style: st2, kind: "alarm" });
@@ -776,12 +788,11 @@ pub fn alarm_preview(st: tauri::State<AppState>, idx: usize) -> bool {
     }
 }
 
-/// 配置保存后：cron 改了就让缓存的下一次时刻作废。
-pub fn alarms_changed(app: &AppHandle, on: bool) {
+/// 配置保存后调用：cron 改了 / 条目增删了，缓存的下一次时刻一律作废（不拿旧时刻补响），
+/// 屏幕上那张倒计时卡片也一起收掉——它显示的是已经被改掉的条目。健康横幅不受影响。
+pub fn alarms_changed(app: &AppHandle) {
     app.state::<AppState>().alarms.lock().forget();
-    if !on {
-        if let Some(h) = app.state::<AppState>().reminders.lock().clone() {
-            h.hide();
-        }
+    if let Some(h) = app.state::<AppState>().reminders.lock().clone() {
+        h.hide_kind("alarm");
     }
 }
