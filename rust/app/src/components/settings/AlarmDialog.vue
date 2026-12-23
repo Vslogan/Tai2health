@@ -66,6 +66,8 @@ function drop(i: number) {
 const hints = ref<Record<number, string>>({});
 const bad = computed(() => Object.values(hints.value).filter((h) => h.startsWith("无法解析")).length);
 let timer: number | undefined;
+/** 已经生效（保存过）的下一次时刻：`alarm_status()` 读的是磁盘上那份配置。 */
+const live = ref<Record<number, string>>({});
 
 function check() {
   if (!isTauri) return;
@@ -83,13 +85,24 @@ function check() {
         hints.value[k] = `无法解析：${typeof e === "string" ? e : ""}`;
       }
     }
+    try {
+      const rows = await api.alarmStatus();
+      const map: Record<number, string> = {};
+      for (const r of rows) map[r.idx] = r.next ?? "不会触发";
+      live.value = map;
+    } catch {
+      live.value = {};
+    }
   }, 320);
 }
 
 async function preview(i: number) {
   if (!isTauri) return toast("请在桌面版里预览", "error");
   const ok = await api.alarmPreview(i).catch(() => false);
-  toast(ok ? "已弹出一条预览" : "预览没弹出来（提醒窗口没起来？）", ok ? "info" : "error");
+  toast(
+    ok ? "已按保存的样式弹出一条预览" : "预览用的是已保存那份配置：这条还没存上（离开本窗口后会自动保存）",
+    ok ? "info" : "error",
+  );
 }
 
 function clamp(n: number | string, lo: number, hi: number): number {
@@ -165,6 +178,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="ir">
           <span class="hint" :class="{ err: hints[i]?.startsWith('无法解析') }">{{ hints[i] || " " }}</span>
+          <span v-if="live[i]" class="live">生效中 {{ live[i] }}</span>
           <Button size="sm" variant="ghost" icon="bell" @click="preview(i)">试一下</Button>
         </div>
       </div>
@@ -378,6 +392,14 @@ onBeforeUnmount(() => {
 }
 .hint.err {
   color: var(--destructive);
+}
+.live {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 8px;
 }
 .styles {
   display: grid;
