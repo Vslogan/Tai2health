@@ -283,6 +283,8 @@ struct LiveState {
     feat: Feat,
     error: Option<String>,
     device: String,
+    /// 现在是怎么拿到画面的（`640×480 NV12 → 自己转`），设置页直接显示，出问题一眼能看出用了哪条路。
+    mode: String,
     frames: u64,
     updated: Option<Instant>,
     /// 连续没拍成的次数：放弃这一轮空闲检测用（见 [`Live::observe`]）。
@@ -316,6 +318,8 @@ pub struct Snap {
     /// 摄像头不可用的原因（None = 正常）。
     pub error: Option<String>,
     pub device: String,
+    /// 取帧路径（见 `Live::set_mode`）；空 = 还没成功打开过。
+    pub mode: String,
 }
 
 impl Live {
@@ -407,6 +411,11 @@ impl Live {
         self.state.lock().device = name.to_string();
     }
 
+    /// 记录当前取帧路径（哪台设备最终以什么格式在跑）。
+    pub fn set_mode(&self, mode: &str) {
+        self.state.lock().mode = mode.to_string();
+    }
+
     /// 记录一帧的判定（摄像头线程调用），返回是否已确认无人。
     pub fn note_frame(&self, cfg: &Presence, feat: Feat, cells: Vec<u32>, now: NaiveDateTime) -> bool {
         let g = guess(&feat, cfg.reference, cfg.absent_ratio());
@@ -465,6 +474,7 @@ impl Live {
             age_secs: st.updated.map(|at| at.elapsed().as_secs() as i64),
             error: st.error.clone(),
             device: st.device.clone(),
+            mode: st.mode.clone(),
         }
     }
 
@@ -542,6 +552,8 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
         crate::win::com_init();
         let mut cam: Option<crate::win::Camera> = None;
         let mut last_frame = Instant::now();
+        // 「用哪台、什么格式」的指纹：设置页一改就重开，不用等应用重启。
+        let mut sig = String::new();
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(POLL);
             let cfg = shared.config.read().presence.clone();
@@ -563,16 +575,32 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
                 }
                 continue;
             }
+            let want_sig = format!("{}|{}|{}|{}", cfg.device, cfg.device_index, cfg.format, cfg.max_w);
+            if cam.is_some() && want_sig != sig {
+                log::info!("presence: camera target changed, reopening");
+                cam = None;
+                live.set_camera_on(false);
+                live.set_mode("");
+            }
             if cam.is_none() {
-                match crate::win::Camera::open(cfg.device_index.max(0) as usize) {
+                let t = crate::win::Target {
+                    link: cfg.device.clone(),
+                    index: cfg.device_index,
+                    format: cfg.format.clone(),
+                    max_w: cfg.max_w,
+                };
+                match crate::win::Camera::open(&t) {
                     Ok(c) => {
-                        log::info!("presence: camera open ({})", if c.device().is_empty() { "未命名设备" } else { c.device() });
+                        log::info!("presence: camera open ({}) via {}", if c.device().is_empty() { "未命名设备" } else { c.device() }, c.mode());
                         live.set_device(c.device());
+                        live.set_mode(c.mode());
+                        sig = want_sig;
                         live.set_camera_on(true);
                         cam = Some(c);
                     }
                     Err(e) => {
                         log::warn!("presence: camera open failed: {e}");
+                        live.set_mode("");
                         live.note_error(&e);
                         if snap {
                             live.snapshot_finish(live.snap_seq_load());
@@ -591,6 +619,7 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
             let frame = match c.frame() {
                 Ok(Some(f)) => Some(f),
                 Ok(None) => {
+                    live.set_mode("");
                     live.note_error("摄像头没有返回画面");
                     cam = None;
                     live.set_camera_on(false);
