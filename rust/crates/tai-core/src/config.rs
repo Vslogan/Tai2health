@@ -190,7 +190,8 @@ pub struct Presence {
     pub recheck_secs: u32,
     /// 连续几帧判无人才算离座（防误判）。
     pub confirm: u32,
-    /// 没有新请求后摄像头保持打开的秒数（避免每 20 秒重开一次，也保证指示灯不久留）。
+    /// 一次拍照最多允许开着摄像头多少秒（硬超时，实际生效范围 5~12 秒）。正常情况下只开 1~2 秒：
+    /// 拍一张就释放设备，别的程序随时能用，指示灯不长亮。
     pub keep_secs: u32,
     /// 标定区域。
     pub roi: Roi,
@@ -211,7 +212,7 @@ impl Default for Presence {
             idle_secs: 60,
             recheck_secs: 20,
             confirm: 2,
-            keep_secs: 45,
+            keep_secs: 12,
             roi: Roi::default(),
             reference: 0.0,
             sensitivity: 0.65,

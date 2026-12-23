@@ -182,7 +182,8 @@ export interface PresenceSnap {
   mode: string;
 }
 export interface PresenceSnapshot {
-  file: string;
+  /** 标定底图的 PNG 字节（serde 的数字数组）。只在内存里，磁盘上没有这张图。 */
+  png: number[];
   width: number;
   height: number;
   score: number;
@@ -825,11 +826,6 @@ export function iconUrl(file: string | undefined | null): string {
   if (i < 0) return "";
   const rel = norm.slice(i);
   return isTauri ? convertFileSrc(rel, "taiicon") : "";
-}
-
-/** 标定底图的 URL（`Presence/calibrate.png`，后端对这一路径回 no-store，加 # 让 <img> 每次重画）。 */
-export function presenceImageUrl(): string {
-  return isTauri ? convertFileSrc("Presence/calibrate.png", "taiicon") : "";
 }
 
 /** Category icons are stored as the C# pack URI so the old app can still read them. */

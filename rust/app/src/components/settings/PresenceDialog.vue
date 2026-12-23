@@ -1,12 +1,15 @@
 <script setup lang="ts">
-// 摄像头在座检测的标定窗口（2.0.1）。
+// 摄像头在座检测的标定窗口。
 //
-// 一张抓拍底图 + 可拖拽的标定区域。判定只看框里的内容，所以框画得准不准直接决定效果：
-//   1) 人坐在镜头前点「抓拍一帧」；2) 把框拖到上半身/脸部大致范围；3) 再点一次「抓拍」并把看到的占比记为参考值；
-//   4) 「立即检测」验证一次（应显示"有人"）。走开几十秒后再点，应显示"无人"。
-// 画面只在内存里参与计算，唯一落盘的是这张标定底图（Data/Presence/calibrate.png），可随时删除。
+// 布局按「先拍一张 → 画框 → 记参考值 → 调节奏」的顺序分三组，左边是画面与动作，右边是设置。
+// 2.0.5 起的两件事决定了这里的写法：
+//   1) 摄像头按拍照的方式用——点一次开设备约 1~2 秒、取一张就释放，所以底图必须现拍，不显示旧文件；
+//   2) 照片不落盘——后端把 PNG 字节随命令返回，前端转成 object URL 显示，关掉窗口即回收。
+//
+// 标定流程：人坐在镜头前点「抓拍一帧」→ 把框拖到上半身大致范围 → 再拍一次并「记下参考值」→
+// 「立即检测」验证（应显示有人）。走开几十秒再点，应显示无人。
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { api, isTauri, presenceImageUrl, type Presence, type PresenceCam, type PresenceSnapshot } from "../../lib/api";
+import { api, isTauri, type Presence, type PresenceCam, type PresenceSnapshot } from "../../lib/api";
 import { toast } from "../../lib/store";
 import { Button, Dialog, IconButton, Input } from "../ui";
 import Icon from "../Icon.vue";
@@ -16,7 +19,8 @@ const open = defineModel<boolean>("open", { required: true });
 
 const p = computed(() => props.presence);
 const img = ref<HTMLImageElement | null>(null);
-const src = ref("");
+/** 底图的 object URL（内存里的 PNG，关掉窗口就 revoke）。 */
+const shotUrl = ref("");
 const busy = ref(false);
 const checking = ref(false);
 const snap = ref<PresenceSnapshot | null>(null);
@@ -24,10 +28,17 @@ const err = ref("");
 /** 占比参考值（抓拍后由「记下参考值」写入）。 */
 const lastScore = ref<number | null>(null);
 
-const GHOST = "拖出的框就是判定区域：只框住你坐着时会占住的那部分画面。";
+const GHOST = "先点下面的「抓拍一帧」：摄像头只在这一刻被打开约 1~2 秒。";
 
-function url() {
-  return isTauri ? presenceImageUrl() : "";
+function revoke() {
+  if (!shotUrl.value) return;
+  URL.revokeObjectURL(shotUrl.value);
+  shotUrl.value = "";
+}
+function showShot(s: PresenceSnapshot) {
+  if (!s.png?.length) return;
+  revoke();
+  shotUrl.value = URL.createObjectURL(new Blob([new Uint8Array(s.png)], { type: "image/png" }));
 }
 
 async function grab() {
@@ -38,7 +49,7 @@ async function grab() {
     const s = await api.presenceSnapshot();
     snap.value = s;
     lastScore.value = s.score;
-    src.value = `${url()}#${Date.now()}`;
+    showShot(s);
     await img.value?.decode().catch(() => {});
     toast(s.score > 0 ? `已抓拍，区域占比 ${(s.score * 100).toFixed(0)}%` : "已抓拍");
   } catch (e) {
@@ -54,9 +65,9 @@ async function check() {
   err.value = "";
   try {
     const s = await api.presenceCheck();
-    snap.value = { file: "", width: 0, height: 0, score: s.score, state: s };
+    // 只更新判定结果，底图留着（没有底图时不显示画面，也不需要为此再开一次设备）。
+    snap.value = { png: [], width: 0, height: 0, score: s.score, state: s };
     lastScore.value = s.score;
-    src.value = `${url()}#${Date.now()}`;
     toast(s.guess === "absent" ? "这一帧判为无人" : s.guess === "present" ? "这一帧判为有人" : "判不出来，请看下方原因");
   } catch (e) {
     err.value = typeof e === "string" ? e : String(e);
@@ -141,7 +152,7 @@ const clamp = (v: number) => Math.min(1, Math.max(0, v));
 
 function down(e: PointerEvent) {
   const host = e.currentTarget as HTMLElement;
-  if (!src.value) return;
+  if (!shotUrl.value) return;
   host.setPointerCapture(e.pointerId);
   dragFrom.value = point(e, host);
   dragging.value = dragFrom.value;
@@ -171,142 +182,293 @@ const roiStyle = computed(() => ({
   width: `${p.value.Roi.W * 100}%`,
   height: `${p.value.Roi.H * 100}%`,
 }));
+const roiText = computed(() => {
+  const r = p.value.Roi;
+  return `左 ${(r.X * 100).toFixed(0)}% · 上 ${(r.Y * 100).toFixed(0)}% · 宽 ${(r.W * 100).toFixed(0)}% · 高 ${(r.H * 100).toFixed(0)}%`;
+});
 
+// ---------------------------------------------------------------- 状态读法
 const st = computed(() => snap.value?.state ?? null);
 const stateText = computed(() => {
   const s = st.value;
-  if (!s) return "还没检测";
+  if (!s) return "还没拍过";
   if (s.error) return s.error;
   const g = s.guess === "present" ? "有人" : s.guess === "absent" ? "无人" : s.guess === "dark" ? "画面太暗" : s.guess === "roi" ? "区域太小" : "未测";
   return `最近一帧：${g} · 占比 ${(s.score * 100).toFixed(0)}% · 亮度 ${s.luma.toFixed(0)} · 动静 ${s.motion.toFixed(0)}`;
 });
 const ok = computed(() => !!st.value && !st.value.error && st.value.guess !== "");
+/** 距今多久没结果（拍一张就走，所以这里能看出它确实松开了设备）。 */
+const ageText = computed(() => {
+  const a = st.value?.ageSecs;
+  if (a === null || a === undefined) return "从未";
+  if (a < 60) return `${a} 秒前`;
+  if (a < 3600) return `${(a / 60).toFixed(0)} 分钟前`;
+  return `${(a / 3600).toFixed(1)} 小时前`;
+});
 
 watch(open, (v) => {
   if (!v) {
-    src.value = "";
+    revoke();
     snap.value = null;
     lastScore.value = null;
     err.value = "";
-  } else {
-    // 之前抓拍过就先显示出来，省一次开摄像头
-    src.value = url();
-    if (!cams.value.length) void loadCams(false);
+  } else if (!cams.value.length) {
+    void loadCams(false);
   }
 });
 
-onBeforeUnmount(() => {
-  src.value = "";
-});
+onBeforeUnmount(revoke);
 </script>
 
 <template>
-  <Dialog v-model:open="open" title="标定在座检测区域" :width="620" description="人坐在镜头前抓拍一帧，把框拖到你上半身大致占住的位置，再记下参考值。">
-    <div class="body">
-      <div class="cams">
-        <div class="row">
-          <span class="lbl">摄像头</span>
-          <select class="sel" :value="cams.findIndex((c) => c === cam)" @change="pickCam(Number(($event.target as HTMLSelectElement).value))">
-            <option v-for="(c, i) in cams" :key="c.link || i" :value="i">{{ c.name || `摄像头 ${c.index + 1}` }}（第 {{ c.index + 1 }} 个）</option>
-            <option v-if="!cams.length" :value="-1">没找到摄像头</option>
-          </select>
-          <Button size="sm" variant="ghost" :disabled="camsBusy" @click="loadCams(false)">{{ camsBusy ? "扫描中…" : "重新扫描" }}</Button>
-          <Button size="sm" variant="ghost" :disabled="camsBusy" @click="loadCams(true)">读取支持格式</Button>
-        </div>
-        <div class="row">
-          <span class="lbl">像素格式</span>
-          <button class="pill" :class="{ on: !p.Format }" @click="p.Format = ''">自动</button>
-          <button v-for="f in fourccs" :key="f" class="pill" :class="{ on: p.Format === f }" @click="p.Format = f">{{ f }}</button>
-          <span class="grow" />
-          <span class="lbl">宽度上限</span>
-          <select class="sel" :value="p.MaxW" @change="p.MaxW = Number(($event.target as HTMLSelectElement).value)">
-            <option v-for="w in MAXW" :key="w" :value="w">{{ w === 0 ? "不限" : w }}</option>
-          </select>
-        </div>
-        <p v-if="fmtSizes.length" class="tip">这台支持：{{ fmtSizes.join("，") }}{{ (cam?.formats.length ?? 0) > 8 ? "…" : "" }}</p>
-        <p v-else class="tip">默认只列设备名；点「读取支持格式」会临时开一下设备（指示灯可能闪一下），列出来才能点名格式。</p>
-        <p v-if="p.Format && fourccs.length && !fourccs.includes(p.Format)" class="tip warn">
-          这台设备没报过 {{ p.Format }}，实际会退回自动挑选（下面状态行会写最终用了哪种）。
-        </p>
-      </div>
+  <Dialog v-model:open="open" title="标定在座检测区域" :width="880" description="人坐在镜头前抓拍一帧，把框拖到上半身大致占住的位置，再记下参考值。">
+    <div class="wrap">
+      <p class="lede">
+        <Icon name="shield" :size="13" />
+        需要判断时才开摄像头：对焦约 1 秒、拍一张、随即释放设备（指示灯不长亮，微信 / Teams 随时能用）。
+        画面只在内存里算，<b>磁盘上没有照片</b>，也不联网。
+      </p>
 
-      <div class="stage" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up">
-        <img v-if="src" ref="img" :src="src" alt="摄像头抓拍" draggable="false" />
-        <div v-else class="ph">
-          <Icon name="video" :size="22" />
-          <span>{{ GHOST }}</span>
-        </div>
-        <div v-if="src" class="roi" :class="{ live: !!dragFrom }" :style="roiStyle">
-          <span class="roi-l">{{ (p.Roi.W * 100).toFixed(0) }} × {{ (p.Roi.H * 100).toFixed(0) }}%</span>
-          <i class="h nw" /><i class="h ne" /><i class="h sw" /><i class="h se" />
-        </div>
-        <div v-if="src" class="hint">在画面上按住拖动即可重画区域</div>
-      </div>
+      <div class="cols">
+        <!-- 取景：底图 + 动作 + 结果 -->
+        <section class="col view">
+          <div class="stage" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up">
+            <img v-if="shotUrl" ref="img" :src="shotUrl" alt="摄像头抓拍" draggable="false" />
+            <div v-else class="ph">
+              <Icon name="video" :size="22" />
+              <span>{{ GHOST }}</span>
+            </div>
+            <div v-if="shotUrl" class="roi" :class="{ live: !!dragFrom }" :style="roiStyle">
+              <span class="roi-l">{{ (p.Roi.W * 100).toFixed(0) }} × {{ (p.Roi.H * 100).toFixed(0) }}%</span>
+              <i class="h nw" /><i class="h ne" /><i class="h sw" /><i class="h se" />
+            </div>
+            <div v-if="shotUrl" class="hint">按住拖动即可重画区域</div>
+          </div>
 
-      <div class="side">
-        <div class="row">
-          <Button size="sm" variant="primary" icon="camera" :loading="busy" @click="grab">抓拍一帧</Button>
-          <Button size="sm" icon="target" :loading="checking" @click="check">立即检测</Button>
-          <IconButton icon="restore" title="恢复默认区域" size="sm" @click="resetRoi" />
+          <div class="row">
+            <Button size="sm" variant="primary" icon="camera" :loading="busy" @click="grab">抓拍一帧</Button>
+            <Button size="sm" icon="ring" :loading="checking" @click="check">立即检测</Button>
+            <span class="grow" />
+            <IconButton icon="restore" title="恢复默认区域" size="sm" @click="resetRoi" />
+          </div>
+          <div class="note" :class="{ bad: !!err, good: ok && !err }">{{ err || stateText }}</div>
+          <dl class="readout">
+            <div><dt>判定区域</dt><dd>{{ roiText }}</dd></div>
+            <div><dt>设备</dt><dd>{{ st?.device || "未识别" }}</dd></div>
+            <div><dt>取帧方式</dt><dd>{{ st?.mode || "还没成功打开过" }}</dd></div>
+            <div><dt>已抓拍</dt><dd>{{ st?.frames ?? 0 }} 帧 · {{ ageText }}</dd></div>
+            <div><dt>摄像头</dt><dd>{{ st?.cameraOn ? "此刻开着" : "已释放" }}</dd></div>
+            <div><dt>离座计数</dt><dd>{{ st?.negatives ?? 0 }} / {{ p.Confirm }}</dd></div>
+          </dl>
+        </section>
+
+        <!-- 设置：三组 -->
+        <div class="col sets">
+          <div class="grp">
+            <h4><Icon name="video" :size="13" /> 取景设备</h4>
+            <div class="row">
+              <select class="sel wide" :value="cams.findIndex((c) => c === cam)" @change="pickCam(Number(($event.target as HTMLSelectElement).value))">
+                <option v-for="(c, i) in cams" :key="c.link || i" :value="i">{{ c.name || `摄像头 ${c.index + 1}` }}（第 {{ c.index + 1 }} 个）</option>
+                <option v-if="!cams.length" :value="-1">没找到摄像头</option>
+              </select>
+              <Button size="sm" variant="ghost" :disabled="camsBusy" @click="loadCams(false)">{{ camsBusy ? "扫描中…" : "重新扫描" }}</Button>
+            </div>
+            <div class="row">
+              <span class="lbl">像素格式</span>
+              <button class="pill" :class="{ on: !p.Format }" @click="p.Format = ''">自动</button>
+              <button v-for="f in fourccs" :key="f" class="pill" :class="{ on: p.Format === f }" @click="p.Format = f">{{ f }}</button>
+              <Button size="sm" variant="ghost" :disabled="camsBusy" @click="loadCams(true)">读取支持格式</Button>
+            </div>
+            <div class="row">
+              <span class="lbl">宽度上限</span>
+              <select class="sel" :value="p.MaxW" @change="p.MaxW = Number(($event.target as HTMLSelectElement).value)">
+                <option v-for="w in MAXW" :key="w" :value="w">{{ w === 0 ? "不限" : w }}</option>
+              </select>
+              <span class="muted">在座检测只要看清有没有人，小图更省电也更快</span>
+            </div>
+            <p v-if="fmtSizes.length" class="tip">这台支持：{{ fmtSizes.join("，") }}{{ (cam?.formats.length ?? 0) > 8 ? "…" : "" }}</p>
+            <p v-else class="tip">点「读取支持格式」会临时开一下设备（指示灯闪一下）列出手动的选项；不点也能用，程序会自己试。</p>
+            <p v-if="p.Format && fourccs.length && !fourccs.includes(p.Format)" class="tip bad">
+              这台设备没报过 {{ p.Format }}，实际会退回自动挑选（左侧「取帧方式」会写最终用了哪种）。
+            </p>
+          </div>
+
+          <div class="grp">
+            <h4><Icon name="ring" :size="13" /> 判定与参考值</h4>
+            <div class="row">
+              <Button size="sm" variant="outline" :disabled="lastScore === null" @click="useReference">
+                记下参考值{{ lastScore !== null ? ` ${(lastScore * 100).toFixed(0)}%` : "" }}
+              </Button>
+              <select v-model.number="p.Sensitivity" class="sel">
+                <option :value="0.5">保守（更难判离座）</option>
+                <option :value="0.65">标准</option>
+                <option :value="0.8">激进（更快判离座）</option>
+              </select>
+            </div>
+            <p class="tip">
+              参考值 = 你坐在原位时框内的肤色占比（当前 {{ (p.Reference * 100).toFixed(0) }}%）。
+              占比掉到它的 {{ (p.Sensitivity * 100).toFixed(0) }}% 以下（即 {{ (p.Reference * p.Sensitivity * 100).toFixed(0) }}%）就开始往「无人」计数。
+            </p>
+            <p class="tip">框只该框住你坐着时会占住的那部分画面：把椅子、猫窝、门都框进去会误判成「一直有人」。</p>
+          </div>
+
+          <div class="grp">
+            <h4><Icon name="clock" :size="13" /> 什么时候拍一张</h4>
+            <div class="grid">
+              <label>
+                <span>空闲多久后开始看</span>
+                <Input v-model.number="p.IdleSecs" type="number" size="sm" class="num" />
+                <em>秒</em>
+              </label>
+              <label>
+                <span>持续空闲时复查</span>
+                <Input v-model.number="p.RecheckSecs" type="number" size="sm" class="num" />
+                <em>秒</em>
+              </label>
+              <label>
+                <span>连续几次无人</span>
+                <Input v-model.number="p.Confirm" type="number" size="sm" class="num" />
+                <em>次</em>
+              </label>
+            </div>
+            <p class="tip">
+              每次复查就是「开设备 → 对焦 → 拍一张 → 关设备」，约 1~2 秒；其余时间摄像头是释放的。
+              连着 3 次拍不成（被占用、驱动不给格式）就放弃这一轮，退回原来的「5 分钟无键鼠输入才算离开」，不会误停统计。
+            </p>
+          </div>
         </div>
-        <div class="note" :class="{ bad: !!err, good: ok && !err }">{{ err || stateText }}</div>
-        <div class="row">
-          <Button size="sm" variant="outline" :disabled="lastScore === null" @click="useReference">
-            记下参考值{{ lastScore !== null ? ` ${(lastScore * 100).toFixed(0)}%` : "" }}
-          </Button>
-          <span class="muted">参考值 = 你坐在原位时的占比；占比掉到它的
-            {{ (p.Sensitivity * 100).toFixed(0) }}% 以下就开始算无人：{{ (p.Reference * 100).toFixed(0) }}%</span>
-        </div>
-        <div class="grid">
-          <label>
-            <span>空闲多久后开始看</span>
-            <Input v-model.number="p.IdleSecs" type="number" size="sm" class="num" />
-            <em>秒</em>
-          </label>
-          <label>
-            <span>持续空闲时复查</span>
-            <Input v-model.number="p.RecheckSecs" type="number" size="sm" class="num" />
-            <em>秒</em>
-          </label>
-          <label>
-            <span>连续几次无人</span>
-            <Input v-model.number="p.Confirm" type="number" size="sm" class="num" />
-            <em>次</em>
-          </label>
-          <label>
-            <span>灵敏度</span>
-            <select v-model.number="p.Sensitivity" class="sel">
-              <option :value="0.5">保守（更难判离座）</option>
-              <option :value="0.65">标准</option>
-              <option :value="0.8">激进（更快判离座）</option>
-            </select>
-          </label>
-        </div>
-        <p class="tip">
-          判定只看单帧、连续几次一致才算数，不保存画面、不联网。判不出来（没摄像头、被占用、太暗）时自动退回原来的「5 分钟无键鼠输入才算离开」，
-          不会误停统计。
-        </p>
       </div>
     </div>
 
     <template #footer>
-      <span class="muted">摄像头：{{ st?.cameraOn ? "开着" : "关着" }} · 已抓 {{ st?.frames ?? 0 }} 帧 · 设备 {{ st?.device || "未识别" }}{{ st?.mode ? ` · ${st.mode}` : "" }}</span>
+      <span class="muted">{{ st?.mode ? `${st.mode} · ` : "" }}摄像头 {{ st?.cameraOn ? "此刻开着" : "已释放" }}</span>
       <Button size="sm" @click="open = false">完成</Button>
     </template>
   </Dialog>
 </template>
 
 <style scoped>
-.body {
+.wrap {
   display: flex;
-  gap: 12px;
-  align-items: flex-start;
+  flex-direction: column;
+  gap: 10px;
+}
+.lede {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--muted);
+  font-size: var(--fs-xs);
+  line-height: 16px;
+  color: var(--muted-foreground);
+}
+.cols {
+  display: grid;
+  grid-template-columns: 372px 1fr;
+  gap: 16px;
+  align-items: start;
+}
+.col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.sets {
+  gap: 14px;
+}
+.grp {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.grp h4 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 0 1px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--foreground);
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.grow {
+  flex: 1;
+}
+.lbl {
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.muted {
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+}
+.tip {
+  margin: 0;
+  font-size: var(--fs-xs);
+  line-height: 16px;
+  color: var(--muted-foreground);
+}
+.tip.bad {
+  color: var(--destructive);
+}
+.readout {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px 10px;
+  margin: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.readout > div {
+  display: flex;
+  gap: 5px;
+  min-width: 0;
+}
+.readout dt {
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.readout dd {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.note {
+  font-size: var(--fs-xs);
+  line-height: 16px;
+  color: var(--muted-foreground);
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--muted);
+  word-break: break-word;
+}
+.note.bad {
+  color: var(--destructive);
+}
+.note.good {
+  color: var(--primary-text);
 }
 .stage {
   position: relative;
-  flex: none;
-  width: 320px;
-  height: 240px;
+  width: 100%;
+  aspect-ratio: 4 / 3;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--muted);
@@ -339,31 +501,25 @@ onBeforeUnmount(() => {
 }
 .roi {
   position: absolute;
-  border: 2px solid var(--primary);
-  border-radius: 3px;
-  box-shadow: 0 0 0 9999px rgba(9, 9, 11, 0.42);
-  transition: border-color var(--dur-1);
+  border: 1.5px dashed var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  border-radius: 2px;
 }
 .roi.live {
-  border-style: dashed;
+  border-style: solid;
 }
 .roi-l {
   position: absolute;
+  top: -16px;
   left: 0;
-  top: -17px;
   font-size: 10px;
   color: var(--primary-text);
-  background: var(--card);
-  border-radius: 3px;
-  padding: 0 3px;
-  white-space: nowrap;
 }
 .h {
   position: absolute;
-  width: 6px;
-  height: 6px;
-  background: var(--card);
-  border: 1px solid var(--primary);
+  width: 7px;
+  height: 7px;
+  background: var(--primary);
   border-radius: 1px;
 }
 .h.nw {
@@ -386,68 +542,34 @@ onBeforeUnmount(() => {
   position: absolute;
   left: 6px;
   bottom: 6px;
-  font-size: 10px;
-  padding: 2px 5px;
-  border-radius: 4px;
-  background: rgba(9, 9, 11, 0.55);
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.45);
   color: #fff;
-  pointer-events: none;
-}
-.side {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.note {
-  font-size: var(--fs-xs);
-  line-height: 16px;
-  color: var(--muted-foreground);
-  min-height: 32px;
-}
-.note.good {
-  color: var(--success);
-}
-.note.bad {
-  color: var(--destructive);
-}
-.muted {
-  font-size: var(--fs-xs);
-  color: var(--muted-foreground);
-  line-height: 15px;
+  font-size: 10px;
 }
 .grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px 10px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
 }
 .grid label {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   font-size: var(--fs-xs);
-  color: var(--foreground);
+  color: var(--muted-foreground);
 }
-.grid label > span {
+.grid label span {
   flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 14px;
 }
-.grid em {
+.grid label em {
   font-style: normal;
   color: var(--muted-foreground);
 }
 .num {
-  width: 62px;
+  width: 52px;
   flex: none;
 }
 .num :deep(input) {
@@ -463,27 +585,10 @@ onBeforeUnmount(() => {
   padding: 0 4px;
   max-width: 150px;
 }
-.tip {
-  margin: 0;
-  font-size: var(--fs-xs);
-  line-height: 16px;
-  color: var(--muted-foreground);
-}
-/* 设备与格式：打不开时的第一现场，放在抓拍图上面 */
-.cams {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border);
-}
-.lbl {
-  font-size: var(--fs-xs);
-  color: var(--muted-foreground);
-  white-space: nowrap;
-}
-.grow {
+.sel.wide {
   flex: 1;
+  max-width: none;
+  min-width: 0;
 }
 .pill {
   font: inherit;
@@ -494,9 +599,6 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   padding: 2px 9px;
   cursor: pointer;
-}
-.tip.warn {
-  color: var(--destructive);
 }
 .pill.on {
   color: var(--primary-text);

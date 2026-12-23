@@ -3465,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "tai-app"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "tai-core"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "anyhow",
  "chrono",

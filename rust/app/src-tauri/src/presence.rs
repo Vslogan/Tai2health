@@ -1,7 +1,8 @@
 //! 摄像头在座检测的外壳部分：启停摄像头线程、给设置页提供状态 / 设备列表 / 标定抓拍与立即检测。
 //!
-//! 抓拍把一帧写进 `Data/Presence/calibrate.png`（由 `taiicon://` 协议读回，设置页据此画标定框）；
-//! 除此之外任何画面都不落盘。功能关掉时摄像头线程根本不启动。
+//! 抓拍出来的那一帧**只走内存**：PNG 字节随命令直接返回给设置页画标定框，磁盘上不留任何照片。
+//! 摄像头本身也是「拍一张就松手」的用法（见 `tai_core::presence`），所以不会独占设备。
+//! 2.0.1–2.0.4 曾把标定图写进 `Data/Presence/calibrate.png`，这里顺手清掉遗留文件。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,8 +14,9 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::AppState;
 
-/// 等待摄像头线程干完活的时限（打开摄像头 + 两帧 + 写 PNG）。
-const WAIT_TICKS: u32 = 90;
+/// 等待摄像头线程干完活的时限。一次「拍照」= 开设备 + 对焦热身 + 取一张 + 关设备，
+/// 正常 2~3 秒；给到 16 秒是为了覆盖设备慢的情况（线程侧的硬超时是 12 秒，见 `Presence.KeepSecs`）。
+const WAIT_TICKS: u32 = 160;
 
 fn wait_done(live: &Arc<tai_core::presence::Live>, seq: usize, ticks: u32) -> bool {
     for _ in 0..ticks {
@@ -26,13 +28,13 @@ fn wait_done(live: &Arc<tai_core::presence::Live>, seq: usize, ticks: u32) -> bo
     false
 }
 
-/// 标定抓拍的返回：图片相对路径（给 `taiicon://` 用）+ 当时的状态。
+/// 标定抓拍的返回：底图字节（只在内存与 IPC 里，不落盘）+ 尺寸 + 当时的状态。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
-    /// `Presence\\calibrate.png`；前端用 `iconUrl` 之外的固定前缀拼 URL。
-    pub file: String,
-    /// 抓拍到的像素尺寸（0 = 还没成功过）。
+    /// PNG 原始字节（serde 编成数字数组，前端 `new Uint8Array()` 还原成 Blob 显示）。
+    pub png: Vec<u8>,
+    /// 底图像素尺寸（已按比例缩到 640 宽以内，标定框用比例坐标所以不影响画框）。
     pub width: u32,
     pub height: u32,
     /// 这一帧标定区域的肤色格占比：坐在镜头前点一次「抓拍」即可当作参考值存下。
@@ -92,11 +94,12 @@ pub fn presence_devices(formats: Option<bool>) -> Vec<CamDevice> {
     out
 }
 
+/// 老版本标定图的路径（2.0.5 起不再写盘，只用来清理遗留文件）。
 fn snapshot_path(shared: &Shared) -> PathBuf {
     shared.data_dir.join("Presence").join("calibrate.png")
 }
 
-/// `presence_snapshot()`：抓一帧存成标定底图（阻塞到拍完，最多 9 秒）。
+/// `presence_snapshot()`：现拍一张当标定底图（开设备 → 对焦 → 一张 → 关设备，最多等 9 秒）。
 #[tauri::command]
 pub async fn presence_snapshot(app: AppHandle) -> Result<Snapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -107,9 +110,11 @@ pub async fn presence_snapshot(app: AppHandle) -> Result<Snapshot, String> {
         }
         drop(cfg);
         ensure_running(&app);
+        cleanup_legacy_shot(&st.shared);
         let live = st.shared.presence.clone();
         let seq = live.request_snapshot();
         let ok = wait_done(&live, seq, WAIT_TICKS);
+        let shot = live.shot();
         let cfg = st.shared.config.read();
         let state = live.snap(&cfg.presence);
         drop(cfg);
@@ -120,12 +125,12 @@ pub async fn presence_snapshot(app: AppHandle) -> Result<Snapshot, String> {
         if !ok {
             return Err("摄像头没有响应：可能被其他软件占用，或这台机器没有可用摄像头".to_string());
         }
-        let path = snapshot_path(&st.shared);
-        let (w, h) = png_size(&path);
-        if w == 0 || h == 0 {
-            return Err("标定图没能写入，请检查数据目录是否可写".to_string());
+        // 底图从摄像头线程的内存里取，磁盘上从来没有这张图。
+        let (w, h, png) = shot.unwrap_or_default();
+        if png.is_empty() {
+            return Err("这一帧没能生成底图，请再点一次「抓拍一帧」".to_string());
         }
-        Ok(Snapshot { file: "Presence/calibrate.png".into(), width: w, height: h, score: state.score, state })
+        Ok(Snapshot { png, width: w, height: h, score: state.score, state })
     })
     .await
     .map_err(|_| "抓拍失败".to_string())?
@@ -165,17 +170,25 @@ pub async fn presence_check(app: AppHandle) -> Result<Snap, String> {
     .map_err(|_| "检测失败".to_string())?
 }
 
-/// PNG 的宽高（IHDR），读不到返回 (0,0)：设置页要据此换算标定框的像素比例。
-fn png_size(path: &std::path::Path) -> (u32, u32) {
-    let b = match std::fs::read(path) {
-        Ok(b) if b.len() >= 24 => b,
-        _ => return (0, 0),
-    };
-    if &b[..8] != b"\x89PNG\r\n\x1a\n" {
-        return (0, 0);
+/// 删掉历史版本写下的标定图：现在照片一律不落盘，已经存在的就属于「识别完成后没删掉的照片」，
+/// 进设置页抓拍时顺手清掉（连目录都空了就一起删）。
+fn cleanup_legacy_shot(shared: &Shared) {
+    let path = snapshot_path(shared);
+    if !path.exists() {
+        return;
     }
-    let r = |o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-    (r(16), r(20))
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            log::info!("presence: removed legacy snapshot {}", path.display());
+            // 目录空了就一起删，数据目录里不留下一个曾经放过照片的空壳。
+            if let Some(dir) = path.parent() {
+                if dir.read_dir().map_or(false, |mut it| it.next().is_none()) {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+        }
+        Err(e) => log::warn!("presence: legacy snapshot {} not removed: {e}", path.display()),
+    }
 }
 
 /// 抓拍 / 检测前确保摄像头线程在跑（开关刚打开、配置还没落盘的兜底）。
