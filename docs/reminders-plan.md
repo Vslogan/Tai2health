@@ -159,8 +159,9 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
 - **不补响**：应用没开着、或总开关关着的时候过点，就让它过去——闹钟弹一条「你错过了 X 小时前的 Y」毫无意义。
 - **同一分钟多条一起到点会合并成一条弹层**（「交表 等 2 条闹钟」，正文把所有名字都列出来，`ids` 带回全部下标，
   点一次「知道了」把它们一起确认掉）。不合并的话第二条会把第一条顶掉，用户只听见两声响、看见一张卡。
-- **`alarm_close(ids, hush)` 收的是下标数组**：卡片只有一个，合并弹层有多个。`hush = true` 是「安静到下次」，
-  对每一条都调 `Engine::hush`（本次到点连提示音一起跳过）。
+- **`alarm_close(ids, hush, card)` 收的是下标数组**：卡片只有一个，合并弹层有多个。`hush = true` 是「安静到下次」，
+  对每一条都调 `Engine::hush`（本次到点连提示音一起跳过）；`card = true` 才记 `dismiss`（弹层是不是倒计时卡片，
+  前端用 `id` 前缀判断）。
 - **外壳每秒推一次**（在提醒工作线程里，跟窗口轮询同一个循环），所以不需要额外的线程与定时器；
   倒计时的数字由前端本地走秒，Rust 只在挂卡片时给一次真值，看起来才顺。
 - **弹层用一个 `Popup{payload, style, kind}` 入口**（`Msg::Popup`）：健康提醒填 `kind = "reminder"`，闹钟填 `"alarm"`。
@@ -168,5 +169,5 @@ Rust 侧 `#[serde(rename_all = "PascalCase", default)]`，与 `Presence` 同一�
 - **必须手动关的那条不留键盘后门**（`Esc` / `Enter` 都不关，✕ 也不画，`set_closable(false)`），只剩「知道了」一个出口——
   闹钟的意义就在于必须回应。`Style.Form = os` 对手动条目自动退回 `card`，因为系统通知会被系统自己收掉，与「必须点掉」矛盾。
 - **新命令**：`alarm_status()`（每条的下一次时刻 + 说明）、`alarm_hint(cron)`（输入框旁边的即时校验）、
-  `alarm_close(idx, hush)`、`alarm_preview(idx)`（设置页「试一下」，不动任何排程）。
+  `alarm_close(ids, hush, card)`、`alarm_preview(idx)`（设置页「试一下」，不动任何排程，但按条目自己的 `manual` 决定要不要留成必须点掉）。
 - **入口**：`设置 › 定时闹钟`（新分区，搜索关键词 闹钟/cron/定时/倒计时/交表/每小时）。
