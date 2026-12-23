@@ -47,15 +47,49 @@ pub fn presence_state(st: State<AppState>) -> Snap {
     st.shared.presence.snap(&cfg.presence)
 }
 
-/// `presence_devices()`：系统里的摄像头名字（下标即 `Presence.DeviceIndex`）。
+/// 一种像素格式（设置页据此给出「强制格式」的可选项）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CamFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: String,
+}
+
+/// 一台摄像头：名字 + 稳定标识 + 支持的格式。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CamDevice {
+    pub index: usize,
+    pub name: String,
+    /// Media Foundation 的 symbolic link；存进配置的 `Presence.Device`。
+    pub link: String,
+    pub formats: Vec<CamFormat>,
+}
+
+/// `presence_devices()`：系统里的摄像头列表。
+///
+/// `formats = true`（默认）时会临时打开每台设备读它支持的格式，所以指示灯可能闪一下；
+/// 只要名字的调用（旧前端）传 `false` 就是纯枚举。
 #[tauri::command]
-pub fn presence_devices() -> Vec<String> {
-    let mut names = Vec::new();
+pub fn presence_devices(formats: Option<bool>) -> Vec<CamDevice> {
+    let mut out = Vec::new();
     #[cfg(windows)]
     {
-        names = tai_core::win::camera_names();
+        for d in tai_core::win::camera_devices(formats.unwrap_or(true)) {
+            out.push(CamDevice {
+                index: d.index,
+                name: d.name,
+                link: d.link,
+                formats: d.formats.into_iter().map(|f| CamFormat { width: f.width, height: f.height, fourcc: f.fourcc }).collect(),
+            });
+        }
     }
-    names
+    #[cfg(not(windows))]
+    {
+        let _ = formats;
+    }
+    out
 }
 
 fn snapshot_path(shared: &Shared) -> PathBuf {

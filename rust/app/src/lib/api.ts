@@ -124,8 +124,14 @@ export interface Link { Name: string; ProcessList: string[] }
 /** 摄像头在座检测（2.0.1 新增，默认关闭）。 */
 export interface Presence {
   IsEnabled: boolean;
-  /** 第几个摄像头（0 = 系统默认）。 */
+  /** 第几个摄像头（0 = 系统默认）。认不出 `Device` 时才按序号取。 */
   DeviceIndex: number;
+  /** 用哪一台的稳定标识（Media Foundation 的 symbolic link）；空 = 按 `DeviceIndex`。 */
+  Device: string;
+  /** 强制像素格式（MJPG / NV12 / YUY2 / RGB32…）；空 = 自动挑。驱动不配合时点名一种往往就好。 */
+  Format: string;
+  /** 自动挑选时宽度不超过这个值（0 = 不限）。 */
+  MaxW: number;
   /** 键鼠空闲多久后开始看摄像头（秒）。 */
   IdleSecs: number;
   /** 持续空闲时的复查间隔（秒）。 */
@@ -141,6 +147,21 @@ export interface Presence {
   /** 灵敏度：占比低于 参考值×此值 判无人。 */
   Sensitivity: number;
 }
+/** 摄像头支持的一种像素格式。 */
+export interface PresenceCamFormat {
+  width: number;
+  height: number;
+  fourcc: string;
+}
+/** 一台摄像头（`presence_devices()`）。 */
+export interface PresenceCam {
+  index: number;
+  name: string;
+  link: string;
+  /** 枚举时传 `formats: false` 则为空（不临时开设备）。 */
+  formats: PresenceCamFormat[];
+}
+
 /** `presence_state()` 的返回：设置页显示的在座检测实况。 */
 export interface PresenceSnap {
   enabled: boolean;
@@ -157,6 +178,8 @@ export interface PresenceSnap {
   ageSecs: number | null;
   error: string | null;
   device: string;
+  /** 现在是怎么拿到画面的，如 `640×480 NV12 → 自己转`；空 = 还没成功打开。 */
+  mode: string;
 }
 export interface PresenceSnapshot {
   file: string;
@@ -752,8 +775,8 @@ export const api = {
 
   // ---- 摄像头在座检测 (2.0.1, tai-core presence.rs)
   presenceState: () => call<PresenceSnap>("presence_state"),
-  /** 系统里的摄像头名字，下标即 Presence.DeviceIndex。 */
-  presenceDevices: () => call<string[]>("presence_devices"),
+  /** 系统里的摄像头列表（含每台支持的格式；`false` 只列名字，不开设备）。 */
+  presenceDevices: (formats = true) => call<PresenceCam[]>("presence_devices", { formats }),
   /** 抓一帧存成标定底图（阻塞到拍完）。失败时 reject 一句中文原因。 */
   presenceSnapshot: () => call<PresenceSnapshot>("presence_snapshot"),
   /** 立刻按当前区域测一帧。 */

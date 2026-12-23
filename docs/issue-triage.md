@@ -367,6 +367,31 @@
 - 「仍存在」和「建议做」的 64 个保持打开。
 - 回复内容和关闭记录在 `tai_tools/triage/replies.py`、`close_log.jsonl`（本地，不在仓库里）。
 
+### 5.4 摄像头启动失败 0xC00D36B4（2026-12-23，v2.0.4）
+
+用户反馈“摄像头启动失败”，错误是 `为此媒体类型指定的数据无效、不一致，或不受此对象的支持 (0xC00D36B4)`，并说明已经用管理员权限运行。查 `Mferror.h`：`0xC00D36B4 = MF_E_INVALIDMEDIATYPE`，与权限无关——是我们要求的媒体类型设备给不出来。两个原因都在 2.0.1 的 `win.rs::Camera::open` 里：
+
+1. 只用 `MF_MT_MAJOR_TYPE` + `MF_MT_SUBTYPE` 拼了个 RGB32 类型就 `SetCurrentMediaType`。这不是 sane media type（缺帧尺寸、stride、交织方式），不少 UVC 驱动对裸类型一律打回。
+2. `MFCreateSourceReaderFromMediaSource` 传的是空属性集，没开 `MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING`。压缩格式摄像头（MJPG / H.264，Windows Hello 红外那类）因此没有解码—转换链可用。
+
+顺带还有一个会误导排查的行为：`list.get(index).or_else(|| list.first())` 会在序号对不上时悄悄换一台摄像头，用户以为“开起来了”，其实画面来自另一台机器。
+
+**改法**：读设备的原生类型列表 → 按「用户点名 → 装得下 `MaxW` → 转换便宜 → 接近 640×480」排序 → 每条先原样设上（属性齐全），再以它为模板 `CopyAllItems` 后只换 subtype 请求 RGB32，让系统挂转换器；都不行就留在原生格式上，本模块自己转 RGBA（`RGB24` / `YUY2` / `UYVY` / `NV12` / `NV21`，纯函数 + 单元测试）。最多试 8 条，最后把 HRESULT 和该怎么做一起报出来。
+
+**给用户留的逃生口**（因为打不开的真实原因常常只有用户自己试得出来）：`Presence.Device`（MF symbolic link，比序号稳）、`Presence.Format`（点名像素格式）、`Presence.MaxW`（宽度上限，默认 1280）；设置页可扫描设备、读取每台支持的格式，状态行显示实际取帧路径（`640×480 NV12 → RGB32（系统转换）` / `… → 自己转（MJPG）`）。摄像头线程比对这四项的指纹，改了立刻重开。
+
+错误码 → 建议（`win.rs::hint_of`，同一份表也写进了 release 说明）：
+
+| HRESULT | 含义 / 该怎么做 |
+|---|---|
+| `0xC00D36B4` | 要求的像素类型不被接受：换一种格式点名，或换一台 |
+| `0xC00D36B5` | 设备此刻不肯改格式：多半正被别的程序占用 |
+| `0xC00D36B9` | 设备一个媒体类型都没报：驱动问题 |
+| `0x80070005` | 被占用，或“设置 › 隐私和安全 › 摄像头 › 让桌面应用访问摄像头”没开 |
+| `0x80070490` | 设备已经不在了（拔掉了） |
+
+待真机验证：只有 H.264 流的 Windows Hello 红外摄像头能不能靠系统解码器转成 RGB32；`probe_formats` 在设备被自家线程占着时会不会读不到格式（现象是列表为空，此时先关掉功能再点“读取支持格式”）。
+
 ---
 
 ## 附：分类原则

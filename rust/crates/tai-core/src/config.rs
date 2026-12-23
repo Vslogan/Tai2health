@@ -175,8 +175,15 @@ impl Roi {
 pub struct Presence {
     /// 默认关闭：涉及摄像头，必须由用户主动开启。
     pub is_enabled: bool,
-    /// 第几个摄像头（0 = 系统默认）。
+    /// 第几个摄像头（0 = 系统默认）。认不出 `Device` 时才按序号取。
     pub device_index: i32,
+    /// 用哪一台的稳定标识（Media Foundation 的 symbolic link）。空 = 按 `DeviceIndex` 取。
+    pub device: String,
+    /// 强制像素格式（`MJPG` / `NV12` / `YUY2` / `RGB32`…）。空 = 自动挑一个能用的。
+    /// 驱动不接受要求的类型时（错误码 0xC00D36B4），手工点名一种往往就好了。
+    pub format: String,
+    /// 自动挑选时宽度不超过这个值（0 = 不限）：在座检测只要看清有没有人，4K 只是白白费电。
+    pub max_w: u32,
     /// 键鼠空闲多久后开始查摄像头（秒）。
     pub idle_secs: u32,
     /// 持续空闲时每隔多久再查一帧（秒）。
@@ -198,6 +205,9 @@ impl Default for Presence {
         Self {
             is_enabled: false,
             device_index: 0,
+            device: String::new(),
+            format: String::new(),
+            max_w: 1280,
             idle_secs: 60,
             recheck_secs: 20,
             confirm: 2,
@@ -799,6 +809,9 @@ mod tests {
         assert!(!c.presence.is_enabled, "默认关闭：涉及摄像头，必须用户主动开");
         assert_eq!(c.presence.roi, Roi::default());
         assert_eq!(c.presence.absent_ratio(), 0.65);
+        // 2.1：选哪台设备 / 强制哪种像素格式。默认不设 = 按序号取第一台、自动挑格式
+        assert!(c.presence.device.is_empty() && c.presence.format.is_empty());
+        assert_eq!(c.presence.max_w, 1280);
         let c2 = Config { presence: Presence { is_enabled: true, reference: 0.31, ..Default::default() }, ..Default::default() };
         let text = serde_json::to_string(&c2).unwrap();
         assert!(text.contains(r#""Presence":{"IsEnabled":true"#), "{text}");

@@ -777,16 +777,116 @@ pub fn ring(sound: &str, file: &str) {
 }
 
 // ------------------------------------------------------------------ 摄像头（在座检测）
+//
+// 走 Media Foundation 的 `IMFSourceReader`：系统自带 MJPG/H264 解码与颜色转换，是这台机器上唯一
+// 不需要第三方依赖的路子。
+//
+// 关于 `0xC00D36B4`（`MF_E_INVALIDMEDIATYPE`，「为此媒体类型指定的数据无效、不一致或不受此对象的支持」）：
+// 只填了 `MF_MT_MAJOR_TYPE` + `MF_MT_SUBTYPE` 的「裸类型」在不少 UVC 驱动上会被直接打回——它们要求
+// 完整的类型（帧尺寸、stride、交织方式都在里面）。所以这里的顺序是：
+// 先把设备自己报的**原生类型**原样设上去（属性齐全，几乎不会被打回），再以它为模板换掉 subtype 请求 RGB32，
+// 让源读取器自己去挂转换器；如果系统真的转不出 RGB32（比如只有 H264 的 Windows Hello 摄像头），
+// 就干脆按原生格式取帧，在本模块里自己转成 RGBA。三步都不行才报错，并且把试过的格式和 HRESULT 一起说出来。
+
+/// 一种像素格式（设备的原生类型，或用户强制指定的目标格式）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Format {
+    pub width: u32,
+    pub height: u32,
+    /// 四字码，如 `MJPG` / `NV12` / `YUY2` / `RGB32`。认不出来的用 GUID 十六进制表示。
+    pub fourcc: String,
+}
+
+impl Format {
+    pub fn label(&self) -> String {
+        format!("{}×{} {}", self.width, self.height, self.fourcc)
+    }
+}
+
+/// 一台摄像头。`link` 是它在系统里的稳定标识（拔掉别的摄像头时，`index` 会变，link 不会）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    pub index: usize,
+    pub name: String,
+    pub link: String,
+    /// 支持的格式。`camera_devices(false)` 时为空（不开设备，快）。
+    pub formats: Vec<Format>,
+}
+
+/// 打开哪一台、要什么格式：全部来自配置，纯数据，方便复现与测试。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Target {
+    /// symbolic link；空 = 按 `index` 取。
+    pub link: String,
+    /// 第几个设备（0 = 系统默认）。
+    pub index: i32,
+    /// 强制像素格式（如 `NV12`）；空 = 自动挑。
+    pub format: String,
+    /// 自动挑选时宽度不超过这个值（0 = 不限）。
+    pub max_w: u32,
+}
+
+/// 我们自己能读的像素族。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Rgb32,
+    Rgb24,
+    Yuy2,
+    Uyvy,
+    Nv12,
+    Nv21,
+    Other,
+}
+
+impl Kind {
+    fn of(fourcc: &str) -> Option<Self> {
+        Some(match fourcc.to_ascii_uppercase().as_str() {
+            "RGB32" | "XRGB" => Kind::Rgb32,
+            "RGB24" => Kind::Rgb24,
+            "YUY2" | "YUYV" => Kind::Yuy2,
+            "UYVY" => Kind::Uyvy,
+            "NV12" => Kind::Nv12,
+            "NV21" => Kind::Nv21,
+            _ => return None,
+        })
+    }
+
+    /// 挑格式时的代价排序：能直接读的优先，压缩格式要靠系统解码器所以往后放。
+    fn cost(self) -> u8 {
+        match self {
+            Kind::Rgb32 => 0,
+            Kind::Rgb24 => 1,
+            Kind::Nv12 | Kind::Nv21 => 2,
+            Kind::Yuy2 | Kind::Uyvy => 3,
+            Kind::Other => 6,
+        }
+    }
+
+    fn of_fourcc(fourcc: &str) -> u8 {
+        match Self::of(fourcc) {
+            Some(k) => k.cost(),
+            None => match fourcc.to_ascii_uppercase().as_str() {
+                "MJPG" => 4,
+                "H264" | "H265" | "HEVC" => 5,
+                _ => 7,
+            },
+        }
+    }
+}
 
 /// 一台已打开的摄像头。只在创建它的线程里使用（COM 对象不跨线程传递）。
-///
-/// 走 Media Foundation 的 `IMFSourceReader`：系统自带的解码/转换管线，绝大多数 UVC 摄像头都能直接给出 RGB32。
-/// 驱动或摄像头不支持时返回错误，由 [`crate::presence`] 退回原有的 5 分钟规则，绝不影响统计。
 pub struct Camera {
     reader: windows::Win32::Media::MediaFoundation::IMFSourceReader,
+    // 源必须跟着 reader 一起活着，所以存下来（Drop 时 Shutdown）。
+    source: windows::Win32::Media::MediaFoundation::IMFMediaSource,
     device: String,
+    /// 一句话说清现在是怎么取到画面的，设置页直接显示。
+    mode: String,
     width: u32,
     height: u32,
+    kind: Kind,
 }
 
 /// Media Foundation 只需在进程里初始化一次。
@@ -821,37 +921,129 @@ fn video_source_attrs() -> windows::core::Result<windows::Win32::Media::MediaFou
     }
 }
 
-/// 摄像头名称列表（下标与 [`Camera::open`] 的参数一致）。
-pub fn camera_names() -> Vec<String> {
-    use windows::Win32::Media::MediaFoundation::MFEnumDeviceSources;
-    unsafe {
-        mf_init();
+/// HRESULT 的十六进制写法（用户会照着它去搜，必须原样出现在错误里）。
+fn hex(e: &windows::core::Error) -> String {
+    format!("{:#010X}", e.code().0 as u32)
+}
+
+/// 常见错误码 → 该做什么。宁可少说，也不要编一个不相干的解释。
+fn hint_of(e: &windows::core::Error) -> &'static str {
+    match e.code().0 as u32 {
+        0xC00D_36B4 => "驱动或解码器不接受这个像素类型（多半是要求的格式它给不出）",
+        0xC00D_36B5 => "设备此刻不肯改格式（正被别的程序用着）",
+        0xC00D_36B9 => "设备没有报告任何可用媒体类型",
+        0xC00D_36B0 => "Media Foundation 没初始化",
+        0xC00D_36B6 => "还没设过格式就在读画面",
+        0x8007_0005 => "被别的程序占用，或系统「隐私和安全 › 摄像头」里没允许桌面应用访问",
+        0x8007_0490 => "设备已经不在了（拔掉了？）",
+        _ => "",
+    }
+}
+
+/// 统一成「在哪一步失败 + 原始错误码 + 一句该怎么办」。
+fn fail(step: &str, e: windows::core::Error) -> String {
+    let h = hint_of(&e);
+    if h.is_empty() {
+        format!("{step}失败：{e}（{code}）", code = hex(&e))
+    } else {
+        format!("{step}失败：{e}（{code}：{h}）", code = hex(&e))
+    }
+}
+
+/// 常用 subtype 的 GUID → 四字码。`RGB32` / `RGB24` 沿用旧 `MEDIASUBTYPE_*` 的编号（`data1 = 0x16`），
+/// 根本读不出四字码，必须按 GUID 认；否则会被当成未知格式而白白放弃。
+fn known_guid(fourcc: &str) -> Option<windows::core::GUID> {
+    use windows::Win32::Media::MediaFoundation as mf;
+    Some(match fourcc {
+        "RGB32" => mf::MFVideoFormat_RGB32,
+        "RGB24" => mf::MFVideoFormat_RGB24,
+        "NV12" => mf::MFVideoFormat_NV12,
+        "NV21" => mf::MFVideoFormat_NV21,
+        "YUY2" => mf::MFVideoFormat_YUY2,
+        "UYVY" => mf::MFVideoFormat_UYVY,
+        "I420" => mf::MFVideoFormat_I420,
+        "MJPG" => mf::MFVideoFormat_MJPG,
+        "H264" => mf::MFVideoFormat_H264,
+        "HEVC" => mf::MFVideoFormat_HEVC,
+        _ => return None,
+    })
+}
+
+const KNOWN: [&str; 10] = ["RGB32", "RGB24", "NV12", "NV21", "YUY2", "UYVY", "I420", "MJPG", "H264", "HEVC"];
+
+/// MF 的视频 subtype 大多把四字码直接编在 GUID 的 `data1` 里（小端）；认不出来就回十六进制。
+fn fourcc_of(g: &windows::core::GUID) -> String {
+    for n in KNOWN {
+        if known_guid(n).map_or(false, |k| &k == g) {
+            return n.to_string();
+        }
+    }
+    let d = g.data1.to_le_bytes();
+    if d.iter().all(|c| c.is_ascii_graphic()) {
+        String::from_utf8_lossy(&d).to_ascii_uppercase()
+    } else {
+        format!("{:08X}", g.data1)
+    }
+}
+
+/// 一个原生媒体类型的可读信息 + 句柄。
+struct Native {
+    ty: windows::Win32::Media::MediaFoundation::IMFMediaType,
+    info: Format,
+}
+
+/// 列出系统里的摄像头。`formats = true` 时会临时打开每台设备读它支持的格式（指示灯可能闪一下）。
+pub fn camera_devices(formats: bool) -> Vec<Device> {
+    com_init();
+    mf_init();
+    {
         let Ok(attrs) = video_source_attrs() else { return Vec::new() };
-        let mut devs: *mut Option<windows::Win32::Media::MediaFoundation::IMFActivate> = std::ptr::null_mut();
-        let mut n = 0u32;
-        if MFEnumDeviceSources(&attrs, &mut devs, &mut n).is_err() || devs.is_null() {
-            return Vec::new();
-        }
-        let list = std::slice::from_raw_parts(devs, n as usize);
+        let Some(list) = activate_list(&attrs) else { return Vec::new() };
         let mut out = Vec::new();
-        for d in list.iter().flatten() {
-            out.push(activate_name(d));
+        for (index, a) in list.iter().enumerate() {
+            let Some(a) = a else { continue };
+            out.push(Device {
+                index,
+                name: activate_str(a, &windows::Win32::Media::MediaFoundation::MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME),
+                link: activate_str(a, &windows::Win32::Media::MediaFoundation::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK),
+                formats: if formats { probe_formats(a) } else { Vec::new() },
+            });
         }
-        windows::Win32::System::Com::CoTaskMemFree(Some(devs as *const core::ffi::c_void));
         out
     }
 }
 
-/// 设备友好名（读不到返回空字符串，由调用方兜底）。
-fn activate_name(activate: &windows::Win32::Media::MediaFoundation::IMFActivate) -> String {
-    use windows::Win32::Media::MediaFoundation::{IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME};
-    use windows::core::Interface;
+/// 摄像头名称列表（下标与旧配置的 `DeviceIndex` 一致）。
+pub fn camera_names() -> Vec<String> {
+    camera_devices(false).into_iter().map(|d| d.name).collect()
+}
+
+/// `MFEnumDeviceSources` 的返回（调用方负责 `CoTaskMemFree`，所以包一层返回 Vec 时先复制引用计数）。
+fn activate_list(
+    attrs: &windows::Win32::Media::MediaFoundation::IMFAttributes,
+) -> Option<Vec<Option<windows::Win32::Media::MediaFoundation::IMFActivate>>> {
+    use windows::Win32::Media::MediaFoundation::MFEnumDeviceSources;
     unsafe {
-        // IMFActivate 继承 IMFAttributes，但 windows-rs 只给派生接口生成自己的方法，属性要转成基接口读。
+        let mut devs: *mut Option<windows::Win32::Media::MediaFoundation::IMFActivate> = std::ptr::null_mut();
+        let mut n = 0u32;
+        if MFEnumDeviceSources(attrs, &mut devs, &mut n).is_err() || devs.is_null() {
+            return None;
+        }
+        let out = std::slice::from_raw_parts(devs, n as usize).to_vec();
+        windows::Win32::System::Com::CoTaskMemFree(Some(devs as *const core::ffi::c_void));
+        Some(out)
+    }
+}
+
+/// 读设备上的一个字符串属性（`IMFActivate` 继承 `IMFAttributes`，windows-rs 不给派生接口生成基类方法，要转一下）。
+fn activate_str(activate: &windows::Win32::Media::MediaFoundation::IMFActivate, key: &windows::core::GUID) -> String {
+    use windows::core::Interface;
+    use windows::Win32::Media::MediaFoundation::IMFAttributes;
+    unsafe {
         let Ok(attrs) = activate.cast::<IMFAttributes>() else { return String::new() };
-        let mut ptr = windows::core::PWSTR::null();
+        let mut ptr = PWSTR::null();
         let mut len = 0u32;
-        if attrs.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME as *const _, &mut ptr, &mut len).is_err() || ptr.is_null() {
+        if attrs.GetAllocatedString(key as *const _, &mut ptr, &mut len).is_err() || ptr.is_null() {
             return String::new();
         }
         let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr.0 as *const u16, len as usize)).trim().to_string();
@@ -860,60 +1052,145 @@ fn activate_name(activate: &windows::Win32::Media::MediaFoundation::IMFActivate)
     }
 }
 
-impl Camera {
-    /// 打开第 `index` 个摄像头（0 = 默认）。失败返回可直接展示给用户的短中文原因。
-    pub fn open(index: usize) -> Result<Self, String> {
-        use windows::core::Interface;
-        use windows::Win32::Media::MediaFoundation::{
-            MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
-            MFVideoFormat_RGB32, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, IMFActivate, IMFAttributes,
-        };
-        mf_init();
-        unsafe {
-            let attrs = video_source_attrs().map_err(|_| "无法初始化摄像头枚举".to_string())?;
-            let mut devs: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut n = 0u32;
-            MFEnumDeviceSources(&attrs, &mut devs, &mut n).map_err(|_| "没有可用的摄像头".to_string())?;
-            if devs.is_null() || n == 0 {
-                return Err("没有可用的摄像头".into());
+/// 临时开一下设备只为读原生类型，读完立刻 `Shutdown`：不这样就没法在设置页列出「这台支持哪些格式」。
+fn probe_formats(activate: &windows::Win32::Media::MediaFoundation::IMFActivate) -> Vec<Format> {
+    use windows::Win32::Media::MediaFoundation::{
+        MFCreateAttributes, MFCreateSourceReaderFromMediaSource, IMFAttributes, IMFMediaSource,
+        MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+    };
+    unsafe {
+        let Ok(src) = activate.ActivateObject::<IMFMediaSource>() else { return Vec::new() };
+        let r = (|| -> windows::core::Result<Vec<Format>> {
+            let mut ra: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut ra, 1)?;
+            let ra = ra.ok_or_else(windows::core::Error::from_win32)?;
+            let _ = ra.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING as *const _, 1);
+            let reader = MFCreateSourceReaderFromMediaSource(&src, &ra)?;
+            reader.SetStreamSelection(FIRST_VIDEO_STREAM, true)?;
+            Ok(natives(&reader).into_iter().map(|n| n.info).collect())
+        })();
+        let _ = src.Shutdown();
+        r.unwrap_or_default()
+    }
+}
+
+/// 该原生类型的可读描述（拿不到宽高就丢掉）。
+fn natives(reader: &windows::Win32::Media::MediaFoundation::IMFSourceReader) -> Vec<Native> {
+    use windows::core::Interface;
+    use windows::Win32::Media::MediaFoundation::{
+        MFMediaType_Video, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, IMFAttributes,
+    };
+    unsafe {
+        let mut out = Vec::new();
+        for i in 0..64u32 {
+            let Ok(ty) = reader.GetNativeMediaType(FIRST_VIDEO_STREAM, i) else { break };
+            let Ok(a) = ty.cast::<IMFAttributes>() else { break };
+            let Ok(major) = a.GetGUID(&MF_MT_MAJOR_TYPE as *const _) else { continue };
+            if major != MFMediaType_Video {
+                continue;
             }
-            let list = std::slice::from_raw_parts(devs, n as usize);
-            let Some(Some(activate)) = list.get(index).or_else(|| list.first()).cloned() else {
-                windows::Win32::System::Com::CoTaskMemFree(Some(devs as *const core::ffi::c_void));
-                return Err("没有可用的摄像头".into());
+            let Ok(sub) = a.GetGUID(&MF_MT_SUBTYPE as *const _) else { continue };
+            let size = a.GetUINT64(&MF_MT_FRAME_SIZE as *const _).unwrap_or(0);
+            let (w, h) = ((size >> 32) as u32, (size & 0xffff_ffff) as u32);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            out.push(Native { ty, info: Format { width: w, height: h, fourcc: fourcc_of(&sub) } });
+        }
+        out
+    }
+}
+
+/// 自动挑格式的顺序：用户点名的最前，然后是装得下的尺寸、便宜的像素格式、接近 640×480 的。
+/// 宽度限制排在代价之前：说了「不超过 640」就不该去开 4K。纯函数，CI 里直接测。
+fn rank(list: &[Format], t: &Target) -> Vec<usize> {
+    let want = t.format.trim().to_ascii_uppercase();
+    let mut keyed: Vec<(u8, u8, u8, u8, u32, usize)> = list
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let forced = if want.is_empty() {
+                1
+            } else if f.fourcc.eq_ignore_ascii_case(&want) {
+                0
+            } else {
+                3
             };
-            let device = activate_name(&activate);
-            let r = (|| -> windows::core::Result<Camera> {
-                let src = activate.ActivateObject::<windows::Win32::Media::MediaFoundation::IMFMediaSource>()?;
-                // 传一个空的属性集（等价于文档里的 NULL 用法，但 `Param` 只收接口引用）：源读取器走默认行为。
-                let mut attrs0: Option<IMFAttributes> = None;
-                MFCreateAttributes(&mut attrs0, 0)?;
-                let attrs0 = attrs0.ok_or_else(windows::core::Error::from_win32)?;
-                let reader = MFCreateSourceReaderFromMediaSource(&src, &attrs0)?;
-                reader.SetStreamSelection(FIRST_VIDEO_STREAM, true)?;
-                // 要求 RGB32 输出：转换由系统内建解码器完成，省掉自己处理 NV12/YUY2。
-                let ty = MFCreateMediaType()?;
-                let ta: IMFAttributes = ty.cast()?;
-                ta.SetGUID(&MF_MT_MAJOR_TYPE as *const _, &MFMediaType_Video as *const _)?;
-                ta.SetGUID(&MF_MT_SUBTYPE as *const _, &MFVideoFormat_RGB32 as *const _)?;
-                reader.SetCurrentMediaType(FIRST_VIDEO_STREAM, None, &ty)?;
-                let cur = reader.GetCurrentMediaType(FIRST_VIDEO_STREAM)?;
-                let ca: IMFAttributes = cur.cast()?;
-                let size = ca.GetUINT64(&MF_MT_FRAME_SIZE as *const _)?;
-                let (w, h) = ((size >> 32) as u32, (size & 0xffff_ffff) as u32);
-                if w == 0 || h == 0 || w > 4096 || h > 4096 {
-                    return Err(windows::core::Error::from_win32());
+            let fits = if t.max_w == 0 || f.width <= t.max_w { 0 } else { 1 };
+            let enough = if f.width >= 320 && f.height >= 240 { 0 } else { 1 };
+            let near = (f.width as i64 - 640).unsigned_abs() as u32 + (f.height as i64 - 480).unsigned_abs() as u32;
+            (forced, fits, Kind::of_fourcc(&f.fourcc), enough, near, i)
+        })
+        .collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|k| k.5).collect()
+}
+
+impl Camera {
+    /// 按 [`Target`] 打开一台摄像头。失败返回可以直接展示给用户的短中文原因（含 HRESULT）。
+    pub fn open(t: &Target) -> Result<Self, String> {
+        use windows::Win32::Media::MediaFoundation::{
+            MFCreateAttributes, MFCreateSourceReaderFromMediaSource, MF_LOW_LATENCY,
+            MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, IMFAttributes,
+        };
+        com_init();
+        mf_init();
+        let attrs = video_source_attrs().map_err(|e| fail("枚举摄像头", e))?;
+        let devs = activate_list(&attrs).ok_or_else(|| "没有可用的摄像头（系统里一个视频捕获设备都没有）".to_string())?;
+        if devs.is_empty() {
+            return Err("没有可用的摄像头（系统里一个视频捕获设备都没有）".into());
+        }
+        // 先按 link 找，再按序号，都没有就退回第一台：设备被拔掉时不该干脆不工作。
+        let link = t.link.trim();
+        let by_link = if link.is_empty() {
+            None
+        } else {
+            devs.iter().position(|a| {
+                a.as_ref().map_or(false, |a| activate_str(a, &windows::Win32::Media::MediaFoundation::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK).trim() == link)
+            })
+        };
+        let idx = by_link.unwrap_or_else(|| {
+            let i = t.index.max(0) as usize;
+            if i < devs.len() {
+                i
+            } else {
+                0
+            }
+        });
+        let Some(Some(activate)) = devs.get(idx).cloned() else {
+            return Err("摄像头已经不在了，请重新扫描设备".into());
+        };
+        let name = activate_name(&activate);
+        unsafe {
+            let src: windows::Win32::Media::MediaFoundation::IMFMediaSource =
+                activate.ActivateObject().map_err(|e| fail("打开摄像头设备", e))?;
+            let mut ra: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut ra, 2).map_err(|e| fail("创建源读取器属性", e))?;
+            let ra = ra.ok_or_else(|| "创建源读取器属性失败".to_string())?;
+            // 关键的一步：不打开高级视频处理，系统就不会给压缩摄像头挂解码器，
+            // 于是请求 RGB32 时得到 MF_E_INVALIDMEDIATYPE。
+            let _ = ra.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING as *const _, 1);
+            let _ = ra.SetUINT32(&MF_LOW_LATENCY as *const _, 1);
+            let reader = MFCreateSourceReaderFromMediaSource(&src, &ra).map_err(|e| fail("创建源读取器", e))?;
+            reader.SetStreamSelection(FIRST_VIDEO_STREAM, true).map_err(|e| fail("选择视频流", e))?;
+            match negotiate(&reader, &src, &name, t) {
+                Ok(c) => Ok(c),
+                Err(e) => {
+                    let _ = src.Shutdown();
+                    Err(e)
                 }
-                Ok(Camera { reader, device, width: w, height: h })
-            })();
-            windows::Win32::System::Com::CoTaskMemFree(Some(devs as *const core::ffi::c_void));
-            r.map_err(|e| format!("摄像头打开失败：{e}"))
+            }
         }
     }
 
     /// 设备名（可能为空）。
     pub fn device(&self) -> &str {
         &self.device
+    }
+
+    /// 现在是怎么拿到画面的，如 `640×480 NV12 → 自己转` / `1280×720 MJPG → RGB32（系统转换）`。
+    pub fn mode(&self) -> &str {
+        &self.mode
     }
 
     /// 抓一帧 RGBA。`Ok(None)` = 这次没有画面（超时 / 流结束），调用方可以稍后再试或关掉摄像头。
@@ -924,7 +1201,7 @@ impl Camera {
             let mut flags = 0u32;
             let mut sample: Option<IMFSample> = None;
             if let Err(e) = self.reader.ReadSample(FIRST_VIDEO_STREAM, 0, None, Some(&mut flags), None, Some(&mut sample)) {
-                return Err(format!("读取画面失败：{e}"));
+                return Err(fail("读取画面", e));
             }
             // MF_SOURCE_READERF_ERROR = 1：流坏了，需要重建 reader。
             if flags & 1 != 0 {
@@ -936,11 +1213,101 @@ impl Camera {
             let mut ptr: *mut u8 = std::ptr::null_mut();
             let mut pitch = 0i32;
             buf2d.Lock2D(&mut ptr, &mut pitch).map_err(|e| format!("锁定画面失败：{e}"))?;
-            let out = copy_rgb32(ptr, pitch, self.width, self.height);
+            let out = match self.kind {
+                Kind::Rgb32 => copy_rgb32(ptr, pitch, self.width, self.height),
+                Kind::Rgb24 => copy_rgb24(ptr, pitch, self.width, self.height),
+                Kind::Yuy2 => yuy2_to_rgba(ptr, pitch, self.width, self.height, false),
+                Kind::Uyvy => yuy2_to_rgba(ptr, pitch, self.width, self.height, true),
+                Kind::Nv12 => nv12_to_rgba(ptr, pitch, self.width, self.height, false),
+                Kind::Nv21 => nv12_to_rgba(ptr, pitch, self.width, self.height, true),
+                Kind::Other => None,
+            };
             let _ = buf2d.Unlock2D();
             drop(sample);
-            Ok(out.and_then(|rgba| crate::presence::Frame::new(self.width, self.height, rgba)))
+            let rgba = out.ok_or_else(|| format!("{} 的像素读不出来（行距或尺寸不对）", self.mode))?;
+            Ok(crate::presence::Frame::new(self.width, self.height, rgba))
         }
+    }
+}
+
+/// 设备友好名（读不到返回空字符串，由调用方兜底）。
+fn activate_name(activate: &windows::Win32::Media::MediaFoundation::IMFActivate) -> String {
+    activate_str(activate, &windows::Win32::Media::MediaFoundation::MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+}
+
+/// 把「设哪个格式、能不能转成 RGB32」这套尝试走完，成功返回打开好的 [`Camera`]。
+fn negotiate(
+    reader: &windows::Win32::Media::MediaFoundation::IMFSourceReader,
+    src: &windows::Win32::Media::MediaFoundation::IMFMediaSource,
+    name: &str,
+    t: &Target,
+) -> Result<Camera, String> {
+    let list = natives(reader);
+    if list.is_empty() {
+        return Err("这台摄像头没有报告任何可用的视频格式（可能被别的程序占用，或驱动没起来）".into());
+    }
+    let order = rank(&list.iter().map(|n| n.info.clone()).collect::<Vec<_>>(), t);
+    let mut last = String::new();
+    for &i in order.iter().take(8) {
+        let nat = &list[i];
+        // 1) 先原样设上原生类型（属性齐全，一般不会被打回）
+        if let Err(e) = unsafe { reader.SetCurrentMediaType(FIRST_VIDEO_STREAM, None, &nat.ty) } {
+            last = fail(&format!("选用 {}", nat.info.label()), e);
+            continue;
+        }
+        // 2) 以它为模板请求 RGB32，让源读取器自己挂转换器
+        if let Some((w, h, kind, got)) = try_rgb(reader, &nat.ty) {
+            let mode = format!("{} → {got}（系统转换）", nat.info.label());
+            return Ok(Camera { reader: reader.clone(), source: src.clone(), device: name.into(), mode, width: w, height: h, kind });
+        }
+        // 3) 转不动就自己按原生格式解（宽高直接用原生值，不必再读回来）
+        if let Some(kind) = Kind::of(&nat.info.fourcc) {
+            let (w, h) = (nat.info.width, nat.info.height);
+            if w > 4096 || h > 4096 {
+                last = format!("{} 的尺寸不合理", nat.info.label());
+                continue;
+            }
+            let mode = format!("{} → 自己转（{}）", nat.info.label(), nat.info.fourcc);
+            return Ok(Camera { reader: reader.clone(), source: src.clone(), device: name.into(), mode, width: w, height: h, kind });
+        }
+        last = format!("{} 既转不成 RGB32，本程序也还不能自己解这种格式", nat.info.label());
+    }
+    let heads: Vec<String> = list.iter().take(6).map(|n| n.info.fourcc.clone()).collect();
+    Err(format!(
+        "摄像头打不开：试了 {} 种格式都不行（可用格式 {}/…）。{last}",
+        order.len().min(8),
+        heads.join(" / "),
+    ))
+}
+
+/// 以原生类型为模板请求 RGB32（`CopyAllItems` 把宽高、stride、交织方式都带过去，只换 subtype）。
+fn try_rgb(
+    reader: &windows::Win32::Media::MediaFoundation::IMFSourceReader,
+    native: &windows::Win32::Media::MediaFoundation::IMFMediaType,
+) -> Option<(u32, u32, Kind, String)> {
+    use windows::core::Interface;
+    use windows::Win32::Media::MediaFoundation::{
+        MFCreateMediaType, MFVideoFormat_RGB32, MF_MT_FRAME_SIZE, MF_MT_SUBTYPE, IMFAttributes,
+    };
+    unsafe {
+        let copy = MFCreateMediaType().ok()?;
+        // `IMFMediaType` 不暴露 `IMFAttributes` 的方法（windows-rs 不给派生接口生成基类方法），先转接口。
+        let na: IMFAttributes = native.cast().ok()?;
+        let ca: IMFAttributes = copy.cast().ok()?;
+        na.CopyAllItems(&ca).ok()?;
+        ca.SetGUID(&MF_MT_SUBTYPE as *const _, &MFVideoFormat_RGB32 as *const _).ok()?;
+        reader.SetCurrentMediaType(FIRST_VIDEO_STREAM, None, &copy).ok()?;
+        let cur = reader.GetCurrentMediaType(FIRST_VIDEO_STREAM).ok()?;
+        let a: IMFAttributes = cur.cast().ok()?;
+        let sub = a.GetGUID(&MF_MT_SUBTYPE as *const _).ok()?;
+        let got = fourcc_of(&sub);
+        let kind = Kind::of(&got)?;
+        let size = a.GetUINT64(&MF_MT_FRAME_SIZE as *const _).ok()?;
+        let (w, h) = ((size >> 32) as u32, (size & 0xffff_ffff) as u32);
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        Some((w, h, kind, got))
     }
 }
 
@@ -966,6 +1333,99 @@ fn copy_rgb32(src: *const u8, pitch: i32, w: u32, h: u32) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// RGB24（B G R，每行补到 4 的倍数不是必须的，这里按实际行距走）→ RGBA。
+fn copy_rgb24(src: *const u8, pitch: i32, w: u32, h: u32) -> Option<Vec<u8>> {
+    if src.is_null() || pitch == 0 {
+        return None;
+    }
+    let (pitch, bottom_up) = (pitch.unsigned_abs() as usize, pitch < 0);
+    if pitch / 3 < w as usize {
+        return None;
+    }
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        let row = if bottom_up { h as usize - 1 - y } else { y };
+        let s = unsafe { std::slice::from_raw_parts(src.add(row * pitch), w as usize * 3) };
+        let d = &mut out[y * w as usize * 4..(y + 1) * w as usize * 4];
+        for (dst, px) in d.chunks_exact_mut(4).zip(s.chunks_exact(3)) {
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
+            dst[3] = 255;
+        }
+    }
+    Some(out)
+}
+
+/// BT.601 有限范围的 YUV→RGB（摄像头给的都是有限范围），结果写进四个字节。
+fn put_yuv(dst: &mut [u8], y: u8, u: u8, v: u8) {
+    let c = y as i32 - 16;
+    let d = u as i32 - 128;
+    let e = v as i32 - 128;
+    let r = (298 * c + 409 * e + 128) >> 8;
+    let g = (298 * c - 100 * d - 204 * e + 128) >> 8;
+    let b = (298 * c + 516 * d + 128) >> 8;
+    dst[0] = r.clamp(0, 255) as u8;
+    dst[1] = g.clamp(0, 255) as u8;
+    dst[2] = b.clamp(0, 255) as u8;
+    dst[3] = 255;
+}
+
+/// 打包 4:2:2 → RGBA。`uyvy = false` 是 `Y0 U Y1 V`，`true` 是 `U Y0 V Y1`。
+fn yuy2_to_rgba(src: *const u8, pitch: i32, w: u32, h: u32, uyvy: bool) -> Option<Vec<u8>> {
+    if src.is_null() || pitch == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let (pitch, bottom_up) = (pitch.unsigned_abs() as usize, pitch < 0);
+    if pitch / 2 < w as usize {
+        return None;
+    }
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        let row = if bottom_up { h as usize - 1 - y } else { y };
+        let s = unsafe { std::slice::from_raw_parts(src.add(row * pitch), w as usize * 2) };
+        let d = &mut out[y * w as usize * 4..(y + 1) * w as usize * 4];
+        for (dst, pair) in d.chunks_exact_mut(8).zip(s.chunks_exact(4)) {
+            let (u, y0, v, y1) = if uyvy { (pair[0], pair[1], pair[2], pair[3]) } else { (pair[1], pair[0], pair[3], pair[2]) };
+            let (lo, hi) = dst.split_at_mut(4);
+            put_yuv(lo, y0, u, v);
+            put_yuv(hi, y1, u, v);
+        }
+    }
+    Some(out)
+}
+
+/// 平面 4:2:0（`NV12` = UV 交错，`NV21` = VU 交错）→ RGBA。Y 平面 `pitch × h`，紧跟着 UV 平面。
+fn nv12_to_rgba(src: *const u8, pitch: i32, w: u32, h: u32, swapped: bool) -> Option<Vec<u8>> {
+    if src.is_null() || pitch == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let pitch = pitch.unsigned_abs() as usize;
+    if pitch < w as usize {
+        return None;
+    }
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        let yrow = unsafe { std::slice::from_raw_parts(src.add(y * pitch), w as usize) };
+        let uvrow = unsafe { std::slice::from_raw_parts(src.add(pitch * h as usize + (y / 2) * pitch), w as usize) };
+        let d = &mut out[y * w as usize * 4..(y + 1) * w as usize * 4];
+        for (x, dst) in d.chunks_exact_mut(4).enumerate() {
+            let (u, v) = if swapped { (uvrow[x / 2 * 2 + 1], uvrow[x / 2 * 2]) } else { (uvrow[x / 2 * 2], uvrow[x / 2 * 2 + 1]) };
+            put_yuv(dst, yrow[x], u, v);
+        }
+    }
+    Some(out)
+}
+
+impl Drop for Camera {
+    fn drop(&mut self) {
+        // 关掉源：不这样摄像头会一直被占用，指示灯也不熄。
+        unsafe {
+            let _ = self.source.Shutdown();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1002,23 +1462,106 @@ mod tests {
         assert!(copy_rgb32(src.as_ptr(), 0, 2, 1).is_none());
     }
 
-    /// 真机上应能列出摄像头；CI / 无摄像头时返回空表而不崩溃。
+    /// 真机上应能列出摄像头并说清每台支持什么；CI / 无摄像头时返回空表而不崩溃。
     #[test]
     fn camera_enumeration_never_panics() {
-        let names = camera_names();
-        log::info!("cameras: {names:?}");
-        assert!(names.iter().all(|n| !n.contains('\u{0}')));
-        if names.is_empty() {
-            return;
-        }
-        match Camera::open(0) {
-            Ok(mut c) => match c.frame() {
-                Ok(Some(f)) => assert_eq!(f.rgba.len(), (f.width as usize) * (f.height as usize) * 4),
-                Ok(None) => {}
-                Err(e) => log::info!("camera frame: {e}"),
-            },
+        let devs = camera_devices(true);
+        log::info!("cameras: {devs:?}");
+        assert!(devs.iter().all(|d| !d.name.contains('\u{0}') && d.formats.iter().all(|f| f.width > 0 && f.height > 0)));
+        let Some(first) = devs.first() else { return };
+        // 没有 link 的旧配置也要能按序号开起来
+        let t = Target { index: first.index as i32, max_w: 1280, ..Target::default() };
+        match Camera::open(&t) {
+            Ok(mut c) => {
+                log::info!("camera open: {} via {}", c.device(), c.mode());
+                match c.frame() {
+                    Ok(Some(f)) => assert_eq!(f.rgba.len(), (f.width as usize) * (f.height as usize) * 4),
+                    Ok(None) => {}
+                    Err(e) => log::info!("camera frame: {e}"),
+                }
+            }
             Err(e) => log::info!("camera open: {e}"),
         }
+    }
+
+    /// 强制格式与 link 都要生效；空 link 时退回序号（这台机器上可能根本没有摄像头，只验证不崩）。
+    #[test]
+    fn target_with_forced_format_is_accepted_or_explained() {
+        let devs = camera_devices(false);
+        let Some(first) = devs.first() else { return };
+        let t = Target { link: first.link.clone(), index: 0, format: "NOPE".into(), max_w: 0 };
+        match Camera::open(&t) {
+            Ok(c) => log::info!("forced junk format still opened via {}", c.mode()),
+            Err(e) => assert!(e.contains("摄像头") || e.contains("格式"), "{e}"),
+        }
+    }
+
+    /// RGB32 这类 GUID 里没有四字码，必须靠表认出来；否则会被当成未知格式。
+    #[test]
+    fn fourcc_recognises_known_guids_and_packed_ones() {
+        use windows::Win32::Media::MediaFoundation as mf;
+        assert_eq!(fourcc_of(&mf::MFVideoFormat_RGB32), "RGB32");
+        assert_eq!(fourcc_of(&mf::MFVideoFormat_NV12), "NV12");
+        assert_eq!(fourcc_of(&mf::MFVideoFormat_YUY2), "YUY2");
+        assert_eq!(fourcc_of(&mf::MFVideoFormat_MJPG), "MJPG");
+        // 完全陌生的 GUID：回十六进制，不 panic
+        assert_eq!(fourcc_of(&windows::core::GUID::from_u128(0x1234_5678_0000_0010_8000_00aa00389b71)), "12345678");
+        assert_eq!(Kind::of("rgb32"), Some(Kind::Rgb32));
+        assert_eq!(Kind::of("I420"), None, "I420 还没自己解，先让它走系统转换");
+        assert!(Kind::of_fourcc("H264") > Kind::of_fourcc("NV12"), "压缩格式排在后面");
+    }
+
+    /// 挑格式的顺序：用户指定的最前，然后便宜的像素格式、装得下的、接近 640×480 的。
+    #[test]
+    fn rank_orders_forced_then_cheap_then_close() {
+        let f = |w: u32, h: u32, c: &str| Format { width: w, height: h, fourcc: c.into() };
+        let list = vec![
+            f(1920, 1080, "MJPG"),
+            f(640, 480, "NV12"),
+            f(320, 240, "YUY2"),
+            f(1280, 720, "H264"),
+        ];
+        let auto = rank(&list, &Target::default());
+        assert_eq!(auto[0], 1, "默认先要装得下的便宜格式");
+        assert_eq!(auto[1], 2, "320×240 太小，排在 640×480 之后");
+        let forced = rank(&list, &Target { format: "MJPG".into(), ..Target::default() });
+        assert_eq!(forced[0], 0, "用户点名 MJPG 就它第一");
+        let big = rank(&list, &Target { max_w: 400, ..Target::default() });
+        assert_eq!(big[0], 2, "限宽 400 时只有 320 那条装得下");
+        let none = rank(&[], &Target::default());
+        assert!(none.is_empty());
+    }
+
+    /// YUY2 / UYVY / NV12 / NV21 自己转：通道顺序、行距、奇数宽度。
+    #[test]
+    fn self_converted_pixel_formats() {
+        // 2×1 的 YUY2：一个色度对两个亮度
+        let src: Vec<u8> = vec![120, 128, 200, 128, 0, 0, 0, 0];
+        let a = yuy2_to_rgba(src.as_ptr(), 4, 2, 1, false).unwrap();
+        let b = yuy2_to_rgba(src.as_ptr(), 4, 2, 1, true).unwrap();
+        assert_eq!(a.len(), 8);
+        assert_eq!(a[3], 255);
+        assert_eq!(b[3], 255);
+        assert_ne!(a, b, "YUY2 与 UYVY 的字节顺序不同");
+        // 中性灰：Y=128 U=128 V=128 → 三个通道都接近 128
+        let gray: Vec<u8> = vec![128, 128, 128, 128];
+        let g = yuy2_to_rgba(gray.as_ptr(), 4, 2, 1, false).unwrap();
+        for px in g.chunks_exact(4) {
+            assert!((px[0] as i32 - px[1] as i32).abs() <= 2 && (px[1] as i32 - px[2] as i32).abs() <= 2, "{g:?}");
+            assert!(px[0] > 110 && px[0] < 145, "{px:?}");
+        }
+        // 2×2 的 NV12：Y 平面 4 字节 + UV 平面 2 字节
+        let planar: Vec<u8> = vec![128, 128, 128, 128, 128, 128];
+        let n1 = nv12_to_rgba(planar.as_ptr(), 2, 2, 2, false).unwrap();
+        let n2 = nv12_to_rgba(planar.as_ptr(), 2, 2, 2, true).unwrap();
+        assert_eq!(n1.len(), 16);
+        for px in n1.chunks_exact(4) {
+            assert!(px[2] > 110 && px[2] < 145 && px[3] == 255, "{px:?}");
+        }
+        assert_eq!(n1, n2, "U=V=128 时 NV12 与 NV21 结果相同");
+        // 行距不够 / 空指针 → None
+        assert!(nv12_to_rgba(planar.as_ptr(), 1, 2, 2, false).is_none());
+        assert!(yuy2_to_rgba(std::ptr::null(), 4, 2, 1, false).is_none());
     }
 
     #[test]

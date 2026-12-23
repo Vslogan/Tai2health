@@ -6,7 +6,7 @@
 //   4) 「立即检测」验证一次（应显示"有人"）。走开几十秒后再点，应显示"无人"。
 // 画面只在内存里参与计算，唯一落盘的是这张标定底图（Data/Presence/calibrate.png），可随时删除。
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { api, isTauri, presenceImageUrl, type Presence, type PresenceSnapshot } from "../../lib/api";
+import { api, isTauri, presenceImageUrl, type Presence, type PresenceCam, type PresenceSnapshot } from "../../lib/api";
 import { toast } from "../../lib/store";
 import { Button, Dialog, IconButton, Input } from "../ui";
 import Icon from "../Icon.vue";
@@ -75,6 +75,51 @@ function useReference() {
 function resetRoi() {
   p.value.Roi = { X: 0.25, Y: 0.1, W: 0.5, H: 0.7 };
 }
+
+// ---------------------------------------------------------------- 选哪一台、用什么格式
+//
+// 一台摄像头「打不开」绝大多数不是权限问题，而是我们要求的像素格式它不给（错误码 0xC00D36B4）。
+// 所以这里把设备列表和它支持的格式摊开给用户挑：换一台，或点名一种格式，比猜原因有用得多。
+const cams = ref<PresenceCam[]>([]);
+const camsBusy = ref(false);
+
+/** `formats = false` 只列名字（纯枚举，不开设备）；`true` 会临时打开每台读格式，指示灯可能闪一下。 */
+async function loadCams(formats = false) {
+  if (!isTauri) return;
+  camsBusy.value = true;
+  try {
+    cams.value = await api.presenceDevices(formats);
+    if (!cams.value.length) toast("系统里没有可用的摄像头", "error");
+  } catch (e) {
+    err.value = typeof e === "string" ? e : String(e);
+  } finally {
+    camsBusy.value = false;
+  }
+}
+
+/** 当前那台：先认 link（拔掉别的摄像头时序号会变），再退回序号。 */
+const cam = computed(
+  () => cams.value.find((c) => p.value.Device && c.link === p.value.Device) ?? cams.value.find((c) => c.index === p.value.DeviceIndex) ?? cams.value[0] ?? null,
+);
+
+function pickCam(i: number) {
+  const c = cams.value[i];
+  if (!c) return;
+  p.value.Device = c.link;
+  p.value.DeviceIndex = c.index;
+  // 换机器后原来的格式未必还支持，回到自动
+  if (p.value.Format && !fourccsOf(c).includes(p.value.Format)) p.value.Format = "";
+}
+
+/** 这台报过的四字码，出现次数多的排前面。 */
+function fourccsOf(c: PresenceCam | null): string[] {
+  const m = new Map<string, number>();
+  for (const f of c?.formats ?? []) m.set(f.fourcc, (m.get(f.fourcc) ?? 0) + 1);
+  return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k]) => k);
+}
+const fourccs = computed(() => fourccsOf(cam.value));
+const fmtSizes = computed(() => (cam.value?.formats ?? []).slice(0, 8).map((f) => `${f.width}×${f.height} ${f.fourcc}`));
+const MAXW = [0, 640, 960, 1280, 1920];
 
 // ---------------------------------------------------------------- 拖拽画框
 interface Pt {
@@ -146,6 +191,7 @@ watch(open, (v) => {
   } else {
     // 之前抓拍过就先显示出来，省一次开摄像头
     src.value = url();
+    if (!cams.value.length) void loadCams(false);
   }
 });
 
@@ -157,6 +203,33 @@ onBeforeUnmount(() => {
 <template>
   <Dialog v-model:open="open" title="标定在座检测区域" :width="620" description="人坐在镜头前抓拍一帧，把框拖到你上半身大致占住的位置，再记下参考值。">
     <div class="body">
+      <div class="cams">
+        <div class="row">
+          <span class="lbl">摄像头</span>
+          <select class="sel" :value="cams.findIndex((c) => c === cam)" @change="pickCam(Number(($event.target as HTMLSelectElement).value))">
+            <option v-for="(c, i) in cams" :key="c.link || i" :value="i">{{ c.name || `摄像头 ${c.index + 1}` }}（第 {{ c.index + 1 }} 个）</option>
+            <option v-if="!cams.length" :value="-1">没找到摄像头</option>
+          </select>
+          <Button size="sm" variant="ghost" :disabled="camsBusy" @click="loadCams(false)">{{ camsBusy ? "扫描中…" : "重新扫描" }}</Button>
+          <Button size="sm" variant="ghost" :disabled="camsBusy" @click="loadCams(true)">读取支持格式</Button>
+        </div>
+        <div class="row">
+          <span class="lbl">像素格式</span>
+          <button class="pill" :class="{ on: !p.Format }" @click="p.Format = ''">自动</button>
+          <button v-for="f in fourccs" :key="f" class="pill" :class="{ on: p.Format === f }" @click="p.Format = f">{{ f }}</button>
+          <span class="grow" />
+          <span class="lbl">宽度上限</span>
+          <select class="sel" :value="p.MaxW" @change="p.MaxW = Number(($event.target as HTMLSelectElement).value)">
+            <option v-for="w in MAXW" :key="w" :value="w">{{ w === 0 ? "不限" : w }}</option>
+          </select>
+        </div>
+        <p v-if="fmtSizes.length" class="tip">这台支持：{{ fmtSizes.join("，") }}{{ (cam?.formats.length ?? 0) > 8 ? "…" : "" }}</p>
+        <p v-else class="tip">默认只列设备名；点「读取支持格式」会临时开一下设备（指示灯可能闪一下），列出来才能点名格式。</p>
+        <p v-if="p.Format && fourccs.length && !fourccs.includes(p.Format)" class="tip warn">
+          这台设备没报过 {{ p.Format }}，实际会退回自动挑选（下面状态行会写最终用了哪种）。
+        </p>
+      </div>
+
       <div class="stage" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up">
         <img v-if="src" ref="img" :src="src" alt="摄像头抓拍" draggable="false" />
         <div v-else class="ph">
@@ -217,7 +290,7 @@ onBeforeUnmount(() => {
     </div>
 
     <template #footer>
-      <span class="muted">摄像头：{{ st?.cameraOn ? "开着" : "关着" }} · 已抓 {{ st?.frames ?? 0 }} 帧 · 设备 {{ st?.device || "未识别" }}</span>
+      <span class="muted">摄像头：{{ st?.cameraOn ? "开着" : "关着" }} · 已抓 {{ st?.frames ?? 0 }} 帧 · 设备 {{ st?.device || "未识别" }}{{ st?.mode ? ` · ${st.mode}` : "" }}</span>
       <Button size="sm" @click="open = false">完成</Button>
     </template>
   </Dialog>
@@ -395,5 +468,39 @@ onBeforeUnmount(() => {
   font-size: var(--fs-xs);
   line-height: 16px;
   color: var(--muted-foreground);
+}
+/* 设备与格式：打不开时的第一现场，放在抓拍图上面 */
+.cams {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.lbl {
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.grow {
+  flex: 1;
+}
+.pill {
+  font: inherit;
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 9px;
+  cursor: pointer;
+}
+.tip.warn {
+  color: var(--destructive);
+}
+.pill.on {
+  color: var(--primary-text);
+  background: var(--primary);
+  border-color: transparent;
 }
 </style>
