@@ -678,8 +678,9 @@ mod tests {
         p.presence_absent = true;
         segs.extend(e.tick(&p));
         assert_eq!(e.state(), State::Away);
-        // 和原版一样：空闲满一分钟之前那次 flush 已经落库，确认无人之后一分钟都不再增加。
-        assert_eq!(total(&segs, "a"), 60, "只算到第一次 flush，剩下的空闲不算使用中");
+        // 2.6.0 起主仓库收紧了 flush：静置（哪怕只空了一秒）期间只算到「最后一次键鼠输入」，
+        // 所以这段空闲一秒都不写。本分支要的是「提前离座」，不是「把空闲算成使用」，照上游的走。
+        assert_eq!(total(&segs, "a"), 0, "空闲里没刷进库的时长，确认无人之后更不会");
         assert_eq!(e.asleep_since(), Some(t("10:00:00")), "离座从最后一次键鼠输入算起");
         // 回来了：从此刻重新开始
         e.tick(&obs("10:10:00", Some("a")));
@@ -705,7 +706,10 @@ mod tests {
         assert_eq!(e.state(), State::Away);
         // 有声规则每分钟刷一段到当前时刻，确认无人时已经写进去的最多多出一分钟（与原版同样的上限）
         assert_eq!(total(&segs, "music"), 120);
-        assert_eq!(e.asleep_since(), Some(t("10:01:00")), "离座时刻仍是最后一次键鼠输入");
+        // 有声借口期间已经刷进库的时长，上游 2.6.0 起不再回收（`idle_counted_to`），所以离座点落在
+        // 最后一次 flush（10:02:00）而不是最后一次键鼠输入。要守住的还是那两条：照样提前离座、
+        // 确认无人之后不再增加时长（120 秒就是全部）。
+        assert_eq!(e.asleep_since(), Some(t("10:02:00")), "已经写进去的时长不回收，离座点取最后一次 flush");
     }
 
     /// 功能关掉（presence_absent 永远 false）时，规则与 2.0.0 完全一致。
