@@ -44,6 +44,7 @@
  *        toggle({ key, hidden })   legend click
  */
 import { computed, ref } from "vue";
+import { t as tx } from "../../i18n";
 import Chart from "../Chart.vue";
 import {
   ANIM, appleValueAxis, areaFill, avgMarkLine, compactNum, durAxis, durShort, normalizeColor, resolveColor, sparseInterval,
@@ -102,14 +103,12 @@ const props = withDefaults(
     maxTicks: 7,
     dots: false,
     avg: false,
-    avgLabel: "平均",
     unit: "duration",
     selected: null,
     legend: undefined,
     yAxis: true,
     smooth: true,
     height: 200,
-    emptyText: "这段时间没有记录",
   },
 );
 const emit = defineEmits<{
@@ -208,7 +207,7 @@ const option = computed(() => {
       z: 2 + (stacked ? 0 : vis.length - k),
       animationDuration: ANIM.enter,
       animationEasing: ANIM.easing,
-      ...(k === vis.length - 1 && avgValue.value > 0 ? { markLine: avgMarkLine(avgValue.value, props.avgLabel) } : {}),
+      ...(k === vis.length - 1 && avgValue.value > 0 ? { markLine: avgMarkLine(avgValue.value, props.avgLabel ?? tx("common.average")) } : {}),
     };
   });
   return {
@@ -281,7 +280,7 @@ function toggle(key: string | number) {
         type="button"
         class="ac-li"
         :class="{ off: hidden.has(s.key) }"
-        :title="hidden.has(s.key) ? '点击显示' : '点击隐藏'"
+        :title="hidden.has(s.key) ? tx('chart.clickShow') : tx('chart.clickHide')"
         @click="toggle(s.key)"
       >
         <AppIcon

@@ -66,6 +66,12 @@ h3 {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+:slotted(span) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .mc-d {
   margin: 2px 0 0;

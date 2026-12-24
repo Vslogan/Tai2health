@@ -3,10 +3,11 @@
 // Writes General.Theme (0 light / 1 dark / 2 system) through store.saveConfig, the same field Settings edits, so both
 // stay in sync (Settings pulls external config changes in). applyTheme() follows state.config immediately.
 import { computed, ref } from "vue";
+import { t as tx } from "../i18n";
 import { fail, saveConfig, state } from "../lib/store";
 import { IconButton } from "./ui";
 
-const NAMES = ["浅色", "深色", "跟随系统"] as const;
+const NAMES = ["theme.name.light", "theme.name.dark", "theme.name.system"] as const;
 const ICONS = ["sun", "moon", "monitor"] as const;
 
 const mode = computed(() => {
@@ -14,7 +15,7 @@ const mode = computed(() => {
   return t === 0 || t === 1 ? t : 2;
 });
 const next = computed(() => (mode.value + 1) % 3);
-const title = computed(() => `主题：${NAMES[mode.value]}（点按切换到${NAMES[next.value]}）`);
+const title = computed(() => tx("theme.tip", { a: tx(NAMES[mode.value]), b: tx(NAMES[next.value]) }));
 const busy = ref(false);
 
 async function cycle() {

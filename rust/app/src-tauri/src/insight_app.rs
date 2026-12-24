@@ -95,6 +95,7 @@ pub fn insight_hour_tops(st: State<AppState>, kind: String, start: String, end: 
 
 use tai_core::catalog::{AppHourCell, CatalogRow, CoUse, HourProfiles, Kind, Lifelines, SiteCatalogRow, Spark};
 use tai_core::filter::Filter;
+use tai_core::site_share::{ShareArgs, SharedCatalog, SiteAppUsage};
 
 /// A private copy of the ignore rules, so no lock is held while the query waits for the database.
 fn ignore_filter(st: &State<AppState>) -> Filter {
@@ -118,6 +119,19 @@ pub fn app_catalog(
 ) -> R<Vec<CatalogRow>> {
     let f = ignore_filter(&st);
     st.shared.db.app_catalog(d(&start)?, d(&end)?, d(&prev_start)?, d(&prev_end)?, prev_cut_hour, Some(&f)).map_err(e("app_catalog"))
+}
+
+/// The same list together with the websites counted in app categories (分类 and 分类成员).
+#[tauri::command(async)]
+pub fn app_catalog_shared(st: State<AppState>, args: ShareArgs) -> R<SharedCatalog> {
+    let f = ignore_filter(&st);
+    st.shared.db.app_catalog_shared(&args, Some(&f)).map_err(e("app_catalog_shared"))
+}
+
+/// Websites counted in app categories over a period, and what they took out of the browsers (概览).
+#[tauri::command(async)]
+pub fn site_app_usage(st: State<AppState>, start: String, end: String) -> R<SiteAppUsage> {
+    st.shared.db.site_app_usage(d(&start)?, d(&end)?).map_err(e("site_app_usage"))
 }
 
 #[tauri::command(async)]

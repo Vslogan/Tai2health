@@ -1,10 +1,12 @@
 <script setup lang="ts">
 // 成员页左上 · 身份 + 事实 (design 16 §8.1, mock cat_rd2/combo gen.py facts_card): category emoji 30 · name (16/600) +
-// colour dot · muted "应用分类 · 颜色 #f34971" · 编辑 (CategoryEditor) · ⋯ (删除分类 / 新建分类); then 8 key/value
+// colour dot · muted "应用分类 · 颜色 #f34971" · 编辑 (CategoryEditor) · ⋯ (设提醒… / 删除分类 / 新建分类); then 8 key/value
 // rows of 30 px (sites: 7, no 目录匹配). Period words come from lib/categories catWords (§9).
 import { computed } from "vue";
+import { t } from "../../i18n";
 import { iconUrl, type CatalogKind, type Category } from "../../lib/api";
-import type { AnyCategory, CatInfo, CatWords } from "../../lib/categories";
+import { codeSite, codeTitle, nMembers, type AnyCategory, type CatInfo, type CatWords } from "../../lib/categories";
+import { categoryTarget, kindLabel, reminderItem } from "../../lib/reminders";
 import { openMenu } from "../../lib/ui";
 import Icon from "../Icon.vue";
 import { Button, IconButton } from "../ui";
@@ -23,8 +25,11 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ edit: []; remove: []; create: [] }>();
 
-const noun = computed(() => (props.kind === "app" ? "应用" : "网站"));
 const records = computed(() => props.rows.reduce((s, r) => s + r.ids.length, 0));
+/** Websites counted in this app category. */
+const sites = computed(() => props.rows.reduce((s, r) => s + (codeSite(r.ids[0]) !== null ? r.ids.length : 0), 0));
+/** Other apps with windows counted in it. */
+const windows = computed(() => props.rows.reduce((s, r) => s + (codeTitle(r.ids[0]) !== null ? r.ids.length : 0), 0));
 const used = computed(() => props.rows.filter((r) => r.period > 0).length);
 const period = computed(() => props.rows.reduce((s, r) => s + r.period, 0));
 const prev = computed(() => props.rows.reduce((s, r) => s + r.prev, 0));
@@ -38,18 +43,24 @@ const facts = computed<Fact[]>(() => {
   const w = props.words;
   const p = period.value;
   const q = prev.value;
+  const within = w.within;
   const out: Fact[] = [
-    { k: "成员", v: `${records.value} 个 · ${w.pw}用了 ${used.value} 个` },
-    p > 0 ? { k: w.pw, v: durx(p), b: true } : { k: w.pw, v: "", m: "没用" },
+    {
+      k: t("members.title"),
+      v: sites.value + windows.value
+        ? t("members.fact.countSites", { what: nMembers(props.kind, records.value - sites.value - windows.value, sites.value, windows.value), used: used.value, period: within })
+        : t("members.fact.count", { n: records.value, used: used.value, period: within }),
+    },
+    p > 0 ? { k: w.pw, v: durx(p), b: true } : { k: w.pw, v: "", m: t("members.fact.none") },
     q > 0
-      ? { k: w.prev, v: durx(q), up: p >= 1.5 * q ? ` · 现在是 ${(p / q).toFixed(1)} 倍` : undefined }
-      : { k: w.prev, v: "", m: "没用" },
-    { k: `占${w.pw}全部${noun.value}`, v: props.allPeriod > 0 ? `${Math.round((100 * p) / props.allPeriod)}%` : "—" },
-    { k: "一共", v: total.value > 0 ? durBig(total.value) : "0" },
-    { k: "最早一条记录", v: ymdText(first.value) },
-    top.value ? { k: `${w.pw}用得最多`, v: `${top.value.short} ${durx(top.value.period)}` } : { k: `${w.pw}用得最多`, v: "", m: "—" },
+      ? { k: w.prev, v: durx(q), up: p >= 1.5 * q ? ` · ${t("members.fact.times", { n: (p / q).toFixed(1) })}` : undefined }
+      : { k: w.prev, v: "", m: t("members.fact.none") },
+    { k: t(`members.fact.share.${props.kind}`, { period: within }), v: props.allPeriod > 0 ? `${Math.round((100 * p) / props.allPeriod)}%` : "—" },
+    { k: t("apps.col.ever"), v: total.value > 0 ? durBig(total.value) : "0" },
+    { k: t("members.fact.first"), v: ymdText(first.value) },
+    { k: t("cats.most", { period: within }), ...(top.value ? { v: `${top.value.short} ${durx(top.value.period)}` } : { v: "", m: "—" }) },
   ];
-  if (props.kind === "app" && props.cat) out.push(dirMatch.value ? { k: "目录匹配", v: "开了" } : { k: "目录匹配", v: "", m: "没开 · 在编辑里设置" });
+  if (props.kind === "app" && props.cat) out.push({ k: t("catEdit.folders"), ...(dirMatch.value ? { v: t("members.fact.on") } : { v: "", m: t("members.fact.off") }) });
   return out;
 });
 
@@ -57,8 +68,9 @@ const emoji = computed(() => iconUrl(props.info.iconFile));
 const colorText = computed(() => (props.cat?.color ? props.cat.color.toLowerCase() : ""));
 function more(ev: MouseEvent) {
   openMenu(ev, [
-    { label: "删除分类", icon: "trash", danger: true, disabled: !props.cat, run: () => emit("remove") },
-    { label: "新建分类", icon: "plus", run: () => emit("create") },
+    ...(props.cat ? [reminderItem(categoryTarget(props.kind, props.info))] : []),
+    { label: t("catEdit.delete.title"), icon: "trash", danger: true, disabled: !props.cat, run: () => emit("remove") },
+    { label: t("catEdit.title.new"), icon: "plus", run: () => emit("create") },
   ]);
 }
 </script>
@@ -74,13 +86,13 @@ function more(ev: MouseEvent) {
           <i class="dot" :style="{ background: info.color }" />
         </div>
         <div class="sub truncate">
-          {{ kind === "app" ? "应用分类" : "网站分类" }}<template v-if="colorText"> · 颜色 {{ colorText }}</template>
-          <template v-if="!cat"> · 还没归类的都在这里</template>
+          {{ kindLabel(kind === "app" ? "category" : "siteCategory") }}<template v-if="colorText"> · {{ t("members.color", { hex: colorText }) }}</template>
+          <template v-if="!cat"> · {{ t("members.uncNote") }}</template>
         </div>
       </div>
       <template v-if="cat">
-        <Button size="sm" icon="edit" :title="narrow ? '编辑分类' : undefined" @click="emit('edit')">{{ narrow ? "" : "编辑" }}</Button>
-        <IconButton icon="more" size="sm" variant="outline" title="更多" @click="more" />
+        <Button size="sm" icon="edit" :title="narrow ? t('catEdit.title.edit') : undefined" @click="emit('edit')">{{ narrow ? "" : t("common.edit") }}</Button>
+        <IconButton icon="more" size="sm" variant="outline" :title="t('common.more')" @click="more" />
       </template>
     </div>
     <div class="facts">

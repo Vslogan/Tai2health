@@ -4,16 +4,19 @@
 // name + N 个 · time · share · 比较词 · a progress line with a 1.5 px tick at the previous period. Unused categories:
 // a two-column grid (上次 M/D) or, when the card has no room, one folded line that opens the same grid in a popover.
 // Every row is a drop target for dragged 未分类 rows (MIME application/x-tai-members); click → members page,
-// right-click → 编辑… / 删除 (not on 未分类). Row heights come from the page's ledger fit (layout.ts).
+// right-click → 编辑… / 设提醒… / 删除 (not on 未分类). Row heights come from the page's ledger fit (layout.ts).
 import { computed, ref } from "vue";
-import { catWords, cmpWord, itemNoun, lastText, type CatPage, type CatRow, type CatalogKind } from "../../lib/categories";
+import { t as tx, tn } from "../../i18n";
+import T from "../../i18n/T";
+import { catWords, cmpWord, lastText, nMembers, type CatPage, type CatRow, type CatalogKind } from "../../lib/categories";
 import { normText } from "../../lib/catalog";
 import { hideTip, showTip, tip, tipRow, tipTitle, tipDivider } from "../../lib/charts";
+import { categoryTarget, reminderItem } from "../../lib/reminders";
 import type { Sel } from "../../lib/time";
 import { openMenu } from "../../lib/ui";
 import { Button, Popover, SearchInput, Segmented } from "../ui";
 import CatIcon from "./CatIcon.vue";
-import { dur, hasDrag, readDrag, type DragMembers } from "./draw";
+import { dur, hasDrag, readDrag, tipNote, type DragMembers } from "./draw";
 import type { LedgerFit } from "./layout";
 
 const props = defineProps<{
@@ -37,8 +40,8 @@ const emit = defineEmits<{
 const q = ref("");
 const W = computed(() => catWords(props.sel));
 const kindOpts = computed(() => [
-  { value: "app", label: "应用", count: props.counts.app },
-  { value: "site", label: "网站", count: props.counts.site },
+  { value: "app", label: tx("common.apps"), count: props.counts.app },
+  { value: "site", label: tx("common.sites"), count: props.counts.site },
 ]);
 const kindModel = computed({
   get: () => props.kind,
@@ -73,23 +76,23 @@ function share(r: CatRow): string {
 const cmp = (r: CatRow) => cmpWord(r.period, r.prev, props.sel);
 
 // ---------------------------------------------------------------- tooltip
+const HEAD = "color:var(--muted-foreground);margin:2px 0";
 function rowTip(ev: MouseEvent, r: CatRow) {
   const per = r.rows.filter((m) => m.period > 0).slice(0, 3);
   const all = [...r.rows].sort((a, b) => b.total - a.total).slice(0, 3);
-  const kind = props.kind;
   const hits = matchOf.value?.get(r.id) ?? [];
   showTip(
     ev,
     tip(
-      tipTitle(`${r.info.name} · ${r.members} 个${itemNoun(kind)}`),
-      per.length > 0 && `<div style="font-size:10.5px;color:var(--muted-foreground);margin:2px 0">${W.value.pw}用得最多</div>`,
-      ...per.map((m) => tipRow(null, m.short, dur(m.period), { icon: m.iconFile, kind })),
+      tipTitle(`${r.info.name} · ${nMembers(props.kind, r.members, r.sites, r.windows)}`),
+      per.length > 0 && tipNote(tx("cats.most", { period: W.value.within }), HEAD),
+      ...per.map((m) => tipRow(null, m.short, dur(m.period), { icon: m.iconFile, kind: m.kind })),
       all.length > 0 && tipDivider(),
-      all.length > 0 && `<div style="font-size:10.5px;color:var(--muted-foreground);margin:2px 0">全部记录里用得最多</div>`,
-      ...all.map((m) => tipRow(null, m.short, dur(m.total), { icon: m.iconFile, kind, muted: true })),
+      all.length > 0 && tipNote(tx("cats.mostEver"), HEAD),
+      ...all.map((m) => tipRow(null, m.short, dur(m.total), { icon: m.iconFile, kind: m.kind, muted: true })),
       hits.length > 0 && tipDivider(),
-      hits.length > 0 && `<div style="font-size:11px;color:var(--foreground)">匹配：${hits.slice(0, 6).join("、")}</div>`,
-      `<div style="font-size:10.5px;color:var(--subtle-foreground);margin-top:4px">${r.id ? "点一下看成员 · 右键编辑或删除" : "点一下看成员"}</div>`,
+      hits.length > 0 && tipNote(tx("cats.list.match", { names: hits.slice(0, 6).join(tx("common.listSep")) }), "font-size:11px;color:var(--foreground)"),
+      tipNote(tx(r.id ? "cats.list.rowTip" : "cats.tip.members"), "margin-top:4px"),
     ),
   );
 }
@@ -100,8 +103,9 @@ function menu(ev: MouseEvent, r: CatRow) {
   ev.preventDefault();
   hideTip();
   openMenu(ev, [
-    { label: "编辑…", icon: "edit", run: () => emit("edit", r.id) },
-    { label: "删除", icon: "trash", danger: true, run: () => emit("remove", r.id) },
+    { label: tx("menu.edit"), icon: "edit", run: () => emit("edit", r.id) },
+    reminderItem(categoryTarget(props.kind, r.info)),
+    { label: tx("common.delete"), icon: "trash", danger: true, run: () => emit("remove", r.id) },
   ]);
 }
 
@@ -133,18 +137,18 @@ const rowStyle = computed(() => ({
 </script>
 
 <template>
-  <section class="led" :class="{ nar: narrow }" title="点一类看成员 · 右键编辑或删除">
+  <section class="led" :class="{ nar: narrow }" :title="tx('cats.list.tip')">
     <div class="lh">
       <Segmented v-model="kindModel" :options="kindOpts" />
-      <SearchInput v-model="q" class="srch" size="sm" :placeholder="kind === 'app' ? '搜分类或应用' : '搜分类或网站'" :debounce="120" />
+      <SearchInput v-model="q" class="srch" size="sm" :placeholder="tx(`cats.list.search.${kind}`)" :debounce="120" />
       <span class="sp" />
-      <Button size="sm" icon="plus" @click="emit('create')">新建</Button>
+      <Button size="sm" icon="plus" @click="emit('create')">{{ tx("cats.list.new") }}</Button>
     </div>
     <div class="lsub">
       <span>{{ W.pw }} <b>{{ dur(total) }}</b></span>
-      <span>已归类 <b>{{ covered }}%</b></span>
+      <span><T k="cats.list.covered" :p="{ p: covered }" /></span>
       <span class="sp" />
-      <span class="lg"><i class="lgb" />{{ W.pw }}<i class="lgt" />{{ W.prev }}</span>
+      <span class="lg"><i class="lgb" />{{ W.pw }}<i class="lgt" />{{ tx("period.prevHead", { period: W.prev }) }}</span>
     </div>
     <div class="lrows">
       <div
@@ -163,7 +167,7 @@ const rowStyle = computed(() => ({
         @drop="onDrop($event, r.id)"
       >
         <span class="e"><CatIcon :id="r.id" :icon-file="r.info.iconFile" :color="r.info.color" :size="17" /></span>
-        <span class="n"><b>{{ r.info.name }}</b><em>{{ r.members }} 个</em></span>
+        <span class="n"><b>{{ r.info.name }}</b><em>{{ tx("cats.list.n", { n: r.members + r.sites + r.windows }) }}</em></span>
         <span class="tm">{{ dur(r.period) }}</span>
         <span class="sh">{{ share(r) }}</span>
         <span class="cmp" :class="cmp(r).kind">{{ cmp(r).text }}<span v-if="cmp(r).ratio" class="x"> {{ cmp(r).ratio }}</span></span>
@@ -171,11 +175,11 @@ const rowStyle = computed(() => ({
           <i :class="{ h: r.id === 0 }" :style="{ width: (100 * r.period) / tmax + '%', background: r.id ? r.info.color : undefined }" />
           <b v-if="r.prev > 0" :style="{ left: (100 * r.prev) / tmax + '%' }" />
         </span>
-        <span v-if="over === r.id" class="drop">放到这里</span>
+        <span v-if="over === r.id" class="drop">{{ tx("cats.list.drop") }}</span>
       </div>
       <template v-if="idle.length">
         <template v-if="!fit.compactIdle">
-          <div class="lsec">{{ W.pw }}没用的 {{ idle.length }} 类</div>
+          <div class="lsec">{{ tn("cats.list.idle", idle.length, { period: W.within }) }}</div>
           <div class="idles">
             <div
               v-for="r in idle"
@@ -193,7 +197,7 @@ const rowStyle = computed(() => ({
               @drop="onDrop($event, r.id)"
             >
               <CatIcon :id="r.id" :icon-file="r.info.iconFile" :color="r.info.color" :size="15" :op="0.55" />
-              <span class="n">{{ r.info.name }}<em>{{ r.members }} 个</em></span>
+              <span class="n">{{ r.info.name }}<em>{{ tx("cats.list.n", { n: r.members + r.sites + r.windows }) }}</em></span>
               <span class="lw">{{ lastText(r.lastAny) }}</span>
             </div>
           </div>
@@ -201,7 +205,7 @@ const rowStyle = computed(() => ({
         <Popover v-else v-model:open="idleOpen" placement="bottom" align="start" :width="380" padding="sm">
           <template #trigger="{ toggle }">
             <div class="idl1" @click="toggle">
-              <span>另 {{ idle.length }} 类{{ W.pw }}没用</span>
+              <span>{{ tx("cats.list.idleMore", { n: idle.length, period: W.within }) }}</span>
               <span class="ems"><CatIcon v-for="r in idle.slice(0, 8)" :key="r.id" :id="r.id" :icon-file="r.info.iconFile" :color="r.info.color" :size="13" :op="0.6" /></span>
               <span class="sp" />
               <span class="chev">›</span>
@@ -220,15 +224,15 @@ const rowStyle = computed(() => ({
               @drop="onDrop($event, r.id)"
             >
               <CatIcon :id="r.id" :icon-file="r.info.iconFile" :color="r.info.color" :size="15" :op="0.55" />
-              <span class="n">{{ r.info.name }}<em>{{ r.members }} 个</em></span>
+              <span class="n">{{ r.info.name }}<em>{{ tx("cats.list.n", { n: r.members + r.sites + r.windows }) }}</em></span>
               <span class="lw">{{ lastText(r.lastAny) }}</span>
             </div>
           </div>
         </Popover>
       </template>
-      <div v-if="matchOf && !rows.length" class="none">没有匹配「{{ q }}」的分类或{{ itemNoun(kind) }}</div>
+      <div v-if="matchOf && !rows.length" class="none">{{ tx(`cats.list.none.${kind}`, { q }) }}</div>
     </div>
-    <div v-if="fit.hint" class="lhint">右键编辑 · 把{{ itemNoun(kind) }}拖到分类上就归进去</div>
+    <div v-if="fit.hint" class="lhint">{{ tx(`cats.list.hint.${kind}`) }}</div>
   </section>
 </template>
 
@@ -260,18 +264,22 @@ const rowStyle = computed(() => ({
 .sp {
   flex: 1;
 }
+/* what has no room (the legend first) wraps below and is hidden */
 .lsub {
   height: 28px;
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 0 14px;
   padding: 0 14px;
+  overflow: hidden;
+  line-height: 28px;
   font-size: 11.5px;
   color: var(--muted-foreground);
   white-space: nowrap;
 }
-.lsub b {
+.lsub :deep(b) {
   color: var(--foreground);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -316,6 +324,9 @@ const rowStyle = computed(() => ({
 }
 .nar .lrow {
   grid-template-columns: 22px minmax(60px, 1fr) 52px 96px;
+}
+html:not(:lang(zh)) .nar .lrow {
+  grid-template-columns: 22px minmax(60px, 1fr) 52px 88px;
 }
 .lrow:hover {
   background: var(--hover);

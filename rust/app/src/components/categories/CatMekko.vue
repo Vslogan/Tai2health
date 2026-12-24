@@ -6,13 +6,14 @@
 // 数据太少 (non-day period < 1 h): a 92 px column of this period on the left, the last 30 days on the right
 // (`fallback`), plus a warning chip when recording stopped ≥ 2 days ago.
 import { computed, ref } from "vue";
-import { catWords, itemNoun, recordsStopped, type CatMember, type CatPage, type CatRow, type CatalogKind } from "../../lib/categories";
-import { esc, tip, tipRow, tipTitle } from "../../lib/charts";
+import { t, tn } from "../../i18n";
+import { catWords, nRows, recordsStopped, takenText, type CatMember, type CatPage, type CatRow, type CatalogKind } from "../../lib/categories";
+import { tip, tipRow, tipTitle } from "../../lib/charts";
 import type { Sel } from "../../lib/time";
 import type { Sh } from "../appdetail/geo";
 import CatCard from "./CatCard.vue";
 import CatPlot, { type PlotHit, type PlotIcon } from "./CatPlot.vue";
-import { HATCH, catCol, clip, dark, dur, md, mix, tw } from "./draw";
+import { HATCH, catCol, clip, dark, dur, md, mix, tipNote, tw } from "./draw";
 
 export interface MekkoFallback {
   rows: CatRow[];
@@ -24,7 +25,6 @@ const props = defineProps<{ kind: CatalogKind; sel: Sel; page: CatPage | null; f
 const emit = defineEmits<{ openCat: [id: number]; openItem: [id: number] }>();
 
 const W = computed(() => catWords(props.sel));
-const noun = computed(() => itemNoun(props.kind));
 const total = computed(() => props.page?.period ?? 0);
 
 /** the kind's last record "yyyy-MM-dd HH" (warning chip) */
@@ -36,8 +36,8 @@ const lastRec = computed(() => {
 const warn = computed(() => {
   const l = props.page?.timeline.last || lastRec.value.slice(0, 10);
   if (!props.low || !l || !recordsStopped(l)) return "";
-  const h = lastRec.value.slice(0, 10) === l ? +lastRec.value.slice(11, 13) : null;
-  return props.kind === "site" ? `网站记录 ${md(l)}${h !== null ? ` ${h} 点` : ""}后断了，去看看浏览器插件` : `记录 ${md(l)}${h !== null ? ` ${h} 点` : ""}后断了`;
+  const when = lastRec.value.slice(0, 10) === l ? t("clock.dateHour", { date: md(l), h: +lastRec.value.slice(11, 13) }) : md(l);
+  return t(`cats.stopped.${props.kind}`, { when });
 });
 
 interface Src {
@@ -99,10 +99,14 @@ function blockRect(o: Out, x: number, y: number, w: number, h: number, r: CatRow
     ...(r.id === 0 ? { stroke: "var(--chart-uncategorized)", dash: "3 2", sw: 1 } : {}),
   });
 }
+/** What of an app is counted under websites or in other categories. */
+function taken(m: CatMember): string {
+  const s = takenText(m.items);
+  return s && tipNote(s, "color:var(--muted-foreground)");
+}
 const shortH = (sec: number) => `${Math.round(sec / 3600)}h`;
 
 function mdraw(o: Out, cols: Col[], ws: number[], x0: number, y0: number, bh: number, tot: number, showPct = true) {
-  const kind = props.kind;
   let x = x0;
   cols.forEach((c, ci) => {
     const cw = ws[ci];
@@ -110,7 +114,8 @@ function mdraw(o: Out, cols: Col[], ws: number[], x0: number, y0: number, bh: nu
     if (c.kind === "c" && c.src) {
       const { row, t: tC, top, rest: rest0, nrest: nrest0 } = c.src;
       const cid = row.id;
-      type Blk = { m: CatMember | null; t: number; name: string; disp?: number };
+      /** `more`: how many items a block without `m` stands for. */
+      type Blk = { m: CatMember | null; t: number; name: string; disp?: number; more?: number };
       const blocks: Blk[] = top.map((m) => ({ m, t: m.period, name: m.short }));
       if (rest0 > 0) blocks.push({ m: null, t: rest0, name: "", disp: undefined });
       const out: Blk[] = [];
@@ -132,16 +137,18 @@ function mdraw(o: Out, cols: Col[], ws: number[], x0: number, y0: number, bh: nu
           rest = 0;
         }
       }
-      if (rest) out.push({ m: null, t: rest, name: `其余 ${nrest} 个` });
+      if (rest) out.push({ m: null, t: rest, name: tn("cats.otherItems", nrest), more: nrest });
       const pct = (100 * tC) / tot;
       // column head
       o.I.push({ key: `h${ci}-${x0}`, x, y: y0 - 32, size: 14, kind: "cat", file: row.info.iconFile, name: row.info.name, catId: cid, color: row.info.color });
-      if (!narrow) o.S.push({ t: "x", x: x + 18, y: y0 - 21, s: row.info.name, cls: "hn" });
+      if (!narrow) o.S.push({ t: "x", x: x + 18, y: y0 - 21, s: clip(row.info.name, cw - 14, 11.5), cls: "hn" });
       else o.legend.push(row);
-      o.S.push({ t: "ts", x, y: y0 - 5, cls: "hv", parts: [{ s: dur(tC), cls: "b" }, ...(!narrow && cw >= 80 && showPct ? [{ s: `${Math.round(pct)}%`, cls: "m", dx: 4 }] : [])] });
+      // a narrow column has no room for hours and minutes: the next one starts right after it
+      const head = tC >= 3600 && tw(dur(tC), 11.5) * 1.1 > cw ? shortH(tC) : dur(tC);
+      o.S.push({ t: "ts", x, y: y0 - 5, cls: "hv", parts: [{ s: head, cls: "b" }, ...(!narrow && cw >= 80 && showPct ? [{ s: `${Math.round(pct)}%`, cls: "m", dx: 4 }] : [])] });
       o.H.push({
         t: "r", key: `ch${ci}-${x0}`, x, y: y0 - 34, w: cw, h: 32,
-        tip: () => tip(tipTitle(`${row.info.name} · ${dur(tC)}`), `<div style="font-size:10.5px;color:var(--subtle-foreground)">点一下看成员</div>`),
+        tip: () => tip(tipTitle(`${row.info.name} · ${dur(tC)}`), tipNote(t("cats.tip.members"))),
         click: () => emit("openCat", cid),
       });
       let yy = y0;
@@ -152,7 +159,7 @@ function mdraw(o: Out, cols: Col[], ws: number[], x0: number, y0: number, bh: nu
         if (bhh >= 20) {
           let ix = x + 6;
           if (b.m) {
-            o.I.push({ key: `b${ci}-${b.m.key}-${x0}`, x: ix, y: yy + 5, size: 14, kind, file: b.m.iconFile, name: b.m.name });
+            o.I.push({ key: `b${ci}-${b.m.key}-${x0}`, x: ix, y: yy + 5, size: 14, kind: b.m.kind, file: b.m.iconFile, name: b.m.name });
             ix += 18;
           }
           const room = cw - (ix - x) - 6;
@@ -161,13 +168,13 @@ function mdraw(o: Out, cols: Col[], ws: number[], x0: number, y0: number, bh: nu
           let tv = tv0;
           if (narrow) {
             if (tw(tv, 10.5) * 1.15 > cw - 9 && b.t >= 60) tv = shortH(b.disp ?? b.t);
-            if (!b.m && lab) o.S.push({ t: "x", x: x + 6, y: yy + 16, s: "+" + lab.split(" ")[1], cls: "bv" });
+            if (!b.m && lab) o.S.push({ t: "x", x: x + 6, y: yy + 16, s: `+${b.more}`, cls: "bv" });
             if (bhh >= 36) o.S.push({ t: "x", x: x + 6, y: b.m ? yy + 34 : yy + 31, s: tv, cls: "bv" });
           } else if (bhh >= 36 && room >= 40 && nmw <= room) {
             o.S.push({ t: "x", x: ix, y: yy + 16, s: lab, cls: "bn" });
             o.S.push({ t: "x", x: x + 6, y: yy + 32, s: tv, cls: "bv" });
           } else if (bhh >= 36 && room >= 40 && !b.m) {
-            o.S.push({ t: "x", x: ix, y: yy + 16, s: "+" + lab.split(" ")[1], cls: "bn" });
+            o.S.push({ t: "x", x: ix, y: yy + 16, s: `+${b.more}`, cls: "bn" });
             o.S.push({ t: "x", x: x + 6, y: yy + 32, s: tv, cls: "bv" });
           } else if (b.m && bhh >= 50 && nmw > room && lab) {
             // name does not fit beside the icon: icon / name / time on three lines
@@ -185,14 +192,14 @@ function mdraw(o: Out, cols: Col[], ws: number[], x0: number, y0: number, bh: nu
           t: "r", key: `bk${ci}-${yy.toFixed(1)}-${x0}`, x, y: yy, w: cw, h: Math.max(1, bhh - 2),
           tip: () =>
             m
-              ? tip(tipRow(null, m.name, dur(m.period), { icon: m.iconFile, kind, strong: true }), m.ids.length > 1 ? `<div style="font-size:10.5px;color:var(--muted-foreground)">${m.ids.length} 个版本</div>` : "", `<div style="font-size:10.5px;color:var(--subtle-foreground);margin-top:3px">${esc(row.info.name)} · 点一下看详情</div>`)
-              : tip(tipTitle(`${row.info.name} · ${b.name} · ${tv0}`), ...restNames.map((r) => tipRow(null, r.short, dur(r.period), { icon: r.iconFile, kind }))),
+              ? tip(tipRow(null, m.name, dur(m.period), { icon: m.iconFile, kind: m.kind, strong: true }), m.ids.length > 1 ? tipNote(tn("cat.hint.versions", m.ids.length), "color:var(--muted-foreground)") : "", taken(m), tipNote(`${row.info.name} · ${t("cats.tip.details")}`, "margin-top:3px"))
+              : tip(tipTitle(`${row.info.name} · ${b.name} · ${tv0}`), ...restNames.map((r) => tipRow(null, r.short, dur(r.period), { icon: r.iconFile, kind: r.kind }))),
           click: m ? () => emit("openItem", m.ids[0]) : () => emit("openCat", cid),
         });
         yy += bhh;
       }
     } else if (c.srcs) {
-      o.S.push({ t: "x", x, y: y0 - 21, s: cw >= 60 ? `其余 ${c.srcs.length} 类` : "其余", cls: "hn" });
+      o.S.push({ t: "x", x, y: y0 - 21, s: cw >= 60 ? tn("cats.otherCats", c.srcs.length) : t("cats.others"), cls: "hn" });
       o.S.push({ t: "ts", x, y: y0 - 5, cls: "hv", parts: [{ s: dur(c.t), cls: "b" }] });
       let yy = y0;
       const n = c.srcs.length;
@@ -214,7 +221,7 @@ function mdraw(o: Out, cols: Col[], ws: number[], x0: number, y0: number, bh: nu
         if (cw < 60) o.legend.push(s.row);
         o.H.push({
           t: "r", key: `sb${k}-${x0}`, x, y: yy, w: cw, h: Math.max(1, bhh - 2),
-          tip: () => tip(tipTitle(`${s.row.info.name} · ${dur(s.t)}`), ...s.top.slice(0, 3).map((m) => tipRow(null, m.short, dur(m.period), { icon: m.iconFile, kind }))),
+          tip: () => tip(tipTitle(`${s.row.info.name} · ${dur(s.t)}`), ...s.top.slice(0, 3).map((m) => tipRow(null, m.short, dur(m.period), { icon: m.iconFile, kind: m.kind }))),
           click: () => emit("openCat", s.row.id),
         });
         yy += bhh;
@@ -235,29 +242,28 @@ function mlegend(o: Out, x: number, y: number, maxw: number) {
   }
 }
 
-/** §4 foot: the biggest category's lead member, plus one "全是 X" / "X 用了 N 个应用" of another. */
-function insideFoot(rows: CatRow[], pw: number, prefix = ""): string {
+/** §4 foot: the biggest category's lead member, plus one "全是 X" / "X 用了 N 个应用" of another. `frame` puts it into a
+ *  longer sentence. */
+function insideFoot(rows: CatRow[], pw: number, frame = (text: string) => text): string {
   const big = rows.filter((r) => r.id !== 0 && r.period > 0 && r.rows.some((m) => m.period > 0)).sort((a, b) => b.period - a.period);
   const parts: string[] = [];
-  const nused = (r: CatRow) => r.rows.filter((m) => m.period > 0).length;
+  const usedOf = (r: CatRow) => r.rows.filter((m) => m.period > 0);
+  const nused = (r: CatRow) => usedOf(r).length;
   if (big.length) {
     const c = big[0];
     const m = c.rows.filter((x) => x.period > 0)[0];
-    if (nused(c) === 1 || m.period / c.period > 0.97) parts.push(`${c.info.name}全是 ${m.short}`);
-    else parts.push(`${c.info.name}里 ${m.short} 占 ${Math.round((100 * m.period) / c.period)}%`);
+    if (nused(c) === 1 || m.period / c.period > 0.97) parts.push(t("cats.mekko.only", { cat: c.info.name, name: m.short }));
+    else parts.push(t("cats.mekko.lead", { cat: c.info.name, name: m.short, p: Math.round((100 * m.period) / c.period) }));
   }
   const one = big.slice(1).find((c) => nused(c) === 1 || c.rows.filter((x) => x.period > 0)[0].period / c.period > 0.97);
-  if (one) parts.push(`${one.info.name}全是 ${one.rows.filter((x) => x.period > 0)[0].short}`);
+  if (one) parts.push(t("cats.mekko.only", { cat: one.info.name, name: one.rows.filter((x) => x.period > 0)[0].short }));
   else if (big.length > 1) {
     const c = big.slice(1).reduce((a, b) => (nused(b) > nused(a) ? b : a));
-    parts.push(`${c.info.name}用了 ${nused(c)} 个${noun.value}`);
+    parts.push(t("cats.mekko.used", { cat: c.info.name, items: nRows(props.kind, usedOf(c)) }));
   }
-  let out = parts.join("；");
-  while (parts.length && tw(prefix + out, 11.5) > pw) {
-    parts.pop();
-    out = parts.join("；");
-  }
-  return out || `${W.value.pw}还没有归好类的${noun.value}`;
+  const text = () => frame(parts.join(t("common.semiSep")));
+  while (parts.length && tw(text(), 11.5) > pw) parts.pop();
+  return parts.length ? text() : frame(t(`cats.mekko.none.${props.kind}`, { period: W.value.within }));
 }
 
 function layout(pw: number, ph: number): Out & { foot: string } {
@@ -267,8 +273,8 @@ function layout(pw: number, ph: number): Out & { foot: string } {
   if (!props.low || !props.fallback) {
     const tot = total.value;
     if (tot <= 0) {
-      o.S.push({ t: "x", x: pw / 2, y: ph / 2, s: `${W.value.pw}没有记录`, a: "middle", cls: "ph" });
-      return { ...o, foot: `${W.value.pw}还没有记录` };
+      o.S.push({ t: "x", x: pw / 2, y: ph / 2, s: t("cats.noRecords", { period: W.value.within }), a: "middle", cls: "ph" });
+      return { ...o, foot: t("cats.noRecordsYet", { period: W.value.within }) };
     }
     const src = srcOf(page.rows);
     const { cols, ws } = mcols(src, tot, pw);
@@ -308,26 +314,26 @@ function layout(pw: number, ph: number): Out & { foot: string } {
   o.S.push({ t: "l", x1: LW + 8, x2: LW + 8, y1: 2, y2: ph - 2, cls: "zl" });
   const x0 = LW + 16;
   const src30 = srcOf(fb.rows).sort((a, b) => b.t - a.t);
-  o.S.push({ t: "x", x: x0, y: 10, s: `近 30 天 · 有记录 ${fb.days} 天 · 共 ${dur(fb.total)}`, cls: "ph" });
+  o.S.push({ t: "x", x: x0, y: 10, s: tn("cats.mekko.last30", fb.days, { dur: dur(fb.total) }), cls: "ph" });
   if (fb.total > 0) {
     const { cols, ws } = mcols(src30, fb.total, pw - x0);
     const LG = ws.some((x) => x < 56) ? 18 : 0;
     mdraw(o, cols, ws, x0, HT, bh - LG, fb.total);
     if (o.legend.length) mlegend(o, x0, ph - 3, pw);
   }
-  const pre = `${W.value.pw}只有 ${dur(total.value)} · 近 30 天：`;
-  return { ...o, foot: pre + insideFoot(fb.rows, pw + 24, pre) };
+  const low = (text: string) => t("cats.mekko.low", { period: W.value.within, dur: dur(total.value), text });
+  return { ...o, foot: insideFoot(fb.rows, pw + 24, low) };
 }
 const size = ref({ w: 0, h: 0 });
 const L = computed(() => {
   void dark.value;
   return layout(size.value.w, size.value.h);
 });
-const desc = computed(() => (props.low && props.fallback ? `${W.value.pw}太少，右边是近 30 天 · 斜线 = 没归类` : `${W.value.pw}共 ${dur(total.value)} · 宽 = 用时 · 斜线 = 没归类`));
+const desc = computed(() => t(props.low && props.fallback ? "cats.mekko.desc.low" : "cats.mekko.desc", { period: W.value.within, dur: dur(total.value) }));
 </script>
 
 <template>
-  <CatCard title="时间花在哪几类" :desc="desc" @size="(w, h) => (size = { w, h })">
+  <CatCard :title="t('cats.mekko.title')" :desc="desc" @size="(w, h) => (size = { w, h })">
     <template v-if="warn" #tools><span class="warn">⚠ {{ warn }}</span></template>
     <template #default="{ w, h }">
       <CatPlot :w="w" :h="h" :shapes="L.S" :icons="L.I" :hits="L.H" />

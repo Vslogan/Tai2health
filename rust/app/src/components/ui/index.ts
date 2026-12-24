@@ -7,6 +7,7 @@ export { default as Tabs } from "./Tabs.vue";
 export { default as Select } from "./Select.vue";
 export { default as Input } from "./Input.vue";
 export { default as SearchInput } from "./SearchInput.vue";
+export { default as Slider } from "./Slider.vue";
 export { default as Switch } from "./Switch.vue";
 export { default as Checkbox } from "./Checkbox.vue";
 export { default as Tooltip } from "./Tooltip.vue";

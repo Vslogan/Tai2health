@@ -3,10 +3,13 @@
 // palette primary; "stand" = web ramp; any CSS colour → derived ramp), today outlined in the foreground, blank future,
 // streak summary + scale.
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { t as tx, tn } from "../../i18n";
+import { dateText, wd } from "../../i18n/fmt";
 import Chart from "../Chart.vue";
 import type { Bucket } from "../../lib/api";
 import { dateTitle, heatPieces, heatRamp, pieceColor, rampFrom, tip, tipRow, tipSub, tipTitle, todayYmd, tokens, type ChartEvent, type HeatRampName } from "../../lib/charts";
 import { dur } from "../../lib/time";
+import { corner } from "../../lib/corners";
 
 const props = withDefaults(
   defineProps<{
@@ -17,7 +20,7 @@ const props = withDefaults(
     /** "move" (sage, default) / "stand" (mist, web) / any CSS colour → derived 5-level ramp. */
     ramp?: HeatRampName | string;
   }>(),
-  { height: 128, emptyText: "这一年没有记录", ramp: "move" },
+  { height: 128, ramp: "move" },
 );
 const emit = defineEmits<{ pick: [p: { date: string; seconds: number }] }>();
 
@@ -58,7 +61,7 @@ const summary = computed(() => {
       best = Math.max(best, run);
     } else run = 0;
   }
-  return `${n} 天有记录 · 最长连续 ${best} 天`;
+  return tn("chart.yearSum", n, { run: tn("common.nDays", best) });
 });
 
 const rampColors = computed(() => {
@@ -79,9 +82,9 @@ const option = computed(() => {
       left: 26,
       top: 16,
       splitLine: { show: false },
-      dayLabel: { firstDay: 1, nameMap: ["", "一", "", "三", "", "五", ""], margin: 4, color: t.muted, fontSize: 11 },
+      dayLabel: { firstDay: 1, nameMap: [0, 1, 2, 3, 4, 5, 6].map((i) => (i % 2 ? wd(i, "narrow") : "")), margin: 4, color: t.muted, fontSize: 11 },
       monthLabel: {
-        nameMap: Array.from({ length: 12 }, (_, i) => `${i + 1}月`),
+        nameMap: Array.from({ length: 12 }, (_, i) => dateText("date.m", new Date(props.year, i, 1))),
         margin: 4,
         position: "start",
         color: t.muted,
@@ -96,7 +99,7 @@ const option = computed(() => {
       formatter: (p: any) => {
         if (p.seriesIndex !== 0) return "";
         const [d, s] = p.value as [string, number];
-        return tip(tipTitle(dateTitle(d)), s > 0 ? tipRow(pieceColor(pieces, s), "时长", dur(s)) : tipSub("无记录"));
+        return tip(tipTitle(dateTitle(d)), s > 0 ? tipRow(pieceColor(pieces, s), tx("common.duration"), dur(s)) : tipSub(tx("chart.noneDay")));
       },
     },
     series: [
@@ -105,7 +108,7 @@ const option = computed(() => {
         type: "heatmap",
         coordinateSystem: "calendar",
         data: days.value.map((d) => [d.date, d.seconds]),
-        itemStyle: { borderRadius: Math.min(3, Math.round(c / 4)), borderColor: t.card, borderWidth: c >= 12 ? 2 : 1.5 },
+        itemStyle: { borderRadius: corner(Math.min(3, Math.round(c / 4))), borderColor: t.card, borderWidth: c >= 12 ? 2 : 1.5 },
         emphasis: { itemStyle: { borderColor: t.fg, borderWidth: 1 } },
         animationDuration: 300,
       },
@@ -139,11 +142,11 @@ function onClick(e: ChartEvent) {
 <template>
   <div class="yc" :style="{ height: height + 'px' }">
     <div class="legend">
-      <span class="sum">{{ empty ? emptyText : summary }}</span>
+      <span class="sum">{{ empty ? (emptyText ?? tx('chart.noneYear')) : summary }}</span>
       <span class="scale">
-        少
+        {{ tx('chart.less') }}
         <i v-for="(c, i) in rampColors" :key="i" :style="{ background: c }" />
-        多
+        {{ tx('chart.more') }}
       </span>
     </div>
     <div ref="wrap" class="scroll">

@@ -6,20 +6,22 @@
 //   right grid, rows 34.5 % / 37.5 % / rest, top two rows split 55 : 45:
 //     usual   "t f" / "c i" / bottom:  t TrendCard · f RunsCard · c SpansCard · i InsideCard (browsers) | ShareCard
 //     light   "t f" / "c c" / bottom:  f GapsCard · c DotsCard          (少用应用: < 10 min a week lately)
+//     An app with window titles has a switch on ShareCard / DotsCard: WindowsCard 用过哪些窗口 takes that place.
 //     bottom row = HeatCard 热力图 (58 %) + YearLinesCard 每年累计 (42 %)
 //   Top bar: "‹ 明细 / <name> · <period>" in #tb-title, PeriodNav 日/周/月/年/自定义 in #tb-period.
-//   Data: ONE call api.appDetail(id, detailArgs(sel)) per period (lib/detail.ts); colour = the app's icon colour.
+//   Data: api.appDetail(id, detailArgs(sel)) and api.appWindows per period (lib/detail.ts); colour = the app's icon colour.
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { api, type AppDetail, type IgnoreState } from "../lib/api";
+import { t } from "../i18n";
+import { api, type AppDetail, type AppWindows, type IgnoreState } from "../lib/api";
 import { displayName } from "../lib/actions";
 import { appCats, colorForCategory } from "../lib/charts";
-import { detailArgs, periodShort } from "../lib/detail";
+import { detailArgs, periodShort, periodWithin } from "../lib/detail";
 import { useIconColor } from "../lib/iconColor";
 import { fail, state } from "../lib/store";
 import { isLiveRange, parseYmd, rangeOf, selFromQuery, selToQuery, today, ymd, type Period, type Sel } from "../lib/time";
 import PeriodNav from "../components/PeriodNav.vue";
-import { Button, EmptyState, IconButton, Skeleton } from "../components/ui";
+import { Button, EmptyState, IconButton, Segmented, Skeleton } from "../components/ui";
 import { useSize } from "../components/overview/useSize";
 import IdentityCard from "../components/appdetail/IdentityCard.vue";
 import CoCard from "../components/appdetail/CoCard.vue";
@@ -31,6 +33,7 @@ import ShareCard from "../components/appdetail/ShareCard.vue";
 import GapsCard from "../components/appdetail/GapsCard.vue";
 import DotsCard from "../components/appdetail/DotsCard.vue";
 import HeatCard from "../components/appdetail/HeatCard.vue";
+import WindowsCard from "../components/appdetail/WindowsCard.vue";
 import YearLinesCard from "../components/appdetail/YearLinesCard.vue";
 import { identityFacts } from "../components/appdetail/facts";
 import { narrow, wide, type Drill } from "../components/appdetail/geo";
@@ -50,7 +53,8 @@ const end = ref<Date | null>(init.end);
 const sel = computed<Sel>(() => ({ period: period.value, anchor: anchor.value, end: period.value === "custom" ? end.value : null }));
 /** Opened without a pinned date: the page may move once to the latest period the app was used in. */
 let autoAnchor = !/^\d{4}-\d{2}-\d{2}$/.test(String(route.query.d ?? "")) && init.period !== "custom";
-const jumped = ref<string | null>(null);
+/** the period the page was opened with, after it moved to the last used one */
+const jumped = ref<Sel | null>(null);
 /** set while the page moves itself to the last used period, so that move keeps the note */
 let jumping = false;
 
@@ -74,6 +78,7 @@ const live = computed(() => isLiveRange(rangeOf(sel.value.period, sel.value.anch
 
 // ------------------------------------------------------------------ data
 const d = ref<AppDetail | null>(null);
+const win = ref<AppWindows | null>(null);
 const notFound = ref(false);
 const busy = ref(false);
 const ig = ref<IgnoreState | null>(null);
@@ -84,7 +89,8 @@ async function load(silent = false) {
   const my = ++seq;
   const t = silent ? undefined : setTimeout(() => my === seq && (busy.value = true), 150);
   try {
-    const r = await api.appDetail(id, detailArgs(sel.value));
+    const q = detailArgs(sel.value);
+    const [r, w] = await Promise.all([api.appDetail(id, q), api.appWindows(id, q.start, q.end).catch(() => null)]);
     if (my !== seq) return;
     lastLoad = Date.now();
     // unused in the opened period (e.g. not this week): show the latest period it was used in, once
@@ -93,13 +99,14 @@ async function load(silent = false) {
       const last = r.facts.last ? r.facts.last.slice(0, 10) : "";
       const rg = rangeOf(sel.value.period, sel.value.anchor, sel.value.end);
       if (last && parseYmd(last) < rg.start && r.period.total <= 0) {
-        jumped.value = `${periodShort(sel.value)}没用过 · 已跳到最近用过的${UNIT[sel.value.period]}`;
+        jumped.value = sel.value;
         jumping = true;
         anchor.value = parseYmd(last);
         return; // the sel watcher loads the new period
       }
     }
     d.value = r;
+    win.value = w;
     notFound.value = false;
   } catch (e) {
     if (my !== seq) return;
@@ -110,7 +117,6 @@ async function load(silent = false) {
     if (my === seq) busy.value = false;
   }
 }
-const UNIT: Record<Period, string> = { day: "一天", week: "一周", month: "一个月", year: "一年", custom: "一段" };
 async function loadIgnore() {
   const a = d.value?.app;
   if (!a) return;
@@ -129,8 +135,9 @@ watch(
 watch(
   () => state.tick,
   () => {
-    // the whole page is one call (~50–250 ms): live periods refresh at most once a minute, others not at all
-    if (live.value && Date.now() - lastLoad >= 60_000) load(true);
+    // the whole page is loaded at once (~50–250 ms): live periods refresh at most once a minute (once more after they have
+    // ended), others not at all
+    if ((live.value || d.value?.period.live) && Date.now() - lastLoad >= 60_000) load(true);
   },
 );
 watch(
@@ -158,6 +165,23 @@ const color = useIconColor(
   }),
 );
 const light = computed(() => !!d.value?.light);
+
+// 窗口 | 占比 (light apps: 时间): only for apps that have titles
+const CARD_KEY = "tai.app.card";
+const titled = computed(() => !!win.value && win.value.count + win.value.olderCount + win.value.otherSecs > 0);
+/** what the user chose, or an address with ?card=win; nothing = the windows when the period has at least two */
+const picked = ref(route.query.card === "win" ? "win" : localStorage.getItem(CARD_KEY));
+const card = computed<"win" | "chart">({
+  get: () => (titled.value && (picked.value ? picked.value === "win" : win.value!.count >= 2) ? "win" : "chart"),
+  set: (v) => {
+    picked.value = v;
+    localStorage.setItem(CARD_KEY, v);
+  },
+});
+const cardOpts = computed(() => [
+  { value: "win", label: t("detail.win.window") },
+  { value: "chart", label: t(light.value ? "detail.win.tab.dots" : "detail.win.tab.share") },
+]);
 
 // left column: the identity card is as tall as its facts need; the co-use list gets the rest (≥ 3 rows), and takes
 // less when it has few rows (vA gen.py LH1 rules)
@@ -196,17 +220,18 @@ function jumpBack() {
   anchor.value = today();
   end.value = null;
 }
-const jumpWord = computed(() => (period.value === "day" ? "回到今天" : period.value === "week" ? "回到本周" : period.value === "month" ? "回到本月" : "回到今年"));
+const jumpText = computed(() => (jumped.value ? t(`detail.jumped.${jumped.value.period}.app`, { period: periodWithin(jumped.value) }) : null));
+const jumpWord = computed(() => t(`period.back.${period.value === "custom" ? "year" : period.value}`));
 </script>
 
 <template>
   <div class="ad" :class="{ nar: narrow, wide }">
     <Teleport to="#tb-title" defer>
       <span class="tb-crumb">
-        <IconButton icon="left" size="sm" title="返回明细" @click="back" />
-        <button v-if="!narrow" type="button" class="crumb" @click="back">明细</button>
+        <IconButton icon="left" size="sm" :title="t('detail.back')" @click="back" />
+        <button v-if="!narrow" type="button" class="crumb" @click="back">{{ t("nav.apps") }}</button>
         <span v-if="!narrow" class="crumb-sep">/</span>
-        <span class="tb-nm truncate" :title="name">{{ name || (notFound ? "未找到" : "…") }}</span>
+        <span class="tb-nm truncate" :title="name">{{ name || (notFound ? t("detail.notFound") : "…") }}</span>
         <span v-if="!notFound && !narrow" class="tb-p">· {{ periodShort(sel) }}</span>
       </span>
     </Teleport>
@@ -215,8 +240,8 @@ const jumpWord = computed(() => (period.value === "day" ? "回到今天" : perio
     </Teleport>
 
     <div v-if="notFound" class="nf">
-      <EmptyState icon="app" title="找不到这个应用" description="它可能已被清空统计，或者链接已经失效。">
-        <template #action><Button variant="primary" size="sm" icon="left" @click="router.push('/apps')">回到明细</Button></template>
+      <EmptyState icon="app" :title="t('detail.missing.app')" :description="t('detail.missing.appNote')">
+        <template #action><Button variant="primary" size="sm" icon="left" @click="router.push('/apps')">{{ t("detail.toList") }}</Button></template>
       </EmptyState>
     </div>
 
@@ -224,10 +249,10 @@ const jumpWord = computed(() => (period.value === "day" ? "回到今天" : perio
       <div ref="left" class="lc">
         <template v-if="d">
           <div class="idw" :style="{ height: idH ? idH + 'px' : undefined }">
-            <IdentityCard :app="d.app" :facts="d.facts" :linked="d.linked?.total ?? 0" :ig="ig" :month-anchor="anchor" @changed="onChanged" @cleared="onCleared" />
+            <IdentityCard :app="d.app" :facts="d.facts" :linked="d.linked?.total ?? 0" :ig="ig" :sel="sel" :titled="titled" @changed="onChanged" @cleared="onCleared" />
           </div>
           <div class="cow">
-            <CoCard kind="app" :sel="sel" :co="d.co" :apps="d.apps" :sites="d.sites" :busy="busy" />
+            <CoCard :sel="sel" :co="d.co" :apps="d.apps" :busy="busy" />
           </div>
         </template>
         <template v-else>
@@ -239,7 +264,6 @@ const jumpWord = computed(() => (period.value === "day" ? "回到今天" : perio
       <div v-if="d" class="rg" :class="{ light }">
         <div class="cell t">
           <TrendCard
-            kind="app"
             :sel="sel"
             :color="color"
             :trend="d.trend"
@@ -248,7 +272,7 @@ const jumpWord = computed(() => (period.value === "day" ? "回到今天" : perio
             :lane-kind="d.laneKind"
             :apps="d.apps"
             :sites="d.sites"
-            :jump="jumped"
+            :jump="jumpText"
             :jump-back="jumpWord"
             :busy="busy"
             @drill="drill"
@@ -256,24 +280,33 @@ const jumpWord = computed(() => (period.value === "day" ? "回到今天" : perio
           />
         </div>
         <div class="cell f">
-          <GapsCard v-if="light" kind="app" :sel="sel" :color="color" :day0="d.day0" :daily="d.daily" :busy="busy" />
-          <RunsCard v-else kind="app" :sel="sel" :color="color" :runs="d.runs" :first-day="d.day0" :busy="busy" />
+          <GapsCard v-if="light" :sel="sel" :color="color" :day0="d.day0" :daily="d.daily" :busy="busy" />
+          <RunsCard v-else :sel="sel" :color="color" :runs="d.runs" :first-day="d.day0" :busy="busy" />
         </div>
         <div class="cell c">
-          <DotsCard v-if="light" kind="app" :sel="sel" :color="color" :hours="d.hoursAll" :stops="d.stops" :day0="d.day0" :busy="busy" @drill="drill" />
-          <SpansCard v-else kind="app" :sel="sel" :color="color" :gantt="d.gantt" :unit="d.trend.unit" :busy="busy" @drill="drill" />
+          <WindowsCard v-if="light && card === 'win'" :sel="sel" :app-id="id" :name="name" :category="d.app.categoryId" :windows="win!" :busy="busy" @changed="onChanged">
+            <template #tools><Segmented v-model="card" size="sm" :options="cardOpts" /></template>
+          </WindowsCard>
+          <DotsCard v-else-if="light" :sel="sel" :color="color" :hours="d.hoursAll" :stops="d.stops" :day0="d.day0" :busy="busy" @drill="drill">
+            <template v-if="titled" #tools><Segmented v-model="card" size="sm" :options="cardOpts" /></template>
+          </DotsCard>
+          <SpansCard v-else :sel="sel" :color="color" :gantt="d.gantt" :unit="d.trend.unit" :busy="busy" @drill="drill" />
         </div>
         <div v-if="!light" class="cell i">
-          <InsideCard v-if="d.inside" kind="app" :sel="sel" :color="color" :name="name" :inside="d.inside" :sites="d.sites" :busy="busy" />
-          <ShareCard v-else kind="app" :sel="sel" :color="color" :share="d.share" :monthly="d.trend.unit === 'month'" :busy="busy" @drill="drill" />
+          <InsideCard v-if="d.inside" :sel="sel" :color="color" :name="name" :inside="d.inside" :sites="d.sites" :busy="busy" />
+          <WindowsCard v-else-if="card === 'win'" :sel="sel" :app-id="id" :name="name" :category="d.app.categoryId" :windows="win!" :busy="busy" @changed="onChanged">
+            <template #tools><Segmented v-model="card" size="sm" :options="cardOpts" /></template>
+          </WindowsCard>
+          <ShareCard v-else :sel="sel" :color="color" :share="d.share" :monthly="d.trend.unit === 'month'" :busy="busy" @drill="drill">
+            <template v-if="titled" #tools><Segmented v-model="card" size="sm" :options="cardOpts" /></template>
+          </ShareCard>
         </div>
         <div class="bottom">
           <div class="cell hm">
-            <HeatCard kind="app" :sel="sel" :color="color" :day0="d.day0" :daily="d.daily" :heat="d.heat" :facts="d.facts" :busy="busy" @drill="drill" />
+            <HeatCard :sel="sel" :color="color" :day0="d.day0" :daily="d.daily" :heat="d.heat" :facts="d.facts" :busy="busy" @drill="drill" />
           </div>
           <div class="cell yl">
             <YearLinesCard
-              kind="app"
               :sel="sel"
               :color="color"
               :day0="d.day0"
@@ -324,6 +357,13 @@ const jumpWord = computed(() => (period.value === "day" ? "回到今天" : perio
 .tb-p {
   color: var(--muted-foreground);
   white-space: nowrap;
+}
+@media (max-width: 1439px) {
+  html:not(:lang(zh)) .tb-p,
+  html:not(:lang(zh)) .crumb,
+  html:not(:lang(zh)) .crumb-sep {
+    display: none;
+  }
 }
 .ad {
   height: 100%;

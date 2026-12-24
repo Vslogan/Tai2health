@@ -1,154 +1,193 @@
+> [!IMPORTANT]
+> **Vote: which logo for Tai?** Someone proposed a new one. Pick your favourite in [discussion #439](https://github.com/woijfwefw/Tai/discussions/439).
+>
+> **What should a minimal mode show?** Some users find the pages too crowded, so we plan a mode that shows only the basics. Tell us what you would keep and how you want to switch in [#432](https://github.com/woijfwefw/Tai/issues/432), in English or Chinese.
+
 <div align="center">
+    <p>English | <a href="README.zh-CN.md">简体中文</a></p>
     <img src="rust/app/public/logo.png" alt="Tai" width="96"/>
-    <h1>Tai - Windows 软件与网站使用时长统计</h1>
-    <p>👻 在 Windows 上统计软件使用时长和网站浏览时长，数据只存在本地。</p>
-    <p>2.0 用 Rust + Tauri 重写：更轻、更快，换上了全新的界面，可以直接读取 1.x 的数据。</p>
+    <h1>Tai - app and website time tracker for Windows</h1>
+    <p>See how long you use each app and website. Your data stays on your PC.</p>
+    <p>Version 2 is rewritten in Rust + Tauri: lighter, faster, with a new interface. It reads the data of 1.x.</p>
 </div>
 
-## 界面预览
+## Screenshots
 
 <table>
   <tr>
-    <td align="center" colspan="2"><b>概览</b>：屏幕时间、洞察、时段热力、分类、网站、应用排行和走势，一屏看完</td>
+    <td align="center" colspan="2"><b>Overview</b>: screen time, insights, hours, categories, websites, top apps and trends on one screen</td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/overview.png" alt="概览" width="800"/></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/en/overview.png" alt="Overview" width="800"/></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><b>深色模式</b>：跟随系统，也可以手动切换</td>
+    <td align="center" colspan="2"><b>Dark mode</b>: follows Windows, or switch it yourself</td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/overview_dark.png" alt="深色模式" width="800"/></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/en/overview_dark.png" alt="Dark mode" width="800"/></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><b>明细 · 应用</b>：用过的全部应用，按小时分组；右侧看几点用、常一起用的、零碎程序、从哪天开始用的</td>
+    <td align="center" colspan="2"><b>Activity · Apps</b>: every app you used, hour by hour. On the right: when you use them, which ones go together, and since when</td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/apps.png" alt="明细 · 应用" width="800"/></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/en/apps.png" alt="Activity, apps" width="800"/></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><b>明细 · 网站</b>：直接显示看过的网页标题</td>
+    <td align="center" colspan="2"><b>Activity · Websites</b>: with the titles of the pages you read</td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/sites.png" alt="明细 · 网站" width="800"/></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/en/sites.png" alt="Activity, websites" width="800"/></td>
   </tr>
   <tr>
-    <td align="center"><b>应用详情</b></td>
-    <td align="center"><b>网站详情</b></td>
+    <td align="center"><b>App details</b></td>
+    <td align="center"><b>Website details</b></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/app_detail.png" alt="应用详情" width="400"/></td>
-    <td><img src="docs/screenshots/site_detail.png" alt="网站详情" width="400"/></td>
+    <td><img src="docs/screenshots/en/app_detail.png" alt="App details" width="400"/></td>
+    <td><img src="docs/screenshots/en/site_detail.png" alt="Website details" width="400"/></td>
   </tr>
   <tr>
-    <td align="center" colspan="2"><b>分类</b>：时间花在哪几类、近 13 个月占比、分类大事记、每天用得最多的是哪类，左下帮你先归大头</td>
+    <td align="center" colspan="2"><b>Categories</b>: where your time goes, the last 13 months, what changed, and the top category of each day. The biggest uncategorized apps are listed first</td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/categories.png" alt="分类" width="800"/></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/en/categories.png" alt="Categories" width="800"/></td>
   </tr>
   <tr>
-    <td align="center"><b>分类成员</b></td>
-    <td align="center"><b>设置</b></td>
+    <td align="center"><b>Inside a category</b></td>
+    <td align="center"><b>Settings</b></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/members.png" alt="分类成员" width="400"/></td>
-    <td><img src="docs/screenshots/settings.png" alt="设置" width="400"/></td>
+    <td><img src="docs/screenshots/en/members.png" alt="Inside a category" width="400"/></td>
+    <td><img src="docs/screenshots/en/settings.png" alt="Settings" width="400"/></td>
   </tr>
 </table>
 
-## 功能
+## Features
 
-| 功能 | 说明 |
+| Feature | What it does |
 | --- | --- |
-| 软件时长 | 记录前台窗口的使用时长，按小时汇总；离开电脑时自动停止计时（可关闭） |
-| 摄像头在座检测 | 可选功能，默认关闭。键鼠只空闲了一会儿（默认 60 秒）时后台抓一帧摄像头，判断标定区域里有没有人；连续几次没人就立刻算离座，不用再等满 5 分钟。有多台摄像头可选，也能指定像素格式与宽度上限（打不开时先换一台或点名一种格式，错误里带 HRESULT 与原因）。摄像头按拍照的方式用——每次只开 1~2 秒、拍一张就释放设备，不独占、指示灯不长亮；画面不保存（磁盘上不留照片）、不联网；判不出来时自动退回原来的 5 分钟规则 |
-| 健康提醒 | 可选功能，默认只开三条。久坐、起身、远眺、连续打字、注意力涣散、回来播报、喝水、夜深了 8 条规则各自有阈值和冷却；显示形式可选角落横幅、置顶卡片、全屏遮罩或系统通知（发不出去自动退回横幅）。横幅和卡片都不抢焦点，勿扰时段、锁屏、离开时自动闭嘴。提醒内容只在界面上停留，不进数据库 |
-| 定时闹钟 | 可选功能，默认开着但没有条目。自己写 cron（标准五段：分 时 日 月 周，支持 `* , - /` 和英文名），到点弹一条卡片、横幅、遮罩或系统通知；可以提前几分钟挂一个常驻倒计时卡片，也可以设成「必须点知道了才走」。与健康提醒各自独立，只是共用同一个弹层窗口，不读统计、不写库 |
-| 网站时长 | 配合浏览器扩展（Chrome / Edge / Firefox）记录每个网页的浏览时长和标题 |
-| 时间范围 | 所有页面都可以按 日 / 周 / 月 / 年 / 自定义 查看，并和上一段时间对比 |
-| 洞察 | 用大白话告诉你今天和平时有什么不同，比如"比平时多用了 1.5 小时" |
-| 分类 | 给应用和网站分类；按运行目录自动归类；未分类的大头一目了然，可批量归类、拖拽归类、撤销 |
-| 过滤与白名单 | 按进程名、网址或正则表达式忽略不想统计的软件和网站；也可以只统计白名单里的软件 |
-| 关联进程 | 多屏工作时，让一组软件同步累计时长 |
-| 数据导出 | 把指定时间段的数据导出为 CSV（UTF-8 带 BOM，Excel 可直接打开） |
-| 主题 | 浅色 / 深色 / 跟随系统，图表颜色取自各应用和网站的图标 |
+| App time | Records how long each window is in front, added up by hour. It pauses when you leave the PC (you can turn this off or choose after how many minutes). A gamepad counts as using the PC |
+| Camera presence check | Optional, off by default. After a short idle (60 s) it opens the camera for one photo, looks whether someone sits in front of the marked area and counts you away at once instead of after the full idle minutes. Nothing is saved: the frame is compared in memory and the file the old versions wrote is deleted. Pick the camera and its pixel format when several are fitted |
+| Health reminders | Optional. Eight rules for sitting too long, eyes, wrists, typing, water and late nights, each with its own threshold and cooldown, shown as a corner banner, a card, a full-screen sheet or a Windows notification. Banner and card never take the focus; quiet hours, lock and away suspend them. Nothing about the reminders is stored |
+| Cron alarms | Optional. Write a standard five-field cron expression and get a card, banner, sheet or notification when it is due, with an optional countdown and a mode that requires you to acknowledge it. Shares the popup window with the health reminders, reads and writes nothing else |
+| Website time | With the browser extension (Chrome / Edge / Firefox) it records the time and title of each page |
+| Windows of an app | Shows how long you used each document, mini program or emulator window of an app. Windows can count in another category by their title |
+| Periods | Every page can show a day, week, month, year or your own range, compared with the period before |
+| Insights | Says in plain words what is different today, such as “1.5 hours more than usual” |
+| Categories | Group apps and websites. Rules sort them automatically by name, folder or address. A website can count in an app category, its time is then taken out of the browser. Categorize many at once or by dragging, with undo |
+| Merge apps | When a renamed program shows up twice, right-click to merge the two. Time under the old name counts there from then on. A backup is saved first |
+| Ignore list and allowlist | Leave out apps and websites by process name, address or regular expression, or track only the apps or websites on the allowlist |
+| Linked apps | For work on several screens: a group of apps counts time together |
+| Reminders | Set minutes per day for an app, a website or a category and get a Windows notification when you reach them |
+| Live display | See how long you have used the current app on the taskbar, and today’s total, categories and hours on your desktop. Both are off by default: Settings → Live display |
+| Backup and merging | Saves a copy to a folder of your choice automatically, a cloud folder works too. Records of another computer can be merged in without counting anything twice |
+| Export | Saves any period as CSV (UTF-8 with BOM, opens in Excel), or copies it as a table to paste |
+| Languages | English and Simplified Chinese. New installs follow Windows, and you can change it in Settings → General |
+| Appearance | Light, dark or like Windows. Chart colors come from the icons of your apps and websites. Zoom, font and corners can be changed |
 
-## 快速开始
+## Getting started
 
-### 1. 下载安装包（推荐）
+### 1. Install
 
-1. 打开 Release 页面：https://github.com/woijfwefw/Tai/releases
-2. 在最新版本的 `Assets` 里任选一个下载：
-   - `Tai_x.y.z_x64-setup.exe`：安装版，装到当前用户目录，不需要管理员权限；升级时直接覆盖安装，数据会保留
-   - `Tai_x.y.z_x64_portable.zip`：免安装版，解压到任意文件夹后运行 `tai-app.exe`，数据保存在 exe 同目录
-3. 启动后系统托盘里会出现 Tai 图标
+#### Download (recommended)
 
-> 建议以管理员身份运行 Tai，否则部分以管理员权限运行的软件无法统计。
+1. Open the releases page: https://github.com/woijfwefw/Tai/releases
+2. Pick one file under `Assets` of the latest version:
+   - `Tai_x.y.z_x64-setup.exe`: installer. It installs for your user only and needs no administrator rights. To update, install over the old version, your data is kept
+   - `Tai_x.y.z_x64_portable.zip`: portable. Unzip it anywhere and run `tai-app.exe`. The data is saved next to the exe
+3. Tai starts and shows an icon in the system tray
+
+#### Scoop
+
+```powershell
+scoop bucket add tai https://github.com/woijfwefw/Tai
+scoop install tai/tai
+```
+
+Quit Tai before you update (right-click the tray icon), then run `scoop update tai`. The data is in Scoop’s `persist\tai` folder and survives updates.
+
+winget is not available yet.
+
+> Do not run Tai as administrator. It also tracks apps that run as administrator. If you tick “Run this program as an administrator” for Tai, Windows blocks it at sign-in and it no longer starts with Windows.
 >
-> 2.0 需要 Microsoft Edge WebView2 运行时。Windows 10 / 11 一般已自带；安装包检测到缺少时会自动下载。
+> Tai 2 needs the Microsoft Edge WebView2 Runtime. Windows 10 and 11 usually have it, and the installer downloads it if it is missing.
 
-### 2. 启用网站统计（可选）
+### 2. Track websites (optional)
 
-1. 在 设置 → 网站统计 中打开「启用网站浏览统计」
-2. 安装浏览器扩展：
-   - Chrome / Edge：[安装说明](https://github.com/Planshit/Tai/discussions/279)，扩展源码在 [WebExtensions/Chrome](WebExtensions/Chrome)
-   - Firefox：见 [WebExtensions/Firefox](WebExtensions/Firefox)
-3. 扩展通过本机的 `ws://127.0.0.1:8908/TaiWebSentry` 把当前网页的浏览时长发给 Tai，不经过任何外部服务器
+1. Turn on “Track websites” in Settings → Websites
+2. Install the browser extension:
+   - Chrome / Edge:
+     1. Download `Tai_extension_chrome_x.y.z.zip` from the [latest release](https://github.com/woijfwefw/Tai/releases/latest) and unzip it into a folder that you keep. The folder [WebExtensions/Chrome](WebExtensions/Chrome) of the source works too
+     2. Open `chrome://extensions` (`edge://extensions` in Edge) and turn on “Developer mode”
+     3. Click “Load unpacked” and choose the folder
+     4. An extension installed this way does not update itself: after a new version of Tai, unzip the new file over this folder and click the reload button of the extension on that page
+   - Firefox: install [Tai Sentry](https://addons.mozilla.org/firefox/addon/tai-sentry/) from the Mozilla store (maintained by the community). After you come back to the PC, version 0.2 in the store counts again only once you switch tabs or windows. [WebExtensions/Firefox](WebExtensions/Firefox) in this repository has the fix but is not in the store yet
+3. The extension sends the time of the current page to Tai over `ws://127.0.0.1:8908/TaiWebSentry` on your own PC. No other server is involved
 
-### 3. 从 1.x 迁移
+### 3. Import old data, change computers
 
-2.0 能直接读取 1.x 的数据，迁移是自动的：
+**Move from 1.x**
 
-1. 先退出 1.x（托盘图标右键退出）
-2. 第一次启动 2.0 时，会自动找到 1.x 的数据并询问是否导入（记录、图标、设置）。导入只是复制，旧版的文件不会改动
-3. 没有自动找到时，可以在 设置 → 数据 → 从 1.x 导入 里手动选择 1.x 的文件夹
-4. 导入后记得关掉 1.x 的开机自启，否则两个版本会同时运行（导入完成时也会提示）
+1. Quit 1.x (right-click the tray icon)
+2. On its first start, Tai 2 looks for the data of 1.x and asks whether to import it (records, icons, settings). It only copies, the old files stay as they are
+3. If it finds nothing, choose the folder of 1.x yourself in Settings → Data → Import data
+4. Then turn off “start with Windows” in 1.x, or both versions run at the same time. Tai reminds you of this after the import
 
-> 也可以手动迁移：把 1.x 目录里的 `Data`、`AppIcons`、`WebFavicons` 三个文件夹复制到 2.0 的程序目录。
+**Merge or replace**
 
-### 4. 卸载
+When Tai 2 already has records, you can choose:
 
-1. 在 设置 → 启动 中关闭「开机自启动」（如果开了）
-2. 卸载程序，或者直接删除程序目录
+- **Merge** adds the records you do not have yet and keeps your settings. Importing the same data again counts nothing twice. If both computers were used at the same time, the time is added up, at most 1 hour per app per hour
+- **Replace** puts that data in place of all your records and categories
 
-## 从源码运行（开发者）
+Both save your present records in `Data\backup` first.
 
-### 环境要求
+**Back up and restore**
 
-- Windows 10 / 11（x64）
-- [Rust](https://www.rust-lang.org/tools/install)：版本由 `rust/rust-toolchain.toml` 固定，rustup 会自动安装
-- [Node.js](https://nodejs.org/) 20.19+ 或 22.12+
-- Microsoft C++ 生成工具和 WebView2，参考 [Tauri 环境准备](https://tauri.app/start/prerequisites/)
-- Tauri CLI（可选）：`cargo install tauri-cli --version "^2" --locked`；不装的话把下面的 `cargo tauri` 换成 `npm run tauri`
+Choose a folder in Settings → Data → Automatic backup, and Tai saves a copy of your records there from time to time. A cloud folder works too. To restore, choose the backup file in Import data, then “Replace”. A backup holds records and categories, but no settings, icons or window titles.
 
-### 克隆项目
+**Take only the categories**
+
+Settings → Data → Categories exports the categories, their rules and what is sorted into them as a file for another computer. It contains app names, website domains and window title rules, but no times.
+
+### 4. Uninstall
+
+1. Turn off “Start with Windows” in Settings → Startup, if it is on
+2. Uninstall Tai, or delete its folder
+
+## Run from source
+
+### What you need
+
+- Windows 10 / 11 (x64)
+- [Rust](https://www.rust-lang.org/tools/install): the version is set in `rust/rust-toolchain.toml`, rustup installs it by itself
+- [Node.js](https://nodejs.org/) 20.19+ or 22.12+
+- Microsoft C++ Build Tools and WebView2, see the [Tauri prerequisites](https://tauri.app/start/prerequisites/)
+- Tauri CLI (optional): `cargo install tauri-cli --version "^2" --locked`. Without it, use `npm run tauri` in place of `cargo tauri` below
+
+### Get the code
 
 ```bash
 git clone https://github.com/woijfwefw/Tai.git
 cd Tai/rust/app
-```
-
-### 安装前端依赖
-
-```bash
 npm ci
 ```
 
-### 启动开发模式
+### Start in development mode
 
 ```bash
 cargo tauri dev
-# 或者用项目自带的 Tauri CLI，不用另外安装：
+# or with the Tauri CLI of the project, nothing else to install:
 npm run tauri dev
 ```
 
-开发时建议把数据目录指到一个单独的文件夹，以免影响正在使用的 Tai：
+Use a separate data folder, so that the Tai you use every day is not touched:
 
 ```powershell
 $env:TAI_ROOT = "D:\tai-dev"; cargo tauri dev
 ```
 
-### 运行测试
+### Run the tests
 
 ```bash
 cd rust
@@ -156,24 +195,24 @@ cargo test -p tai-core
 cargo clippy -p tai-core -p tai-app
 ```
 
-### 打包
+### Build
 
 ```bash
 cd rust/app
 cargo tauri build
 ```
 
-输出位置：`rust/target/release/bundle/nsis/Tai_<version>_x64-setup.exe`，程序本体是 `rust/target/release/tai-app.exe`
+The installer is `rust/target/release/bundle/nsis/Tai_<version>_x64-setup.exe`, the program itself `rust/target/release/tai-app.exe`.
 
-### 发布新版本
+### Publish a new version
 
-1. 改版本号（同时改 `tauri.conf.json`、`package.json`、`package-lock.json`、`Cargo.toml` 和 `Cargo.lock`）：
+1. Set the version (in `tauri.conf.json`, `package.json`, `package-lock.json`, `Cargo.toml` and `Cargo.lock` at once):
 
    ```bash
    node rust/scripts/set-version.mjs x.y.z
    ```
 
-2. 提交改动并推送，然后打标签并推送标签：
+2. Commit and push, then tag it and push the tag:
 
    ```bash
    git push
@@ -181,45 +220,50 @@ cargo tauri build
    git push origin vx.y.z
    ```
 
-3. GitHub Actions 会自动打包，并创建一个草稿 Release，附带安装版和免安装版
-4. 到 Release 页面检查说明和文件，没问题就点发布
+3. GitHub Actions builds everything and creates a draft release with the installer, the portable version (each with a `.sha256` file) and the browser extensions
+4. Check the text and the files on the releases page, then publish it
+5. Afterwards update the Scoop and winget manifests, see [packaging/README.md](packaging/README.md) (in Chinese)
 
-> 只想试打包、不发布：在 GitHub 的 Actions → Release 里点 Run workflow（workflow 文件要先合并到 master 才有这个按钮），打包好的文件在这次运行的 Artifacts 里下载。
+> For a test build without a release, use Run workflow in Actions → Release on GitHub (the button appears once the workflow file is in master). The files are under Artifacts of that run.
 >
-> 标签和三处版本号对不上时，打包会直接失败并提示。
+> The build stops with an error when the tag does not match the version numbers.
 
-### 项目结构
+### Folders
 
-| 目录 | 内容 |
+| Folder | Content |
 | --- | --- |
-| `rust/crates/tai-core` | 核心：前台窗口追踪、SQLite 存储、统计查询、配置、网站扩展的 WebSocket 服务 |
-| `rust/app/src-tauri` | Tauri 外壳：窗口、托盘、单实例、开机自启、命令接口 |
-| `rust/app/src` | 界面：Vue 3 + TypeScript |
-| `rust/app/design` | 各页面的设计说明 |
-| `WebExtensions` | Chrome / Edge 与 Firefox 浏览器扩展 |
-| `Core`、`UI`、`Updater` | 1.x 的 C# / WPF 版本源码 |
+| `rust/crates/tai-core` | The core: tracking the window in front, SQLite storage, statistics, settings, WebSocket server for the extension |
+| `rust/app/src-tauri` | The Tauri shell: window, tray, single instance, start with Windows, commands |
+| `rust/app/src` | The interface: Vue 3 + TypeScript |
+| `rust/app/locales` | The texts in each language |
+| `rust/app/design` | Design notes for the pages (in Chinese) |
+| `WebExtensions` | The browser extensions for Chrome / Edge and Firefox |
+| `bucket`, `packaging` | Manifests for Scoop and winget |
+| `Core`, `UI`, `Updater` | Source of the C# / WPF version 1.x |
 
-## 数据与隐私
+## Data and privacy
 
-- 所有数据都保存在本机程序目录下的 `Data\data.db`（不加密的 SQLite）和 `Data\AppConfig.json` 里
-- 除了开启网站统计后下载网站图标，Tai 不会发起其他网络请求，也不会收集或上传你的任何信息
-- 网站扩展只和本机的 Tai 通信
-- 摄像头在座检测需要你主动开启才生效：像素只在内存里参与计算，**磁盘上不保存任何画面**（设置页画标定框用的底图是现拍现给、随窗口关闭消失；早期版本写下的 `Data\Presence\calibrate.png` 会自动删除）；每次判定只开摄像头 1~2 秒，拍一张就释放设备，不独占、指示灯不长亮；判定结果不联网、不进数据库
-- 健康提醒的「连续打字」规则需要你开启那条规则才会装一个只统计**按键次数和时刻**的系统钩子（不读按了什么键、更不读输入内容）；关掉这条规则钩子立刻摘掉。今天提醒过什么只存在内存里，重启即清
+- Everything is stored in the program folder on your PC, in `Data\data.db` (SQLite, not encrypted) and `Data\AppConfig.json`
+- Window titles (such as document or chat names) are stored only on this PC. You can turn this off in Settings or exclude single apps. Browsers and password managers are left out by default. Automatic backups contain no window titles; exported CSV and category files may
+- Tai goes online in two cases only: to download website icons when website tracking is on, and to ask GitHub for the latest version and its release notes when you click “Check for updates” or turn on “Check on start” (off by default)
+- Tai does not collect or upload anything about you
+- The browser extension talks only to Tai on the same PC
+- The camera is used only after you switch the presence check on: pixels are compared in memory, **no picture is written to disk**, the device is held for one photo (1-2 s) and released, and the result never leaves the PC. Only the debugging switch (Settings → Camera presence → keep the latest frame) saves one picture, and it is overwritten each time and deleted again when you turn it off
+- The "continuous typing" health rule installs a keyboard hook only while that rule is on, and it counts **how often and when**, never which keys; switching the rule off removes it at once
 
-## 免责声明
+## Disclaimer
 
-1. 本项目为开源工具，按现状提供，不对统计结果的准确性、完整性作任何保证。
-2. 统计数据可能包含个人隐私（如网页标题、软件使用记录），请妥善保管 `Data` 目录，分享截图或导出文件前请自行检查。
-3. 请在遵守所在地法律法规和单位规定的前提下使用本项目。
+1. This is an open source tool, provided as is. There is no guarantee that the numbers are accurate or complete.
+2. The data can be private (page titles, window titles, which apps you use). Take care of the `Data` folder, and check screenshots and exported files before you share them.
+3. Follow the law and the rules of your workplace when you use it.
 
-## 致谢
+## Thanks to
 
-1. **[Planshit/Tai](https://github.com/Planshit/Tai)**：Tai 1.x 原作者
+1. **[Planshit/Tai](https://github.com/Planshit/Tai)**: the author of Tai 1.x
 2. **[Tauri](https://tauri.app/)**
 3. **[Vue](https://vuejs.org/)**
 4. **[rusqlite](https://github.com/rusqlite/rusqlite)**
 
-## 贡献
+## Contributing
 
-欢迎提交 Issue 和 Pull Request 来改进这个项目。
+Issues and pull requests are welcome, in English or Chinese. To add a language, see [docs/translating.md](docs/translating.md).

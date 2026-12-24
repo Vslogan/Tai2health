@@ -8,16 +8,21 @@
 // page, right-click = app / site menu. Foot: `另有 344 个安装 / 更新程序 · 一键移到 其他` (sites: 本机地址 · 一起移到…),
 // or the selection bar `已选 3 个 1h 2m 移到… 取消` while rows are checked.
 import { computed, ref, watch } from "vue";
+import { t as tx, tn } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
+import T from "../../i18n/T";
 import { createCategory } from "../../lib/newCategory";
 import {
   buildBacklog,
   catInfos,
   catWords,
   hintWord,
-  itemNoun,
   lastText,
+  nItems,
+  nameKey,
   sinceText,
   staircase,
+  takenText,
   type Backlog,
   type CatPage,
   type CatalogKind,
@@ -33,7 +38,7 @@ import { Checkbox, Segmented } from "../ui";
 import CatCard from "./CatCard.vue";
 import CatPlot, { type PlotIcon } from "./CatPlot.vue";
 import VirtualList from "./VirtualList.vue";
-import { HATCH, dur, setDrag, tw, useElSize } from "./draw";
+import { HATCH, dur, setDrag, tipNote, tw, useElSize, type FootText } from "./draw";
 
 const props = defineProps<{
   kind: CatalogKind;
@@ -50,7 +55,6 @@ const emit = defineEmits<{
 }>();
 
 const W = computed(() => catWords(props.sel));
-const noun = computed(() => itemNoun(props.kind));
 const backlog = computed<Backlog | null>(() => (props.hints && props.page ? buildBacklog(props.kind, props.hints, props.page.items) : null));
 const unc = computed(() => props.page?.rows.find((r) => r.id === 0)?.period ?? 0);
 const total = computed(() => props.page?.period ?? 0);
@@ -69,9 +73,10 @@ const usedRows = computed<Row[]>(() => {
   if (props.kind === "site" && b.localUsed.length >= 2) {
     const per = new Map(props.page?.items.map((i) => [i.id, i.period]) ?? []);
     const secs = b.localUsed.reduce((s, id) => s + (per.get(id) ?? 0), 0);
+    const name = tx("cats.local");
     const lr: Row = {
-      key: LOCAL_KEY, ids: b.localUsed, name: "本机地址", short: "本机地址", period: secs, total: 0, recent: 0, first: "", last: "",
-      hint: { id: b.localUsed[0], name: "本机地址", total: 0, recent: 0, first: "", last: "", installer: false, local: true }, local: b.localUsed.length,
+      key: LOCAL_KEY, ids: b.localUsed, name, short: name, period: secs, total: 0, recent: 0, first: "", last: "",
+      hint: { id: b.localUsed[0], name, total: 0, recent: 0, first: "", last: "", installer: false, local: true }, local: b.localUsed.length,
     };
     const i = rows.findIndex((r) => r.period <= secs);
     rows.splice(i < 0 ? rows.length : i, 0, lr);
@@ -88,8 +93,8 @@ watch(() => props.kind, () => {
   expanded.value = false;
 });
 const scopeOpts = computed(() => [
-  { value: "used", label: `${W.value.pw}用过`, count: usedRows.value.length },
-  { value: "all", label: "全部", count: backlog.value?.allCount ?? 0 },
+  { value: "used", label: tx("cats.unc.used", { period: W.value.within }), count: usedRows.value.length },
+  { value: "all", label: tx("common.all"), count: backlog.value?.allCount ?? 0 },
 ]);
 
 // ---------------------------------------------------------------- selection
@@ -114,7 +119,7 @@ watch(
 );
 
 // ---------------------------------------------------------------- names
-const catName = (id: number) => catInfos(props.kind).find((c) => c.id === id)?.name ?? "未分类";
+const catName = (id: number) => catInfos(props.kind).find((c) => c.id === id)?.name ?? tx("cat.uncategorized");
 const itemById = computed(() => new Map((props.page?.items ?? []).map((i) => [i.id, i])));
 const hintById = computed(() => new Map((props.hints ?? []).map((h) => [h.id, h])));
 const tlById = computed(() => {
@@ -128,7 +133,7 @@ const iconOf = (id: number) => {
   return itemById.value.get(id)?.iconFile ?? h?.app?.iconFile ?? h?.site?.iconFile ?? "";
 };
 function hint(r: Row): string {
-  if (r.local) return `${r.local} 个${W.value.pw}用过`;
+  if (r.local) return tx("cats.unc.nLocal", { n: r.local, period: W.value.within });
   return hintWord(props.kind, r, catName, nameOf, props.narrow);
 }
 
@@ -141,7 +146,7 @@ const stair = computed(() => {
   const pw = sw.value;
   const shapes: Sh[] = [];
   const icons: PlotIcon[] = [];
-  if (pw <= 0 || total.value <= 0) return { shapes, icons, steps: 0, reach: 0, sentence: "" };
+  if (pw <= 0 || total.value <= 0) return { shapes, icons, steps: 0, reach: 0 };
   const src = selRows.value.length ? selRows.value.filter((r) => r.period > 0) : usedRows.value;
   const st = staircase(total.value, classified.value, src, pw, selRows.value.length ? 99 : 3, selRows.value.length ? 1 : 18);
   const xs = pw * st.base;
@@ -172,12 +177,14 @@ const stair = computed(() => {
   }
   return { shapes, icons, steps: st.steps.length, reach: st.reach };
 });
-const sentence = computed(() => {
+const sentence = computed((): FootText => {
   const s = stair.value;
-  if (selRows.value.length) return { lead: `归好选中的 ${selRows.value.length} 个，就到 `, b: `${Math.round(100 * s.reach)}%`, grey: "" };
-  if (s.steps) return { lead: `归好前 ${s.steps} 个，就到 `, b: `${Math.round(100 * s.reach)}%`, grey: props.narrow ? "" : "· 深色是已归好的" };
-  if (usedRows.value.length) return { lead: `${W.value.pw}没归类的都很短，一共 ${dur(unc.value)}`, b: "", grey: "" };
-  return { lead: `${W.value.pw}没有未分类的${noun.value}`, b: "", grey: "" };
+  const period = W.value.within;
+  const p = Math.round(100 * s.reach);
+  if (selRows.value.length) return { k: "cats.unc.sel", n: selRows.value.length, p: { p } };
+  if (s.steps) return { k: "cats.unc.top", n: s.steps, p: { p }, grey: props.narrow ? "" : tx("cats.unc.dark") };
+  if (usedRows.value.length) return { k: "cats.unc.short", p: { period, dur: dur(unc.value) } };
+  return { k: `cats.unc.none.${props.kind}`, p: { period } };
 });
 
 // ---------------------------------------------------------------- rows that fit
@@ -209,7 +216,7 @@ const fitted = computed(() => {
 function dragRow(e: DragEvent, r: Row) {
   const rows = selected.value.has(r.key) ? selRows.value : [r];
   const ids = rows.flatMap((x) => x.ids);
-  setDrag(e, { kind: props.kind, ids, name: rows.length > 1 ? `${rows.length} 个${noun.value}` : r.short, n: rows.length });
+  setDrag(e, { kind: props.kind, ids, name: rows.length > 1 ? nItems(props.kind, rows.length) : r.short, n: rows.length });
   hideTip();
 }
 function openRow(r: Row) {
@@ -226,17 +233,19 @@ function rowMenu(ev: MouseEvent, r: Row) {
   emit("itemMenu", { ev, id: r.ids[0] });
 }
 function rowTip(ev: MouseEvent, r: Row) {
+  const taken = takenText(r.ids.flatMap((id) => itemById.value.get(id) ?? []));
   const extra = r.ids.length > 1 ? r.ids.slice(0, 5).map((id) => tipRow(null, nameOf(id) || `#${id}`, "", { icon: iconOf(id), kind: props.kind, muted: true })) : [];
   showTip(
     ev,
     tip(
       tipTitle(r.name),
       r.period > 0 && tipRow(null, W.value.pw, dur(r.period)),
-      r.recent > 0 && tipRow(null, "近 30 天", dur(r.recent)),
-      r.total > 0 && tipRow(null, "全部记录", dur(r.total)),
-      r.first && tipRow(null, "第一次", r.first),
+      taken && tipNote(taken, "color:var(--muted-foreground)"),
+      r.recent > 0 && tipRow(null, tn("period.lastDays", 30), dur(r.recent)),
+      r.total > 0 && tipRow(null, tx("detail.allRecords"), dur(r.total)),
+      r.first && tipRow(null, tx("cats.unc.first"), dateText("date.iso", r.first)),
       ...extra,
-      `<div style="font-size:10.5px;color:var(--subtle-foreground);margin-top:4px">拖到左上的分类上就归进去</div>`,
+      tipNote(tx("cats.unc.drag"), "margin-top:4px"),
     ),
   );
 }
@@ -249,7 +258,7 @@ function moveMenu(ev: MouseEvent, ids: number[], label: string) {
     "-",
     // #160: a new category for these, then the same move (+ undo toast)
     {
-      label: "新建分类…",
+      label: tx("menu.newCategory"),
       icon: "plus",
       run: async () => {
         const id = await createCategory(props.kind === "app" ? "app" : "web");
@@ -260,23 +269,25 @@ function moveMenu(ev: MouseEvent, ids: number[], label: string) {
 }
 function moveSel(ev: MouseEvent) {
   if (!selIds.value.length) return;
-  const label = selRows.value.length === 1 ? selRows.value[0].short : `${selRows.value.length} 个${noun.value}`;
+  const label = selRows.value.length === 1 ? selRows.value[0].short : nItems(props.kind, selRows.value.length);
   moveMenu(ev, selIds.value, label);
 }
 
-const other = computed(() => cats.value.find((c) => c.id !== 0 && c.name === "其他") ?? null);
+/** the user's own category for the rest, whatever language it was named in */
+const OTHER = ["其他", "其它", "other", "others"];
+const other = computed(() => cats.value.find((c) => c.id !== 0 && OTHER.includes(nameKey(c.name))) ?? null);
 const junk = computed(() => backlog.value?.junk ?? []);
-const junkLabel = computed(() => `${junk.value.length} 个${props.kind === "app" ? "安装程序" : "本机地址"}`);
+const junkLabel = computed(() => tn(`cats.nJunk.${props.kind}`, junk.value.length));
 function moveJunk(ev: MouseEvent) {
   if (!junk.value.length) return;
   if (props.kind === "app" && other.value) emit("move", { ids: junk.value, to: other.value.id, label: junkLabel.value });
   else moveMenu(ev, junk.value, junkLabel.value);
 }
-const desc = computed(() => `${W.value.pw} ${dur(unc.value)} 没归类`);
+const desc = computed(() => tx("cats.unc.desc", { period: W.value.within, dur: dur(unc.value) }));
 </script>
 
 <template>
-  <CatCard title="未分类 · 先归大头" :desc="desc" flush>
+  <CatCard :title="tx('cats.unc.title')" :desc="desc" flush>
     <template #tools>
       <Segmented v-model="scope" :options="scopeOpts" size="sm" />
     </template>
@@ -285,7 +296,7 @@ const desc = computed(() => `${W.value.pw} ${dur(unc.value)} 没归类`);
         <div ref="stairBox" class="stair">
           <CatPlot v-if="sw > 0" :w="sw" :h="BY + BH + 17" :shapes="stair.shapes" :icons="stair.icons" />
           <div class="sline">
-            {{ sentence.lead }}<b v-if="sentence.b">{{ sentence.b }}</b><span v-if="sentence.grey" class="mu2">{{ sentence.grey }}</span>
+            <T :k="sentence.k" :n="sentence.n" :p="sentence.p" /><span v-if="sentence.grey" class="mu2">{{ sentence.grey }}</span>
           </div>
         </div>
         <div ref="rowsBox" class="urows" :class="{ scroll: expanded }" :style="{ '--rh': (expanded ? RH : fitted.rowH) + 'px' }">
@@ -312,11 +323,11 @@ const desc = computed(() => `${W.value.pw} ${dur(unc.value)} 没归类`);
             </div>
           </template>
           <div v-if="!expanded && fitted.more > 0" class="urow more" @click="expanded = true">
-            <span class="lnk2">还有 {{ fitted.more }} 个 · {{ dur(fitted.moreSecs) }} ›</span>
+            <span class="lnk2">{{ tx("cats.unc.more", { n: fitted.more, dur: dur(fitted.moreSecs) }) }}</span>
           </div>
-          <div v-if="expanded" class="urow more" @click="expanded = false"><span class="lnk2">收起 ‹</span></div>
+          <div v-if="expanded" class="urow more" @click="expanded = false"><span class="lnk2">{{ tx("cats.unc.fold") }}</span></div>
           <template v-if="(expanded ? recentRows : fitted.recent).length">
-            <div class="udiv">{{ W.pw }}没用，但近 30 天用过</div>
+            <div class="udiv">{{ tx("cats.unc.recent", { period: W.within }) }}</div>
             <div
               v-for="r in expanded ? recentRows : fitted.recent"
               :key="r.key"
@@ -335,7 +346,7 @@ const desc = computed(() => `${W.value.pw} ${dur(unc.value)} 没归类`);
               <span class="un">{{ r.short }}</span>
               <span class="uh" :class="{ like: !!r.hint.like && r.ids.length === 1 }">{{ hint(r) }}</span>
               <span class="sp" />
-              <span v-if="!narrow" class="uf">近 30 天</span>
+              <span v-if="!narrow" class="uf">{{ tn("period.lastDays", 30) }}</span>
               <b class="ut">{{ dur(r.recent) }}</b>
             </div>
           </template>
@@ -365,17 +376,17 @@ const desc = computed(() => `${W.value.pw} ${dur(unc.value)} 没归类`);
         </template>
       </VirtualList>
       <div v-if="selRows.length" class="ufoot sbar">
-        <b>已选 {{ selRows.length }} 个</b>
+        <b>{{ tx("common.nSelected", { n: selRows.length }) }}</b>
         <span class="mu">{{ dur(selSecs) }}</span>
         <span class="sp" />
-        <button type="button" class="bb" @click="moveSel">移到… ▾</button>
-        <button type="button" class="bb ghost" @click="selected = new Map()">取消</button>
+        <button type="button" class="bb" @click="moveSel">{{ tx("menu.moveTo") }} ▾</button>
+        <button type="button" class="bb ghost" @click="selected = new Map()">{{ tx("common.cancel") }}</button>
       </div>
       <div v-else class="ufoot">
-        <span class="mu">{{ kind === "app" ? `另有 ${junk.length} 个安装 / 更新程序` : `另有 ${junk.length} 个本机地址` }}</span>
+        <span class="mu">{{ tn(`cats.unc.junk.${kind}`, junk.length) }}</span>
         <span class="sp" />
         <button v-if="junk.length" type="button" class="lnk" @click="moveJunk">
-          {{ kind === "app" ? (other ? `一键移到 ${other.name}` : "移到…") : "一起移到…" }}
+          {{ kind === "app" ? (other ? tx("cats.unc.moveAll", { cat: other.name }) : tx("menu.moveTo")) : tx("cats.unc.moveTogether") }}
         </button>
       </div>
     </div>
@@ -403,7 +414,7 @@ const desc = computed(() => `${W.value.pw} ${dur(unc.value)} 没归类`);
   white-space: nowrap;
   overflow: hidden;
 }
-.sline b {
+.sline :deep(b) {
   color: var(--foreground);
   margin-left: 3px;
   font-weight: 600;

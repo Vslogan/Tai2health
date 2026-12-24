@@ -1,4 +1,5 @@
 // Small SVG helpers shared by the site detail cards (ported from the round-2 mock generators detail_rd2/vA, vB).
+import { lang } from "../../i18n";
 import { dur } from "../../lib/detail";
 
 /** Rough text width (px) of `s` at `size` px: CJK = 1 em, narrow ASCII 0.33 em, other ASCII 0.58 em (mock `tw`). */
@@ -35,12 +36,8 @@ export function durTicks(mx: number): { ymax: number; list: { v: number; label: 
   return { ymax, list };
 }
 
-/** Escape for the few v-html strings (facts / footers) that carry item names. */
-export const escHtml = (s: string) =>
-  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 /** Tag-free text of a footer (native tooltip). */
-export const plain = (s: string | undefined) => (s ?? "").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
-/** "12/13 " + verb — a space only after a digit (mock PSP). */
-export const lead = (s: string) => s + (/\d$/.test(s) ? " " : "");
-/** Period word followed by a number: always one space ("11/9 那周 0%"). */
-export const leadNum = (s: string) => s + " ";
+export const plain = (s: string | undefined) =>
+  (s ?? "").replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+/** A period before a verb: Chinese puts a space behind a digit ("12/13 看了"). */
+export const lead = (s: string) => (lang.value.startsWith("zh") && /\d$/.test(s) ? s + " " : s);

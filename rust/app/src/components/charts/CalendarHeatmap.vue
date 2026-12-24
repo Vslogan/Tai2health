@@ -23,6 +23,8 @@
  * Emits: hover({ date, value, event } | null)   pick({ date, value, event })
  */
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { t } from "../../i18n";
+import { dateText, weekdays } from "../../i18n/fmt";
 import type { Bucket } from "../../lib/api";
 import { addDays, dur, parseYmd, today, weekStart, ymd } from "../../lib/time";
 import { dateTitle, hideTip, quantileLevels, showTip, tip, tipRow, tipTitle } from "../../lib/charts";
@@ -52,7 +54,7 @@ const props = withDefaults(
     height?: number | string;
     emptyText?: string;
   }>(),
-  { weeks: 53, color: "var(--primary)", legend: true, dayLabels: true, maxCell: 16, gap: 2, height: "100%", emptyText: "这一年没有记录" },
+  { weeks: 53, color: "var(--primary)", legend: true, dayLabels: true, maxCell: 16, gap: 2, height: "100%" },
 );
 const emit = defineEmits<{ hover: [e: CalendarEvent | null]; pick: [e: CalendarEvent] }>();
 
@@ -110,7 +112,7 @@ const months = computed(() => {
   columns.value.forEach((col, w) => {
     const m = parseYmd(col[0].date).getMonth();
     if (m !== last) {
-      if (w > 0 || parseYmd(col[0].date).getDate() <= 7) out.push({ w, text: `${m + 1}月` });
+      if (w > 0 || parseYmd(col[0].date).getDate() <= 7) out.push({ w, text: dateText("date.m", col[0].date) });
       last = m;
     }
   });
@@ -147,7 +149,7 @@ function onMove(ev: MouseEvent, c: { date: string; value: number; future: boolea
     hov.value = c.date;
     emit("hover", { date: c.date, value: c.value, event: ev });
   }
-  showTip(ev, tip(tipTitle(dateTitle(c.date)), tipRow(ramp.value[Math.max(1, level.value(c.value))], "时长", c.value > 0 ? fmt(c.value) : "无记录")));
+  showTip(ev, tip(tipTitle(dateTitle(c.date)), tipRow(ramp.value[Math.max(1, level.value(c.value))], t("common.duration"), c.value > 0 ? fmt(c.value) : t("chart.noneDay"))));
 }
 function onLeave() {
   if (hov.value != null) emit("hover", null);
@@ -166,7 +168,7 @@ defineExpose({ total, activeDays });
         </div>
         <div class="ch-body" @mouseleave="onLeave">
           <div v-if="dayLabels" class="ch-days">
-            <span v-for="(d, i) in ['一', '', '三', '', '五', '', '']" :key="i">{{ d }}</span>
+            <span v-for="(d, i) in weekdays('narrow')" :key="i">{{ i % 2 || i > 4 ? "" : d }}</span>
           </div>
           <div class="ch-grid" :class="{ empty }">
             <div v-for="(col, w) in columns" :key="w" class="ch-col">
@@ -183,13 +185,13 @@ defineExpose({ total, activeDays });
           </div>
         </div>
       </div>
-      <div v-if="empty" class="ch-empty">{{ emptyText }}</div>
+      <div v-if="empty" class="ch-empty">{{ emptyText ?? t('chart.noneYear') }}</div>
     </div>
     <div v-if="legend" class="ch-lg" :style="{ width: gridW + LABEL_W + 'px' }">
       <span class="ch-lg-l"><slot name="footer-left" /></span>
-      <span>少</span>
+      <span>{{ t('chart.less') }}</span>
       <i v-for="k in 5" :key="k" :style="{ background: ramp[k - 1] }" />
-      <span>多</span>
+      <span>{{ t('chart.more') }}</span>
     </div>
   </div>
 </template>

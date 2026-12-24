@@ -1,4 +1,5 @@
 // Typed wrappers over the Rust IPC commands (see src-tauri/src/commands.rs).
+import { ref } from "vue";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 
 export interface App {
@@ -72,7 +73,36 @@ export interface WebSummary {
 /** Tracker state. "paused" = recording paused by the user (runtime only; a restart records again). */
 /** `error`: the tracker's ticks keep failing (it keeps retrying; see the log). */
 export interface Status { state: "idle" | "tracking" | "away" | "locked" | "paused" | "error"; process: string | null }
-export interface IgnoreState { ignored: boolean; byRegex: boolean; whiteListed: boolean }
+export interface IgnoreState {
+  ignored: boolean;
+  byRegex: boolean;
+  whiteListed: boolean;
+  /** Window titles of an app: `off` = on the user's list, `never` = switched off for all, or never for this one. */
+  titles: "on" | "off" | "never";
+}
+/** One window of an app (windows with the same title are one); `last` = the hour, yyyy-MM-dd HH:00:00. */
+export interface WindowRow {
+  name: string;
+  secs: number;
+  last: string;
+  /** The category its rule puts it into; null = it counts with the app. */
+  catId: number | null;
+  ruleId: number | null;
+  /** The text of the rule. */
+  rule: string | null;
+}
+export interface AppWindows {
+  /** Used in the period, longest first; at most 1,000. */
+  rows: WindowRow[];
+  /** Not used in the period, with their time of all records; as many. */
+  older: WindowRow[];
+  count: number;
+  olderCount: number;
+  /** The app's time in the period; what the next two leave of it has no title recorded. */
+  appSecs: number;
+  namedSecs: number;
+  otherSecs: number;
+}
 export interface AppInfo {
   version: string;
   dataDir: string;
@@ -89,6 +119,8 @@ export interface IgnoredData { apps: number; appSeconds: number; sites: number; 
 /** A Tai 1.x folder found on this machine (从 1.x 导入). Days are yyyy-MM-dd. */
 export interface LegacyCandidate {
   dir: string;
+  /** `dir` is a database file (a backup), not a folder. */
+  file: boolean;
   dbBytes: number;
   firstDay: string | null;
   lastDay: string | null;
@@ -97,6 +129,8 @@ export interface LegacyCandidate {
   hasIcons: boolean;
   hasFavicons: boolean;
   hasConfig: boolean;
+  /** Window titles are recorded in it. */
+  hasTitles: boolean;
   /** A Tai.exe from this folder is running (import is refused until it exits). */
   running: boolean;
   /** The enabled 1.x autostart task starts this folder. */
@@ -105,20 +139,73 @@ export interface LegacyCandidate {
   error: string | null;
 }
 /** `state`: marker of an earlier decision; `fresh`: 2.0 has no records older than 7 days; `hasRows`: 2.0 has any
- *  records (an import replaces them). */
-export interface LegacyStatus { state: "imported" | "dismissed" | null; fresh: boolean; hasRows: boolean }
+ *  records (then an import merges or replaces them); `hasTitles`: it has window titles, or rules made of them. */
+export interface LegacyStatus { state: "imported" | "dismissed" | null; fresh: boolean; hasRows: boolean; hasTitles: boolean }
+export type ImportMode = "merge" | "replace";
+/** What a category file added, or would add. */
+export interface CategoryImport {
+  categories: number;
+  /** Rules and folders; `skippedRules`: another category here has them already. */
+  rules: number;
+  skippedRules: number;
+  /** Apps and websites that are in a category now. */
+  apps: number;
+  sites: number;
+  /** Websites that count for an app category now. */
+  mappedSites: number;
+  /** Apps and websites that were in a category before. */
+  kept: number;
+}
+export interface MergeReport {
+  /** App time and website time. */
+  addedSeconds: number;
+  addedWebSeconds: number;
+  addedDays: number;
+  newApps: number;
+  newSites: number;
+  newCategories: number;
+  /** Rules and folders another category here has already. */
+  skippedRules: number;
+  /** A backup of this very database. */
+  ownBackup: boolean;
+  seenBefore: boolean;
+  /** Both have the same history up to this day (`yyyy-MM-dd`), or "all". */
+  sameUntil: string | null;
+}
 export interface LegacyImportResult {
   days: number;
   apps: number;
   firstDay: string | null;
   lastDay: string | null;
   iconsCopied: number;
-  /** Backup of 2.0's previous database (null when it was empty). */
+  /** Backup of 2.0's previous database (null when it was empty, or a merge changed nothing). */
   backup: string | null;
+  /** What a merge added; null after a replacement. */
+  merge: MergeReport | null;
   /** The 1.x autostart task still starts the imported folder. */
   autostart: boolean;
   configImported: boolean;
+  /** Reminders removed because their app, website or category is not in the imported records. */
+  remindersLost: number;
 }
+
+/** What to clear: everything, or first to last day (yyyy-MM-dd). */
+export type ClearScope = { kind: "all" } | { kind: "range"; start: string; end: string };
+/** Merging an app into another one: seconds of both before and of the one that stays afterwards (less than the sum when
+ *  they overlap), window titles that move, and its category (0 = none) and icon afterwards. */
+export interface AppMerge { source: number; target: number; total: number; titles: number; categoryId: number; iconFile: string }
+export interface AppClear { seconds: number; linkSeconds: number; days: number }
+/** `siteIds`: the website, then its sub-domains; `subdomains`: how many of those have time. */
+export interface SiteClear { seconds: number; siteIds: number[]; subdomains: number }
+
+/** What the rules of a category catch (tai-core rules.rs): `matched` in all, `hits` those without a category. */
+export interface RuleHit { id: number; name: string; iconFile: string; rule: string }
+export interface RulePreview { matched: number; hits: RuleHit[] }
+export interface SavedCategory { id: number; moved: number[] }
+
+/** A published version newer than the running one, and its download page (检查更新). */
+/** A newer version. `notes` = Markdown in both languages (lib/notes.ts); `told`: its dialog was open already. */
+export interface Update { version: string; url: string; notes: string; current: string; told: boolean; skipped: boolean }
 
 export interface Link { Name: string; ProcessList: string[] }
 /** 摄像头在座检测（2.0.1 新增，默认关闭）。 */
@@ -146,6 +233,15 @@ export interface Presence {
   Reference: number;
   /** 灵敏度：占比低于 参考值×此值 判无人。 */
   Sensitivity: number;
+  /** 调试用，默认关：开着才把最新一帧完整画面覆盖写到 `Data\Presence\last-frame.png`。 */
+  DebugFrame: boolean;
+}
+/** `presence_shot()` 的返回：内存里那张标定底图（`png` 为空 = 还没拍过）。 */
+export interface PresenceShot {
+  png: number[];
+  width: number;
+  height: number;
+  stale: boolean;
 }
 /** 摄像头支持的一种像素格式。 */
 export interface PresenceCamFormat {
@@ -203,9 +299,9 @@ export interface AlarmItem {
 export interface Alarm {
   IsEnabled: boolean;
   /** 到点那条的样式。 */
-  Style: ReminderStyle;
+  Style: HealthStyle;
   /** 倒计时卡片的样式。 */
-  Card: ReminderStyle;
+  Card: HealthStyle;
   Items: AlarmItem[];
 }
 /** `alarm_status()` 的一行。 */
@@ -216,7 +312,7 @@ export interface AlarmRow {
 }
 
 /** 一条提醒长什么样（全局默认，或某条规则单独覆盖）。尺寸/边距都是逻辑像素，0 = 用兜底值。 */
-export interface ReminderStyle {
+export interface HealthStyle {
   /** banner / card / sheet / os。 */
   Form: string;
   /** top-left / top / top-right / left / center / right / bottom-left / bottom / bottom-right / mouse / custom。 */
@@ -237,7 +333,7 @@ export interface ReminderStyle {
   /** 遮罩硬模式：抢焦点、必须点确认（只有 sheet 有意义）。 */
   Hard: boolean;
 }
-export interface ReminderRule {
+export interface HealthRule {
   IsEnabled: boolean;
   /** 主阈值（分钟）；late 例外 = 从 0 点起的小时数。 */
   Minutes: number;
@@ -246,35 +342,35 @@ export interface ReminderRule {
   /** 触发后多久才再次提醒（分钟），0 = 用主阈值。 */
   EveryMinutes: number;
   /** 单独样式；缺省 = 跟随全局。 */
-  Style?: ReminderStyle | null;
+  Style?: HealthStyle | null;
 }
 /** 键是 PascalCase（`#[serde(rename_all = "PascalCase")]`），小写的 id 只出现在提醒记录里。 */
-export interface ReminderRules {
-  Sedentary: ReminderRule;
-  Stand: ReminderRule;
-  Eyes: ReminderRule;
-  Typing: ReminderRule;
-  Appdrift: ReminderRule;
-  Back: ReminderRule;
-  Water: ReminderRule;
-  Late: ReminderRule;
+export interface HealthRules {
+  Sedentary: HealthRule;
+  Stand: HealthRule;
+  Eyes: HealthRule;
+  Typing: HealthRule;
+  Appdrift: HealthRule;
+  Back: HealthRule;
+  Water: HealthRule;
+  Late: HealthRule;
 }
-export interface ReminderQuiet {
+export interface HealthQuiet {
   WhenAway: boolean;
   WhenLocked: boolean;
   WhenPaused: boolean;
   /** 形如 "23:00-07:00"，可多条，支持跨零点。 */
   Dnd: string[];
 }
-/** 健康提醒（2.0.2 新增）。 */
-export interface Reminders {
+/** 健康提醒（2.0.2 新增，`Config.Health`）。 */
+export interface Health {
   IsEnabled: boolean;
-  Style: ReminderStyle;
-  Quiet: ReminderQuiet;
-  Rules: ReminderRules;
+  Style: HealthStyle;
+  Quiet: HealthQuiet;
+  Rules: HealthRules;
 }
-/** `reminder_status()` 的返回。 */
-export interface ReminderStatus {
+/** `health_status()` 的返回。 */
+export interface HealthStatus {
   enabled: boolean;
   /** 键盘钩子在跑（「连续打字」才准）。 */
   keys: boolean;
@@ -283,34 +379,91 @@ export interface ReminderStatus {
   dnd: boolean;
   firedToday: number;
 }
-/** `reminder_log()` 的一条。 */
-export interface ReminderFired {
+/** `health_log()` 的一条。 */
+export interface HealthFired {
   id: string;
   title: string;
   body: string;
   level: string;
   at: string;
-  style: ReminderStyle;
+  style: HealthStyle;
 }
 
+/** App and site categories are separate tables: `category` = app category, `siteCategory` = site category. */
+export type ReminderKind = "app" | "site" | "category" | "siteCategory";
+/** Usage reminder: a notification once the target's time today reaches `Minutes`, at most once a day. */
+export interface Reminder {
+  /** Unique, never reused (creation time in ms). */
+  Id: number;
+  Kind: ReminderKind;
+  TargetId: number;
+  /** Display name when the rule was made (shown when the target is gone). */
+  Name: string;
+  /** 1–1440. */
+  Minutes: number;
+  Enabled: boolean;
+}
+/** A rule's target now. `seconds` = today; `missing` = the app / site / category no longer exists; `ignored` = the app is
+ *  on the ignore list (never fires). */
+export interface ReminderInfo { id: number; name: string; iconFile: string; color: string; seconds: number; fired: boolean; missing: boolean; ignored: boolean }
+/** `blocked`: notifications are switched off in the Windows settings. */
+export interface ReminderState { rules: ReminderInfo[]; blocked: boolean }
+/** Automatic backup (#221); `error` = the last one failed, `need` = bytes needed when the disk is full. */
+export interface BackupStatus {
+  running: boolean;
+  lastOk: string | null;
+  lastBytes: number | null;
+  error: { at: string; code: string; need: number | null } | null;
+  /** Backups in the folder. */
+  count: number;
+  dbBytes: number;
+}
+
+/** The displays outside the window: the taskbar timer with its second line (this app, or all of today), the desktop
+ *  panel; locked = clicks go through both. */
+export interface Live { Strip: boolean; ScreenLine: boolean; Panel: boolean; Locked: boolean }
 export interface Config {
   Links: Link[];
+  /** New in 2.0. */
+  Reminders: Reminder[];
+  /** New in 2.0. `Folder` empty = not chosen. */
+  Backup: { IsEnabled: boolean; Folder: string; EveryDays: number; KeepCount: number };
+  Live: Live;
   General: {
     IsStartatboot: boolean;
     Theme: number;
     ThemeColor: string;
+    /** Light skin family id ("" = Tai default; see lib/skins.ts). */
+    ThemeSkin: string;
+    /** Dark override: "" = pair with ThemeSkin, "default" = Tai default dark, else a family id. */
+    DarkThemeSkin: string;
     IsSaveWindowSize: boolean;
     WindowWidth: number;
     WindowHeight: number;
     /** Main window maximized when last closed / quit (new in 2.0; restored on start with IsSaveWindowSize). */
     IsWindowMaximized?: boolean;
     StartPage: number;
+    /** Applies when Tai is opened by hand; an autostart always stays in the tray. */
     IsStartupShowMainWindow: boolean;
+    /** Show the tray icon (new in 2.0, default true). Off: opening Tai again shows the window. */
+    ShowTrayIcon: boolean;
     IndexPageFrequentUseNum: number;
     IndexPageMoreNum: number;
     IsWebEnabled: boolean;
     /** Leave apps on the ignore list out of statistics (new in 2.0, default true). */
     HideIgnoredInStats: boolean;
+    /** Page zoom in percent: 100 / 110 / 125 (new in 2.0; the shell applies it). */
+    UiZoom: number;
+    /** UI font: "" = built-in, "system-ui" = the font Windows uses, else a font family name (new in 2.0). */
+    FontFamily: string;
+    /** Corner radius of a card in px, 0–16, default 8; everything else keeps its proportion to it (lib/corners). */
+    CornerSize: number;
+    /** Squircle corners instead of circular ones (default false). */
+    IsSquircle: boolean;
+    /** Ask GitHub for the latest version after starting, at most once a day (new in 2.0, default false). */
+    CheckUpdateOnStart: boolean;
+    /** UI language: a code of `langs` (i18n), "" = the one Windows uses (new in 2.2). */
+    Language: string;
     /** Hidden log level ("debug" / "info" / "warn"); absent = default. No UI; kept as is on save. */
     LogLevel?: string;
   };
@@ -320,11 +473,24 @@ export interface Config {
     IgnoreURLList: string[];
     IsWhiteList: boolean;
     ProcessWhiteList: string[];
+    /** Record only the websites in URLWhiteList. */
+    IsURLWhiteList: boolean;
+    URLWhiteList: string[];
+    /** Minutes without input before counting stops (1–30, default 5). New in 2.0. */
+    AwayMinutes: number;
+    /** Extra overlay processes whose foreground time goes to the window below (built-in ones are always on). New in 2.0. */
+    OverlayProcessList: string[];
+    /** Record window titles (new in 2.0, default true), but only once IsTitleNoticeShown is set. */
+    IsWindowTitleEnabled: boolean;
+    /** Apps without window titles, as process names; browsers and password managers are built in. */
+    TitleIgnoreProcessList: string[];
+    /** The user was told that window titles are recorded. Never goes back to false. */
+    IsTitleNoticeShown: boolean;
   };
   /** 摄像头在座检测（2.0.1）；旧配置里没有这一节时后端补默认值。 */
   Presence: Presence;
   /** 健康提醒（2.0.2）；同样由后端补默认值。 */
-  Reminders: Reminders;
+  Health: Health;
   /** 定时闹钟（2.0.3）。 */
   Alarm: Alarm;
 }
@@ -408,7 +574,9 @@ export interface Lifelines { month0: string; rows: Lifeline[] }
 /** One category over all time up to `end`. `first` / `last` = first / last day with >= 60 s ("" = never);
  *  `lastAny` = last day with any time (the unused grid's 上次 M/D). `members` = records filed there now (used or not).
  *  `months[i]` = seconds in month `month0 + i` (through the month of `end`). `topFirst` / `topLast` = the record with the
- *  most seconds in the category on `first` / `last` (0 = none). */
+ *  most seconds in the category on `first` / `last` (0 = none; a website in an app category as its `siteCode`).
+ *  `sites` = websites counted in an app category, `windows` = other apps with windows that count there (left out when
+ *  there are none). */
 export interface CatLine {
   id: number;
   first: string;
@@ -416,6 +584,8 @@ export interface CatLine {
   lastAny: string;
   total: number;
   members: number;
+  sites?: number;
+  windows?: number;
   months: number[];
   topFirst: number;
   topLast: number;
@@ -474,6 +644,39 @@ export interface NearItem { id: number; ids: number[]; name: string; catId: numb
 /** 成员的变化: "first" = 开始用 (`day` = first day), "last" = 之后没再用 (last day), "swap" = `id` 接替了 `oldId`
  *  (`day` = the new one's first day). Newest first, at most 6. */
 export interface MemberChange { kind: "first" | "last" | "swap"; id: number; oldId?: number; day: string }
+
+// ------------------------------------------------------------------ websites in app categories (tai-core site_share.rs)
+// Their time is taken out of the browsers it was seen in, so the categories still add up to the screen time.
+/** Seconds that moved, in the periods of a catalogue row. `d30` ends at `dataEnd`; `months` from `SharedCatalog.month0`. */
+export interface ShareSums { period: number; prev: number; total: number; d30: number[]; months: number[] }
+export interface SiteShare extends ShareSums { id: number; catId: number; site: WebSite; firstDay: string; lastDay: string; lastUsed: string }
+/** What an app gave. */
+export interface BrowserGave extends ShareSums { id: number }
+/** The windows of `app` that count in another category: `count` titles. */
+export interface WindowShare extends ShareSums { app: number; catId: number; count: number; firstDay: string; lastDay: string; lastUsed: string }
+/** `items` = appCatalog, untouched; `sites` = every website in an app category, `windows` = one per app and category,
+ *  both also without any time. `browsers` gave to the websites, `hosts` to their windows. */
+export interface SharedCatalog {
+  items: CatalogRow[];
+  month0: string;
+  sites: SiteShare[];
+  browsers: BrowserGave[];
+  windows: WindowShare[];
+  hosts: BrowserGave[];
+}
+export interface ShareArgs {
+  start: string;
+  end: string;
+  prevStart: string;
+  prevEnd: string;
+  prevCutHour: number | null;
+  dataEnd: string;
+  monthsEnd: string;
+}
+export interface SiteAppUsage { sites: { site: WebSite; catId: number; seconds: number }[]; browsers: { id: number; seconds: number }[] }
+/** Counts the windows of an app with this title in a category (0 = with the app). `*` = any text. */
+export interface TitleRule { id: number; process: string; pattern: string; categoryId: number }
+export interface WindowUsage { windows: { app: number; catId: number; seconds: number }[]; hosts: { id: number; seconds: number }[] }
 
 // ------------------------------------------------------------------ Detail pages (round-2 design A; tai-core detail.rs)
 // Seconds everywhere; dates "yyyy-MM-dd"; hours "yyyy-MM-dd HH" (the data is hour-granular only).
@@ -609,7 +812,7 @@ export interface NewOldCol {
 }
 /** Pages with the same cleaned title are one row. `hours` = distinct clock hours; `last` = "yyyy-MM-dd HH:00:00". */
 export interface PageRow { title: string; url: string; secs: number; hours: number; last: string; section: string }
-/** Section keys: "/" (首页), "/video" (first path segment), "@动态" (a sub-domain). `label` = tab name or "" (no plain name). */
+/** Section keys: "/" (首页), "/video" (first path segment), "@t" (a sub-domain). `label` = tab name or "" (no plain name). */
 export interface PageSection { key: string; label: string; secs: number }
 /** Per-URL totals in the period: < 1 min, 1–5, 5–20, 20 min+; ref = 90 days before (>= 15 URLs, not month unit) or all before. */
 export interface UrlBin { count: number; secs: number; refCount: number; refSecs: number }
@@ -653,8 +856,10 @@ export interface SiteDetail {
 
 /** Period arguments of appDetail / siteDetail (= lib/catalog catalogRange: prevCutHour only when live). */
 export interface DetailQuery { start: string; end: string; prevStart: string; prevEnd: string; prevCutHour: number | null }
+/** The language to show and the ones to choose from (code + own name). */
+export interface UiLanguage { code: string; list: { code: string; name: string }[] }
 export type SeriesKind = "hour" | "day" | "month";
-export type ListName = "ignoreProcess" | "ignoreUrl" | "whiteList";
+export type ListName = "ignoreProcess" | "ignoreUrl" | "whiteList" | "urlWhiteList" | "titleIgnore";
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
 
@@ -662,12 +867,25 @@ function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return invoke<T>(cmd, args);
 }
 
+/** Bumped when records were deleted, apps merged or apps / websites moved to another category: numbers of past days
+ *  change then, which nothing else does. Part of the key of every cache of past days (overview/load.ts). */
+export const dataGen = ref(0);
+async function change<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const r = await call<T>(cmd, args);
+  dataGen.value++;
+  return r;
+}
+
 export const api = {
   status: () => call<Status>("get_status"),
   /** Pause (true) / resume (false) recording; resolves with the status after the tracker applied it. */
   setPaused: (paused: boolean) => call<Status>("set_paused", { paused }),
   config: () => call<Config>("get_config"),
+  uiLanguage: () => call<UiLanguage>("ui_language"),
+  /** Everything but `Live` and `General.CheckUpdateOnStart`. */
   saveConfig: (config: Config) => call<void>("save_config", { config }),
+  setLive: (patch: Partial<Live>) => call<Live>("set_live", { patch }),
+  reminderState: (rules: Reminder[]) => call<ReminderState>("reminder_state", { rules }),
   /** `retry`: start the extension server again first when it should run but does not. */
   info: (retry = false) => call<AppInfo>("app_info", { retry }),
 
@@ -685,17 +903,45 @@ export const api = {
   allApps: () => call<App[]>("all_apps"),
   app: (id: number) => call<App | null>("get_app", { id }),
   appsByCategory: (categoryId: number) => call<App[]>("apps_by_category", { categoryId }),
-  setAppCategory: (appIds: number[], categoryId: number) => call<void>("set_app_category", { appIds, categoryId }),
+  setAppCategory: (appIds: number[], categoryId: number) => change<void>("set_app_category", { appIds, categoryId }),
   setAppAlias: (appId: number, alias: string) => call<void>("set_app_alias", { appId, alias }),
-  clearApp: (appId: number, month?: string) => call<void>("clear_app", { appId, month }),
+  /** What clearApp would delete. */
+  clearAppPreview: (appId: number, scope: ClearScope) => call<AppClear>("clear_app_preview", { appId, scope }),
+  clearApp: (appId: number, scope: ClearScope) => change<AppClear>("clear_app", { appId, scope }),
+  /** What mergeApp would give. */
+  appMergePreview: (source: number, target: number) => call<AppMerge>("app_merge_preview", { source, target }),
+  /** `source` is gone afterwards. The page hears of it by `tai://changed` (store.ts). */
+  mergeApp: (source: number, target: number) => call<AppMerge>("merge_app", { source, target }),
   appIgnoreState: (process: string, exePath: string) => call<IgnoreState>("app_ignore_state", { process, exePath }),
   appsIgnored: (apps: [string, string][]) => call<boolean[]>("apps_ignored", { apps }),
   setListEntry: (list: ListName, value: string, on: boolean) => call<void>("set_list_entry", { list, value, on }),
   addToLink: (linkName: string, process: string) => call<void>("add_to_link", { linkName, process }),
 
   categories: () => call<Category[]>("categories"),
-  saveCategory: (category: Category) => call<number>("save_category", { category }),
-  deleteCategory: (id: number) => call<void>("delete_category", { id }),
+  categoryRules: (kind: CatalogKind, categoryId: number) => call<string[]>("category_rules", { kind, categoryId }),
+  rulePreview: (kind: CatalogKind, categoryId: number, rules: string[], directories: string[]) =>
+    call<RulePreview>("rule_preview", { kind, categoryId, rules, directories }),
+  /** `rules` null: leave them as they are. `apply`: apps to move into the category, if they still have none. */
+  saveCategory: (category: Category, rules: string[] | null, apply: number[]) =>
+    (apply.length ? change : call)<SavedCategory>("save_category", { category, rules, apply }),
+  deleteCategory: (id: number) => change<void>("delete_category", { id }),
+  /** `[website, app category]` of the websites counted in an app category. */
+  siteAppCategories: () => call<[number, number][]>("site_app_categories"),
+  /** Apps and websites into an app category in one step. 0 = out of it: apps are uncategorized, websites in none. */
+  setAppCategoryMembers: (appIds: number[], siteIds: number[], categoryId: number) =>
+    change<void>("set_app_category_members", { appIds, siteIds, categoryId }),
+  /** appCatalog with the websites counted in app categories. */
+  appCatalogShared: (args: ShareArgs) => call<SharedCatalog>("app_catalog_shared", { args }),
+  siteAppUsage: (start: string, end: string) => call<SiteAppUsage>("site_app_usage", { start, end }),
+  windowUsage: (start: string, end: string) => call<WindowUsage>("window_usage", { start, end }),
+  windowRules: () => call<TitleRule[]>("window_rules"),
+  /** `[windows, seconds]` of all records that match. */
+  windowRulePreview: (appId: number, pattern: string) => call<[number, number]>("window_rule_preview", { appId, pattern }),
+  /** null: with its app. */
+  setWindowCategory: (appId: number, name: string, category: number | null) => change<void>("set_window_category", { appId, name, category }),
+  saveWindowRule: (id: number | null, appId: number, pattern: string, categoryId: number) =>
+    change<number>("save_window_rule", { id, appId, pattern, categoryId }),
+  deleteWindowRule: (id: number) => change<void>("delete_window_rule", { id }),
 
   siteUsage: (start: string, end: string, take?: number, skip?: number) =>
     call<SiteUsage[]>("site_usage", { start, end, take, skip }),
@@ -714,13 +960,16 @@ export const api = {
   pageVisits: (start: string, end: string, siteId: number) => call<PageVisit[]>("page_visits", { start, end, siteId }),
   allSites: () => call<WebSite[]>("all_sites"),
   sitesByCategory: (categoryId: number) => call<WebSite[]>("sites_by_category", { categoryId }),
-  setSiteCategory: (siteIds: number[], categoryId: number) => call<void>("set_site_category", { siteIds, categoryId }),
+  setSiteCategory: (siteIds: number[], categoryId: number) => change<void>("set_site_category", { siteIds, categoryId }),
   setSiteAlias: (siteId: number, alias: string) => call<void>("set_site_alias", { siteId, alias }),
-  clearSite: (siteId: number) => call<void>("clear_site", { siteId }),
+  /** `group`: with its sub-domains, like on its page. Pass `siteIds` on to clearSite. */
+  clearSitePreview: (siteId: number, group: boolean, scope: ClearScope) => call<SiteClear>("clear_site_preview", { siteId, group, scope }),
+  clearSite: (siteIds: number[], scope: ClearScope) => change<SiteClear>("clear_site", { siteIds, scope }),
   urlIgnoreState: (domain: string) => call<IgnoreState>("url_ignore_state", { domain }),
   webCategories: () => call<WebCategory[]>("web_categories"),
-  saveWebCategory: (category: WebCategory) => call<number>("save_web_category", { category }),
-  deleteWebCategory: (id: number) => call<void>("delete_web_category", { id }),
+  saveWebCategory: (category: WebCategory, rules: string[] | null, apply: number[]) =>
+    (apply.length ? change : call)<SavedCategory>("save_web_category", { category, rules, apply }),
+  deleteWebCategory: (id: number) => change<void>("delete_web_category", { id }),
 
   // ---- Apps page (design 14). Dates yyyy-MM-dd, inclusive.
   /** Every app ever recorded, newest `lastUsed` first. `prevCutHour` only for a live period (hours < cut of prevEnd). */
@@ -761,38 +1010,47 @@ export const api = {
     call<MemberChange[]>("category_changes", { kind, catId, end }),
   /** Batch move for either kind (undo = call again per original category). */
   setCategory: (kind: CatalogKind, ids: number[], categoryId: number) =>
-    kind === "app" ? call<void>("set_app_category", { appIds: ids, categoryId }) : call<void>("set_site_category", { siteIds: ids, categoryId }),
+    kind === "app" ? change<void>("set_app_category", { appIds: ids, categoryId }) : change<void>("set_site_category", { siteIds: ids, categoryId }),
 
-  // ---- 从 1.x 导入 (components/LegacyImport.vue)
+  // ---- 自动备份 (设置 › 数据)
+  backupStatus: () => call<BackupStatus>("backup_status"),
+  /** Works while the automatic one is off; needs a folder. */
+  backupNow: () => call<BackupStatus>("backup_now"),
+
+  // ---- 导入数据 (components/LegacyImport.vue)
   legacyStatus: () => call<LegacyStatus>("legacy_status"),
   legacyScan: () => call<LegacyCandidate[]>("legacy_scan"),
-  /** Validate a picked folder; rejects with "这个文件夹里没有 Tai 1.x 的数据". */
+  /** Validate a picked folder or database file. */
   legacyInspect: (dir: string) => call<LegacyCandidate>("legacy_inspect", { dir }),
-  /** Rejects with a short Chinese message that says whether 2.0's records were kept, restored or left broken. */
-  legacyImport: (dir: string) => call<LegacyImportResult>("legacy_import", { dir }),
+  /** The error says whether the present records were kept, restored or left broken. */
+  legacyImport: (dir: string, mode: ImportMode) => call<LegacyImportResult>("legacy_import", { dir, mode }),
   legacyDismiss: () => call<void>("legacy_dismiss"),
-  /** false = Windows refused (no admin rights) or sandbox. */
-  legacyDisableAutostart: () => call<boolean>("legacy_disable_autostart"),
+  /** 1.x still starts with Windows. */
+  legacyAutostart: () => call<boolean>("legacy_autostart"),
+  /** Windows may ask the user for administrator rights first; `declined` = they said no. */
+  legacyDisableAutostart: () => call<"off" | "declined" | "failed">("legacy_disable_autostart"),
 
   // ---- 摄像头在座检测 (2.0.1, tai-core presence.rs)
   presenceState: () => call<PresenceSnap>("presence_state"),
   /** 系统里的摄像头列表（含每台支持的格式；`false` 只列名字，不开设备）。 */
-  presenceDevices: (formats = true) => call<PresenceCam[]>("presence_devices", { formats }),
-  /** 抓一帧存成标定底图（阻塞到拍完）。失败时 reject 一句中文原因。 */
+  presenceDevices: (formats = true) => call<PresenceCam[]>(("presence_devices"), { formats }),
+  /** 抓一帧给标定页看（阻塞到拍完）。失败时 reject 一句中文原因。 */
   presenceSnapshot: () => call<PresenceSnapshot>("presence_snapshot"),
   /** 立刻按当前区域测一帧。 */
   presenceCheck: () => call<PresenceSnap>("presence_check"),
+  /** 内存里上一次抓拍的底图（不开设备）：标定窗口重开时先画它。 */
+  presenceShot: () => call<PresenceShot>("presence_shot"),
 
-  // ---- 健康提醒 (2.0.2, tai-core reminders.rs)
-  reminderStatus: () => call<ReminderStatus>("reminder_status"),
+  // ---- 健康提醒 (2.0.2, tai-core health.rs)。注意：`api.reminderState` 那一套是主仓库的使用时长提醒。
+  healthStatus: () => call<HealthStatus>("health_status"),
   /** 今天已经提醒过什么（倒序，只存在内存里，重启即清）。 */
-  reminderLog: () => call<ReminderFired[]>("reminder_log"),
-  reminderSnooze: (id: string, mins: number) => call<void>("reminder_snooze", { id, mins }),
-  reminderAck: (id: string) => call<void>("reminder_ack", { id }),
+  healthLog: () => call<HealthFired[]>("health_log"),
+  healthSnooze: (id: string, mins: number) => call<void>("health_snooze", { id, mins }),
+  healthAck: (id: string) => call<void>("health_ack", { id }),
   /** 只收起当前弹层，不记冷却（设置页「收起当前提醒」）。 */
-  reminderHide: () => call<void>("reminder_hide"),
+  healthHide: () => call<void>("health_hide"),
   /** 用给定样式弹一条示例提醒（省略 = 用配置里存的那套）。 */
-  reminderPreview: (style?: ReminderStyle | null) => call<boolean>("reminder_preview", { style: style ?? null }),
+  healthPreview: (style?: HealthStyle | null) => call<boolean>("health_preview", { style: style ?? null }),
 
   // ---- 定时闹钟 (2.0.3, tai-core alarms.rs)
   /** 每条闹钟的下一次时刻 + cron 校验说明。 */
@@ -802,14 +1060,37 @@ export const api = {
   alarmClose: (ids: number[], hush: boolean, card: boolean) => call<void>("alarm_close", { ids, hush, card }),
   alarmPreview: (idx: number) => call<boolean>("alarm_preview", { idx }),
 
-  clearRange: (start: string, end: string) => call<void>("clear_range", { start, end }),
+  clearRange: (start: string, end: string) => change<void>("clear_range", { start, end }),
   ignoredData: () => call<IgnoredData>("ignored_data"),
-  clearIgnored: () => call<IgnoredData>("clear_ignored"),
+  clearIgnored: () => change<IgnoredData>("clear_ignored"),
+  /** The notice is on the screen: window titles are recorded from now on. Resolves with the settings. */
+  titleNoticeShown: () => call<Config>("title_notice_shown"),
+  titleCount: () => call<number>("title_count"),
+  appWindows: (appId: number, start: string, end: string) => call<AppWindows>("app_windows", { appId, start, end }),
+  /** Its title and what belongs to it; the time of the app stays. */
+  deleteWindow: (appId: number, name: string) => change<void>("delete_window", { appId, name }),
+  /** Of one app, or of all. */
+  clearTitles: (appId?: number) => change<void>("clear_titles", { appId }),
   exportData: (dir: string, start: string, end: string) => call<string[]>("export_data", { dir, start, end }),
+  /** Tab-separated text for the clipboard: a header line, then one row per app / site (`daily`: per day too). */
+  usageTable: (start: string, end: string, daily: boolean) => call<string>("usage_table", { start, end, daily }),
+  exportCategories: (path: string) => call<void>("export_categories", { path }),
+  /** `dryRun`: only count what the file would add. */
+  importCategories: (path: string, dryRun: boolean) => call<CategoryImport>("import_categories", { path, dryRun }),
   openPath: (path: string) => call<void>("open_path", { path }),
   revealInFolder: (path: string) => call<void>("reveal_in_folder", { path }),
   openUrl: (url: string) => call<void>("open_url", { url }),
   quit: () => call<void>("quit"),
+  /** Ask GitHub now; null = up to date. */
+  checkUpdate: () => call<Update | null>("check_update"),
+  /** The newer version found by the last check after starting (no request); null while that check is off. */
+  knownUpdate: () => call<Update | null>("known_update"),
+  updateTold: (version: string) => call<void>("update_told", { version }),
+  skipUpdate: (version: string) => call<void>("skip_update", { version }),
+  /** Whether to ask about 启动时检查更新 now; true only once. */
+  askUpdateCheck: () => call<boolean>("ask_update_check"),
+  /** 启动时检查更新; `saveConfig` does not change it. */
+  setUpdateCheck: (on: boolean) => call<void>("set_update_check", { on }),
   /** Write a frontend error / warning to the log file (the backend clips and rate-limits it). */
   logFrontend: (level: "error" | "warn" | "info", message: string) => call<void>("log_frontend", { level, message }),
   /** Version, system, switches (counts only) and the last 200 log lines, for 复制诊断信息. */

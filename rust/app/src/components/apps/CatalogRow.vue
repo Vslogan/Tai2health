@@ -4,12 +4,13 @@
 // hover → inline dropdown) · 最近使用 · period time · 比上期 words · 一共 · 占比 · 第一次用 · 用过几天 · 常用时段 strip ·
 // 近 30 天 bars · chevron. Sparks arrive lazily (`spark` undefined → the two visual cells stay empty).
 import { computed } from "vue";
+import { t, tn } from "../../i18n";
 import type { Spark } from "../../lib/api";
 import { cmpCell, durShort, firstDayText, lastUsedText, shareText, type CatalogItem } from "../../lib/catalog";
 import type { Sel } from "../../lib/time";
 import AppIcon from "../AppIcon.vue";
 import Icon from "../Icon.vue";
-import { subFits, type CatLook, type ColDef } from "./listCols";
+import { cellName, subFits, type CatLook, type ColDef } from "./listCols";
 
 /** Per-list context shared by every row (one object, so rows only re-render when it really changes). */
 export interface RowCtx {
@@ -18,6 +19,8 @@ export interface RowCtx {
   periodStart: string;
   /** Sum of period seconds over the visible rows (占比). */
   periodTotal: number;
+  /** Days to divide the period time by for 日均; 0 = no average (a single day). */
+  avgDays: number;
   now: Date;
   /** Show the muted process / domain (⋯ 进程名 / 域名). */
   showSub: boolean;
@@ -109,15 +112,16 @@ function onBox(e: MouseEvent) {
         <span class="nm" :title="tip">{{ item.name }}</span>
         <span v-if="sub" class="sub">{{ sub }}</span>
       </div>
-      <div v-else-if="c.key === 'cat'" class="c cat" role="cell" title="改分类" @click="onCat">
+      <div v-else-if="c.key === 'cat'" class="c cat" role="cell" :title="t('menu.list.category')" @click="onCat">
         <i class="dot" :class="{ none: look.color === null }" :style="look.color ? { background: look.color } : undefined" />
-        <span class="cn" :class="{ unc: look.id === 0 }">{{ look.name }}</span>
-        <span v-if="item.ignored" class="tag">已忽略</span>
+        <span class="cn" :class="{ unc: look.id === 0 }">{{ cellName(look) }}</span>
+        <span v-if="item.ignored" class="tag">{{ t("apps.ignored") }}</span>
         <Icon name="down" :size="10" :stroke="2.2" class="caret" />
       </div>
       <div v-else-if="c.key === 'last'" class="c last" role="cell" :class="{ mu: !last.recent }">{{ last.text }}</div>
       <div v-else-if="c.key === 't'" class="c r" role="cell">
         <b v-if="used">{{ durShort(item.period) }}</b><span v-else class="mu2">—</span>
+        <span v-if="used && ctx.avgDays" class="avg" :title="tn('apps.avg.tip', ctx.avgDays, { dur: durShort(item.period / ctx.avgDays) })">{{ t("apps.avg", { dur: durShort(item.period / ctx.avgDays) }) }}</span>
       </div>
       <div v-else-if="c.key === 'cmp'" class="c cmp" role="cell">
         <span v-if="cmp" :class="`k-${cmp.kind}`">{{ cmp.text }}</span>
@@ -127,7 +131,7 @@ function onBox(e: MouseEvent) {
         {{ shareText(item.period, ctx.periodTotal) }}
       </div>
       <div v-else-if="c.key === 'first'" class="c r mu" role="cell">{{ firstDayText(item.firstDay, ctx.now) }}</div>
-      <div v-else-if="c.key === 'nd'" class="c r mu" role="cell">{{ item.days }} 天</div>
+      <div v-else-if="c.key === 'nd'" class="c r mu" role="cell">{{ tn("common.nDays", item.days) }}</div>
       <div v-else-if="c.key === 'pr'" class="c viz" role="cell">
         <svg v-if="strip && strip.length" width="84" height="12" aria-hidden="true">
           <rect v-for="(s, i) in strip" :key="i" :x="s.x" y="1" width="2.9" height="10" rx="1" :fill="color" :opacity="s.o" />
@@ -190,6 +194,16 @@ function onBox(e: MouseEvent) {
 b {
   font-weight: 600;
 }
+/* second line of the period cell */
+.avg {
+  display: block;
+  font-size: var(--fs-xs);
+  line-height: 11px;
+  color: var(--subtle-foreground);
+}
+.c.r:has(.avg) {
+  line-height: 14px;
+}
 
 /* checkbox: visible on hover; everywhere in selection mode */
 .c.cb {
@@ -203,7 +217,7 @@ b {
   place-items: center;
   width: 14px;
   height: 14px;
-  border-radius: 4px;
+  border-radius: min(4px, 35%); /* never as round as a radio button */
   box-shadow: inset 0 0 0 1px var(--subtle-foreground);
   color: var(--btn-primary-foreground);
   opacity: 0;

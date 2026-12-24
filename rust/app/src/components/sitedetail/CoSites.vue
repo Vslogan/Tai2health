@@ -4,16 +4,17 @@
 // the 90 days before), "N 时" and the multiplier vs 平时 (×1.4 / 新). Row count follows the card height (no scroll);
 // click = that site's detail page (same period).
 import { computed } from "vue";
+import { t, tn } from "../../i18n";
 import { useRouter } from "vue-router";
 import type { CoList, WebSite } from "../../lib/api";
 import { siteName } from "../../lib/actions";
-import { showTip, hideTip, tip, tipIconTitle, tipRow } from "../../lib/charts";
-import { coMultiplier } from "../../lib/detail";
+import { esc, showTip, hideTip, tip, tipIconTitle, tipRow } from "../../lib/charts";
+import { coMultiplier, coText } from "../../lib/detail";
 import { itemColor } from "../../lib/iconColor";
 import { webCategoryOf } from "../../lib/store";
 import AppIcon from "../AppIcon.vue";
 import DCard from "./DCard.vue";
-import { escHtml, tw } from "./draw";
+import { tw } from "./draw";
 
 const props = defineProps<{
   co: CoList;
@@ -24,6 +25,8 @@ const props = defineProps<{
   query: Record<string, string>;
   busy?: boolean;
 }>();
+/** minutes an hour counts from */
+const MIN = 3;
 const router = useRouter();
 
 const rows = computed(() => {
@@ -49,10 +52,10 @@ const rows = computed(() => {
     })
     .filter((r): r is NonNullable<typeof r> => !!r);
 });
-const desc = computed(() => `${props.win}，同一小时${props.co.light ? "都打开过" : "都看了 3 分钟以上"} · 竖线 = 平时`);
+const desc = computed(() => (props.co.light ? t("detail.co.desc.light", { period: props.win }) : t("detail.co.desc.site", { period: props.win, m: MIN })));
 const foot = computed(() => {
   const r = rows.value[0];
-  return `它用到的 ${props.co.hours} 个小时里` + (r ? `，${Math.round(100 * r.p)}% 也开着 ${escHtml(r.name)}` : "");
+  return esc(r ? tn("detail.co.foot.of", props.co.hours, { p: Math.round(100 * r.p), name: r.name }) : tn("detail.co.foot.none", props.co.hours));
 });
 
 function fit(h: number) {
@@ -69,9 +72,9 @@ function hover(e: MouseEvent, r: (typeof rows.value)[number]) {
     e,
     tip(
       tipIconTitle(r.name, r.site.iconFile ?? "", "site"),
-      tipRow(null, "一起开着的小时", `${r.hours} 时`, { strong: true }),
-      tipRow(null, "占它看的小时", `${Math.round(100 * r.p)}%`),
-      r.base != null ? tipRow(null, "平时（之前 90 天）", `${Math.round(100 * r.base)}%`, { muted: true }) : null,
+      tipRow(null, t("detail.co.hours.site"), t("detail.co.nh", { n: r.hours }), { strong: true }),
+      tipRow(null, t("detail.co.ofIts"), `${Math.round(100 * r.p)}%`),
+      r.base != null ? tipRow(null, t("detail.co.usual90"), `${Math.round(100 * r.base)}%`, { muted: true }) : null,
     ),
   );
 }
@@ -82,9 +85,9 @@ function go(id: number) {
 </script>
 
 <template>
-  <DCard title="同时在看的网站" :desc="desc" :foot="foot" :busy="busy">
+  <DCard :title="t('detail.co.title.site')" :desc="desc" :foot="foot" :busy="busy">
     <template #default="{ w, h }">
-      <div v-if="!rows.length" class="dc-empty">这段时间没和别的网站一起看过</div>
+      <div v-if="!rows.length" class="dc-empty">{{ t("detail.co.none.site") }}</div>
       <div v-else class="prs">
         <div
           v-for="r in fit(h).shown"
@@ -101,8 +104,8 @@ function go(id: number) {
             <i :style="{ width: r.bar + '%', background: r.color }" />
             <b v-if="r.tick != null" class="tk" :style="{ left: r.tick + '%' }" />
           </span>
-          <span class="pv"><b>{{ r.hours }}</b><span class="m"> 时</span></span>
-          <span v-if="r.mult" class="mx" :class="{ up: r.mult === '新' || r.mult === '×10+' || Number(r.mult.slice(1)) >= 1.5 }">{{ r.mult }}</span>
+          <span class="pv"><b>{{ r.hours }}</b><span class="m"> {{ t("detail.co.h") }}</span></span>
+          <span v-if="r.mult" class="mx" :class="{ up: r.mult === 'new' || r.mult === '×10+' || Number(r.mult.slice(1)) >= 1.5 }">{{ coText(r.mult) }}</span>
           <span v-else />
         </div>
       </div>

@@ -1,15 +1,18 @@
 <script setup lang="ts">
 // E 时段热力 7×24 square grid (design/13 §8.2 heatmap width rule + §8.3 E). Owner: "热力图显然太宽了，缩小宽度" — the
-// width comes from the cells, never from the card: cell = clamp(16, floor(min(availW / 24, availH / 7)) − 2, 22), cells
+// width comes from the cells, never from the card: cell = clamp(8, floor(min(availW / 24, availH / 7)) − 2, 22), cells
 // are square, the grid is left-aligned and each day's total sits right after the last column. Compact mode (short
-// labels "14一", totals "11h") when the full layout would push cells under 16px.
+// labels "14一", totals "11h") when the full layout would push cells under 16px; in a narrow card (min window, or the
+// page zoomed in) they get smaller than that rather than push the totals out.
 // Cells may grow up to 1.9× taller than wide so the 7 rows fill the card height (no blank band under the axis).
 // Primary = cell colour (5-step quantile ramp --heat-0..4, neutral → logo orange). Quiet secondary: the day total. The
 // old column-sum strip is gone — it read as a clipped extra row and only repeated the footer's "最常在 x 点".
 // A past day without records collapses into one dashed "无记录" bar; future days are outlined.
 import { computed, ref, watchEffect } from "vue";
+import { t } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
 import { useSize } from "./useSize";
-import { hideTip, hourRange, quantileLevels, showTip, tip, tipAppRow, tipRow, tipSub, tipTitle } from "../../lib/charts";
+import { hideTip, hourRange, quantileLevels, showTip, textPx, tip, tipAppRow, tipRow, tipSub, tipTitle } from "../../lib/charts";
 import { durShort } from "./fmt";
 import { topAppsAt } from "./load";
 
@@ -41,18 +44,20 @@ const empty = computed(() => !grid.value.some((r) => r?.some((v) => v > 0)));
 const root = ref<HTMLElement>();
 const { w: boxW, h: boxH } = useSize(root);
 const GAP = 2;
-const FULL = { label: props.labelW ?? 40, lgap: 6, tgap: 6, tot: 40 };
-const COMPACT = { label: 24, lgap: 4, tgap: 4, tot: 26 };
+/** the given labels (weeks, months) are as wide in both modes */
+const longest = computed(() => Math.ceil(Math.max(0, ...(props.labels ?? []).map((s) => textPx(s, "600 10px")))));
+const FULL = computed(() => ({ label: Math.max(props.labelW ?? 40, longest.value), lgap: 6, tgap: 6, tot: 40 }));
+const COMPACT = computed(() => ({ label: Math.max(24, longest.value), lgap: 4, tgap: 4, tot: 26 }));
 const TICKS = 4 + 11; // gap + tick labels
-const fit = (m: typeof FULL) => {
+const fit = (m: typeof FULL.value) => {
   const rows = Math.max(1, grid.value.length);
   const byW = (boxW.value - m.label - m.lgap - m.tgap - m.tot + GAP) / 24;
   const byH = (boxH.value - TICKS + GAP) / rows;
   return Math.floor(Math.min(byW, byH)) - GAP;
 };
-const compact = computed(() => fit(FULL) < 16);
-const metrics = computed(() => (compact.value ? COMPACT : FULL));
-const cell = computed(() => Math.max(16, Math.min(22, fit(metrics.value))));
+const compact = computed(() => fit(FULL.value) < 16);
+const metrics = computed(() => (compact.value ? COMPACT.value : FULL.value));
+const cell = computed(() => Math.max(8, Math.min(22, fit(metrics.value))));
 /** rows fill the card's height (no blank band under the axis): a cell may grow up to 1.9× taller than wide; with many
  *  rows (months of a year, quarters) a row gets flatter than wide so every row still fits */
 const cellH = computed(() => {
@@ -72,11 +77,9 @@ const style = computed(() => ({
   columnGap: `${metrics.value.lgap}px`,
 }));
 
-const WD = ["日", "一", "二", "三", "四", "五", "六"];
 const label = (day: string, r: number) => {
   if (props.labels) return props.labels[r] ?? "";
-  const d = new Date(Number(day.slice(0, 4)), Number(day.slice(5, 7)) - 1, Number(day.slice(8, 10)));
-  return compact.value ? `${d.getDate()}${WD[d.getDay()]}` : `${d.getMonth() + 1}/${d.getDate()} ${WD[d.getDay()]}`;
+  return dateText(compact.value ? "date.rowDayTiny" : "date.rowDay", day);
 };
 const totText = (v: number | null) => {
   if (v == null || !(v > 0)) return "—";
@@ -91,7 +94,7 @@ watchEffect(() => {
   if (!h) return;
   const day = props.days[h.r];
   const v = grid.value[h.r]?.[h.c] ?? 0;
-  const head = tip(tipTitle(`${props.titles[h.r] ?? day} · ${hourRange(h.c)}`), tipRow(`var(--heat-${Math.max(1, level.value(v))})`, props.valueLabel ?? "时长", v > 0 ? durShort(v) : "无记录"));
+  const head = tip(tipTitle(`${props.titles[h.r] ?? day} · ${hourRange(h.c)}`), tipRow(`var(--heat-${Math.max(1, level.value(v))})`, props.valueLabel ?? t("common.duration"), v > 0 ? durShort(v) : t("chart.noneDay")));
   let tail = "";
   if (v > 0 && props.tipOf) {
     tail = props.tipOf(h.r, h.c);
@@ -135,7 +138,7 @@ function onClick(ev: MouseEvent, r: number, c: number) {
             @click="onClick($event, r, c - 1)"
           />
         </span>
-        <span v-else-if="row" class="none-row">无记录</span>
+        <span v-else-if="row" class="none-row">{{ t("chart.noneDay") }}</span>
         <span v-else class="cells">
           <span v-for="c in 24" :key="c" class="c fut" />
         </span>
@@ -147,7 +150,7 @@ function onClick(ev: MouseEvent, r: number, c: number) {
       </span>
       <span />
     </div>
-    <div v-if="empty" class="none">这段时间没有记录</div>
+    <div v-if="empty" class="none">{{ t("common.noRecords") }}</div>
   </div>
 </template>
 

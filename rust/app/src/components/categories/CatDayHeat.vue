@@ -8,6 +8,9 @@
 // dashed merged areas with one sentence. Row end = the month's average per recorded day; legend = the 4 categories that
 // led the most days. Click a day → the 明细 page on that day; click a block's emoji → members page.
 import { computed, ref, watch } from "vue";
+import { t as tx, tn } from "../../i18n";
+import { dateRange, dateText } from "../../i18n/fmt";
+import T from "../../i18n/T";
 import { api, type CategoryYear } from "../../lib/api";
 import {
   catInfos,
@@ -23,14 +26,15 @@ import {
   type HeatDay,
 } from "../../lib/categories";
 import { fail, state } from "../../lib/store";
-import { tip, tipRow, tipTitle } from "../../lib/charts";
+import { tip, tipTitle } from "../../lib/charts";
+import { corner } from "../../lib/corners";
 import { today, ymd, type Sel } from "../../lib/time";
 import { components, cover, regionPath, type CellRect, type GridCell } from "../../lib/mergeRegions";
 import type { Sh } from "../appdetail/geo";
 import { Segmented, Switch } from "../ui";
 import CatCard from "./CatCard.vue";
 import CatPlot, { type PlotHit, type PlotIcon } from "./CatPlot.vue";
-import { blockStyle, blockText, dark, dur, md, tw } from "./draw";
+import { blockStyle, blockText, dark, md, tipNote, tw, type FootText } from "./draw";
 
 const props = defineProps<{ kind: CatalogKind; sel: Sel; tick?: number }>();
 const emit = defineEmits<{ openCat: [id: number]; openDay: [day: string] }>();
@@ -86,6 +90,7 @@ const yearOpts = computed(() => years.value.map((y) => ({ value: y, label: Strin
 const yearModel = computed({ get: () => year.value, set: (v: number) => pick(v) });
 
 const infos = computed(() => new Map(catInfos(props.kind).map((c) => [c.id, c])));
+const catName = (id: number) => infos.value.get(id)?.name ?? tx("cat.uncategorized");
 const days = computed<HeatDay[]>(() => (data.value ? heatDays(data.value, withUnc.value, props.kind) : []));
 const led = computed(() => ledDays(days.value));
 const size = ref({ w: 0, h: 0 });
@@ -155,7 +160,7 @@ function layout(bw: number, bh: number): Out {
       if (lab) break;
     }
     if (!lab) continue; // a sliver without room for words is not drawn
-    const d = regionPath(cells, xs, ys, 3);
+    const d = regionPath(cells, xs, ys, corner(3));
     o.S.push({ t: "p", d, fill: "none", stroke: "var(--border)", sw: 1, dash: "3 2" });
     o.S.push(lab);
     o.H.push({ t: "p", key: `dz-${st}`, d, tip: () => tipTitle(texts[0]) });
@@ -184,16 +189,16 @@ function layout(bw: number, bh: number): Out {
   for (const i of order) {
     const g = regs[i];
     const info = infos.value.get(g.k);
-    const name = info?.name ?? "未分类";
+    const name = catName(g.k);
     const color = info?.color ?? "var(--chart-uncategorized)";
     const faint = site && g.cells.length === 1 && !top4.has(g.k);
     const stl = blockStyle(g.k, color, faint);
-    const d = regionPath(g.cells, xs, ys, 4);
+    const d = regionPath(g.cells, xs, ys, corner(4));
     o.S.push({ t: "p", d, fill: stl.fill, stroke: stl.stroke, sw: 1 });
-    const when = g.days.length === 1 ? md(g.days[0].day) : `${md(g.days[0].day)} – ${md(g.days[g.days.length - 1].day)}`;
+    const when = g.days.length === 1 ? md(g.days[0].day) : dateRange(g.days[0].day, g.days[g.days.length - 1].day, "spaced", y);
     o.H.push({
       t: "p", key: `rg${i}`, d,
-      tip: () => tip(tipTitle(`${name} · ${when} · ${g.days.length} 天 · ${hoursH(g.sec)}`), `<div style="font-size:10.5px;color:var(--subtle-foreground)">点一天看那天的明细</div>`),
+      tip: () => tip(tipTitle(`${name} · ${when} · ${tn("common.nDays", g.days.length)} · ${hoursH(g.sec)}`), tipNote(tx("cats.heat.tip"))),
       click: (ev) => {
         const day = dayFromPoint(ev, xs, ys, y);
         if (day) emit("openDay", day);
@@ -235,7 +240,7 @@ function layout(bw: number, bh: number): Out {
       if (!lv && here.some(([hx, hy]) => Math.abs(q.ix - hx) < 90 && Math.abs(iy - hy) < 3 * rh)) return false;
       here.push([q.ix, iy]);
       o.I.push({ key: `ic${i}-${rc.r0}-${rc.c0}`, x: q.ix, y: iy, size: q.sz, kind: "cat", file: info?.iconFile ?? "", name, catId: g.k, color });
-      o.H.push({ t: "r", key: `ich${i}-${rc.r0}-${rc.c0}`, x: q.ix, y: iy, w: q.sz, h: q.sz, tip: () => tipTitle(`${name} · 点一下看成员`), click: () => emit("openCat", g.k) });
+      o.H.push({ t: "r", key: `ich${i}-${rc.r0}-${rc.c0}`, x: q.ix, y: iy, w: q.sz, h: q.sz, tip: () => tipTitle(`${name} · ${tx("cats.tip.members")}`), click: () => emit("openCat", g.k) });
       if (lv) {
         const ty = (q.y0 + q.y1) / 2 + 3.7;
         o.marks.push({ t: "ts", x: q.ix + q.sz + 4, y: ty, parts: [{ s: name, cls: "hm" }, ...(lv === 2 ? [{ s: tt, cls: "hh", dx: 4, fill: tc }] : [])] });
@@ -261,7 +266,7 @@ function layout(bw: number, bh: number): Out {
   for (const d of all) {
     if (d.state !== "none") continue;
     const [r, c] = pos(d.day);
-    o.H.push({ t: "r", key: `n${d.day}`, x: xs[2 * c], y: ys[2 * r], w: xs[2 * c + 1] - xs[2 * c], h: ys[2 * r + 1] - ys[2 * r], tip: () => tipTitle(`${md(d.day)} 没有记录`) });
+    o.H.push({ t: "r", key: `n${d.day}`, x: xs[2 * c], y: ys[2 * r], w: xs[2 * c + 1] - xs[2 * c], h: ys[2 * r + 1] - ys[2 * r], tip: () => tipTitle(tx("cats.heat.none", { date: md(d.day) })) });
   }
   // month labels + averages
   const t = today();
@@ -269,20 +274,20 @@ function layout(bw: number, bh: number): Out {
   for (let m = 0; m < 12; m++) {
     const cur = y === t.getFullYear() && m === t.getMonth();
     const cy = (ys[2 * m] + ys[2 * m + 1]) / 2 + 3.5;
-    o.S.push({ t: "x", x: LW, y: cy, s: `${m + 1}月`, a: "end", cls: cur ? "ax b" : "ax m" });
+    o.S.push({ t: "x", x: LW, y: cy, s: dateText("date.m", new Date(y, m, 1)), a: "end", cls: cur ? "ax b" : "ax m" });
     const a = avg[m];
     if (a !== null) o.S.push({ t: "x", x: GX + gridW + 6, y: cy, s: a >= 3600 ? hoursH(a) : `${Math.round(a / 60)}m`, cls: cur ? "ax b" : "ax m" });
   }
   const ty = gridH + TICK_H - 2;
   for (const dd of [1, 10, 20, 31]) o.S.push({ t: "x", x: (xs[2 * dd - 2] + xs[2 * dd - 1]) / 2, y: ty, s: String(dd), a: "middle", cls: "ax m" });
-  o.S.push({ t: "x", x: GX + gridW + 6, y: ty, s: "日", cls: "ax m" });
+  o.S.push({ t: "x", x: GX + gridW + 6, y: ty, s: tx("cats.heat.dayAxis"), cls: "ax m" });
   // legend: emoji · name · N 天
   let lx = 0;
   const ly = bh - LEG_H;
   for (const e of led.value.slice(0, 4)) {
     const info = infos.value.get(e.cat);
-    const nm = info?.name ?? "未分类";
-    const tt = `${e.days} 天`;
+    const nm = catName(e.cat);
+    const tt = tn("common.nDays", e.days);
     const w = 14 + 4 + tw(nm, 11) + 4 + tw(tt, 11);
     if (lx + w > bw && lx > 0) break;
     o.I.push({ key: `lg${e.cat}`, x: lx, y: ly + 2, size: 14, kind: "cat", file: info?.iconFile ?? "", name: nm, catId: e.cat, color: info?.color });
@@ -317,34 +322,31 @@ const L = computed(() => {
 });
 const lastDay = computed(() => data.value?.last ?? "");
 const desc = computed(() => {
-  if (narrowCard.value) return "一格 = 一天";
-  if (props.kind === "site" && lastDay.value && +lastDay.value.slice(0, 4) === year.value) return `每格 = 那天网页用得最多的分类 · 记录到 ${md(lastDay.value)}`;
-  return "每格 = 那天用得最多的分类 · 行尾 = 每天平均";
+  if (narrowCard.value) return tx("cats.heat.descShort");
+  if (props.kind === "site" && lastDay.value && +lastDay.value.slice(0, 4) === year.value) return tx("cats.heat.desc.site", { date: md(lastDay.value) });
+  return tx("cats.heat.desc");
 });
-const foot = computed(() => {
-  const lv = led.value;
+const foot = computed((): FootText => {
   const y = year.value;
-  if (!lv.length) return { lead: `${y} 年没有记录`, b: "", tail: "", grey: "" };
-  const k = lv[0];
-  const who = y === today().getFullYear() ? "今年" : `${y} 年`;
+  const k = led.value[0];
+  if (!k) return { k: "cats.heat.noneYear", p: { y } };
   const rec = days.value.filter((d) => d.state === "cat").length;
-  return { lead: `${who}有 `, b: String(k.days), tail: ` 天是${infos.value.get(k.cat)?.name ?? "未分类"}用得最多`, grey: `一共 ${rec} 天有记录` };
+  const when = y === today().getFullYear() ? tx("period.in.thisYear") : tx("period.in.year", { y });
+  return { k: "cats.heat.foot", n: k.days, p: { year: when, cat: catName(k.cat) }, grey: tn("cats.heat.recorded", rec) };
 });
-void dur;
-void tipRow;
 </script>
 
 <template>
-  <CatCard :title="narrowCard ? '每天哪类用得最多' : '每天用得最多的是哪类'" :desc="desc" :busy="busy" @size="(w, h) => (size = { w, h })">
+  <CatCard :title="tx(narrowCard ? 'cats.heat.titleShort' : 'cats.heat.title')" :desc="desc" :busy="busy" @size="(w, h) => (size = { w, h })">
     <template #tools>
       <Segmented v-if="yearOpts.length > 1" v-model="yearModel" :options="yearOpts" size="sm" :class="{ tight: narrowCard }" />
-      <label class="unc"><Switch v-model="withUnc" size="sm" />含未分类</label>
+      <label class="unc"><Switch v-model="withUnc" size="sm" />{{ tx("cats.heat.withUnc") }}</label>
     </template>
     <template #default="{ w, h }">
       <CatPlot :w="w" :h="h" :shapes="L.S" :icons="L.I" :hits="L.H" />
     </template>
     <template #foot>
-      <span class="fl">{{ foot.lead }}<b v-if="foot.b">{{ foot.b }}</b>{{ foot.tail }}<span v-if="foot.grey" class="mu2">{{ foot.grey }}</span></span>
+      <span class="fl"><T :k="foot.k" :n="foot.n" :p="foot.p" /><span v-if="foot.grey" class="mu2">{{ foot.grey }}</span></span>
     </template>
   </CatCard>
 </template>

@@ -5,9 +5,9 @@
 //! all state on one thread: no races between "app changed", "timer fired" and
 //! "went to sleep" callbacks, which caused most of the old counting bugs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -15,12 +15,19 @@ use std::time::Duration;
 use chrono::{Local, NaiveDateTime};
 use parking_lot::{Mutex, RwLock};
 
-use crate::config::Config;
+use crate::app_names::{same_name, Names, Who};
+use crate::config::{Config, Link};
 use crate::db::Db;
 use crate::presence::Live;
-use crate::reminders::{Engine as ReminderEngine, Fired, Signals};
+use crate::health::{Engine as HealthEngine, Fired as HealthFired, Signals as HealthSignals};
 use crate::filter::Filter;
-use crate::session::{Engine, Observation, Observed, Segment, State};
+use crate::live::{LiveNow, RunTracker};
+use crate::pending::{Pending, Write};
+use crate::reminders::{Fired, Notice};
+use crate::session::{Engine, Observation, Observed, Segment, State, TitleSpan, SUSPEND_GAP_SECS};
+use crate::web_gate::WebGate;
+#[cfg(windows)]
+use crate::session::{PadWatch, SAMPLE_FROM_MS};
 
 /// What the tracker is doing right now (for the UI).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -34,36 +41,8 @@ pub struct Status {
 pub type StatusHook = Box<dyn Fn(&Status) + Send + Sync>;
 /// Browser-extension signal callback (`"sleep"` / `"wake"`), see [`Shared::on_web`].
 pub type WebHook = Box<dyn Fn(&'static str) + Send + Sync>;
-
-/// Sleep windows kept for clipping late browser records (the extension resends failed records every 10 s).
-const WEB_WINDOW_KEEP_HOURS: i64 = 48;
-
-/// Stretches in which nothing is counted (Away / Locked / Paused / suspended), for the browser records (issue #326).
-#[derive(Debug, Default)]
-struct WebGate {
-    /// Start of the current stretch; None while counting.
-    open: Option<NaiveDateTime>,
-    /// Closed stretches `[from, to)`, oldest first.
-    closed: Vec<(NaiveDateTime, NaiveDateTime)>,
-}
-
-impl WebGate {
-    /// Seconds of a browser record `[start, start + secs)` that may be stored: 0 when it starts inside a stretch,
-    /// cut at the start of the first stretch it runs into.
-    fn allowed(&self, start: NaiveDateTime, secs: i64) -> i64 {
-        let mut end = start + chrono::Duration::seconds(secs.max(0));
-        let open = self.open.map(|a| (a, NaiveDateTime::MAX));
-        for &(a, b) in self.closed.iter().chain(open.iter()) {
-            if start >= a && start < b {
-                return 0;
-            }
-            if start < a && end > a {
-                end = a;
-            }
-        }
-        (end - start).num_seconds().max(0)
-    }
-}
+/// A usage reminder fired, see [`Shared::on_reminder`].
+pub type ReminderHook = Box<dyn Fn(Notice) + Send + Sync>;
 
 /// Shared, live-updatable tracking context.
 pub struct Shared {
@@ -74,15 +53,16 @@ pub struct Shared {
     pub status: Mutex<Status>,
     /// 摄像头在座检测的共享状态（跟踪线程读、摄像头线程写）；线程本身由外壳按开关启停。
     pub presence: Arc<Live>,
-    /// 健康提醒状态机：跟踪线程每秒推进，外壳命令读日志 / 写「稍后再说」。
-    pub reminders: Mutex<ReminderEngine>,
-    /// 有新提醒要说时的回调（外壳负责开窗或发系统通知）。在跟踪线程里执行，别做重活。
-    pub on_reminder: Mutex<Option<Box<dyn Fn(&Fired) + Send + Sync>>>,
+    /// 健康提醒状态机（`health.rs`）：跟踪线程每秒推进，外壳命令读日志 / 写「稍后再说」。
+    /// 与下面的 `reminders`（主仓库的「使用时长提醒」）是两件事。
+    pub health: Mutex<HealthEngine>,
+    /// 健康提醒要说时的回调（外壳负责开窗或发系统通知）。在跟踪线程里执行，别做重活。
+    pub on_health: Mutex<Option<Box<dyn Fn(&HealthFired) + Send + Sync>>>,
     /// Recording paused by the user. Runtime only: not persisted, a restart records again.
     paused: AtomicBool,
     /// When the current pause began (None while recording). Browser records are cut here even before the tracker's
     /// next tick opens the web gate, so time from before the pause is kept.
-    paused_at: Mutex<Option<NaiveDateTime>>,
+    pub(crate) paused_at: Mutex<Option<NaiveDateTime>>,
     /// Called after segments are written (UI refresh hook).
     pub on_update: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Called from the tracker thread whenever [`Status`] changes (state or process).
@@ -90,7 +70,22 @@ pub struct Shared {
     /// Called from the tracker thread with `"sleep"` when counting stops (Away / Locked / Paused) and `"wake"` when
     /// it resumes; a suspend gap while counting sends both. The shell forwards them to the browser extensions.
     pub on_web: Mutex<Option<WebHook>>,
-    web_gate: Mutex<WebGate>,
+    /// Called from the tracker or an extension thread for each reminder that fires; the shell shows the notification.
+    pub on_reminder: Mutex<Option<ReminderHook>>,
+    /// The reminders that fired today; None until first needed (then read from disk).
+    pub(crate) reminders_fired: Mutex<Option<Fired>>,
+    /// See `web_gate.rs`.
+    pub(crate) web_gate: Mutex<WebGate>,
+    /// Website icons that were tried, see [`crate::webserver::want_icon`].
+    pub(crate) icons_tried: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// See `pending.rs`.
+    pub(crate) pending: Mutex<Pending>,
+    /// Since when writing fails. Apart from `pending`, which is locked for as long as a write takes.
+    pub(crate) failing_since: Mutex<Option<std::time::Instant>>,
+    /// For the taskbar timer, see `live.rs`.
+    pub(crate) live: Mutex<LiveNow>,
+    /// Odd while the tracker writes: the database and `live` do not fit together then.
+    pub(crate) live_seq: AtomicU64,
 }
 
 impl Shared {
@@ -104,39 +99,26 @@ impl Shared {
             filter: RwLock::new(filter),
             status: Mutex::new(Status { state: State::Idle, process: None }),
             presence: Live::new(),
-            reminders: Mutex::new(ReminderEngine::default()),
-            on_reminder: Mutex::new(None),
+            health: Mutex::new(HealthEngine::default()),
+            on_health: Mutex::new(None),
             paused: AtomicBool::new(false),
             paused_at: Mutex::new(None),
             on_update: Mutex::new(None),
             on_status: Mutex::new(None),
             on_web: Mutex::new(None),
-            web_gate: Mutex::new(WebGate::default()),
+            on_reminder: Mutex::new(None),
+            reminders_fired: Mutex::new(None),
+            web_gate: Mutex::default(),
+            icons_tried: Arc::default(),
+            pending: Mutex::default(),
+            failing_since: Mutex::new(None),
+            live: Mutex::new(LiveNow { state: State::Idle, tick: now(), run: None }),
+            live_seq: AtomicU64::new(0),
         })
     }
 
-    /// True while nothing is counted (Away / Locked / Paused): a newly connected extension starts asleep.
-    pub fn is_web_asleep(&self) -> bool {
-        self.is_paused() || self.web_gate.lock().open.is_some()
-    }
-
-    /// Seconds of a browser record starting at `start` that may be stored (0 = drop it): nothing that starts inside
-    /// an Away / Locked / Paused / suspended stretch (or after the current pause began), and a record running into
-    /// one is cut where it began.
-    pub fn web_allowed_seconds(&self, start: NaiveDateTime, secs: i64) -> i64 {
-        let paused_at = *self.paused_at.lock();
-        let allowed = self.web_gate.lock().allowed(start, secs);
-        match paused_at {
-            Some(p) if start >= p => 0,
-            Some(p) => allowed.min((p - start).num_seconds()),
-            None => allowed,
-        }
-    }
-
-    /// Feed the engine's sleep state after a tick: keeps the stretches for [`Shared::web_allowed_seconds`] and fires
-    /// `on_web` on transitions.
     /// 推进健康提醒状态机（每秒一次）。功能关掉时也走一遍，好把内部计数清零。
-    pub fn tick_reminders(&self, obs: &Observation, state: State, now: NaiveDateTime) -> Vec<Fired> {
+    pub fn tick_health(&self, obs: &Observation, state: State, now: NaiveDateTime) -> Vec<HealthFired> {
         #[cfg(windows)]
         let (last_key_ms, tick_ms, hook_on) = {
             let s = crate::win::key_stats();
@@ -144,7 +126,7 @@ impl Shared {
         };
         #[cfg(not(windows))]
         let (last_key_ms, tick_ms, hook_on) = (0u64, 0u64, false);
-        let sig = Signals {
+        let sig = HealthSignals {
             app: obs.foreground.as_ref().filter(|f| f.trackable).map(|f| f.process.clone()),
             idle_ms: obs.idle_ms,
             away: matches!(state, State::Away),
@@ -156,43 +138,7 @@ impl Shared {
             hook_on,
         };
         let cfg = self.config.read();
-        self.reminders.lock().tick(&cfg.reminders, now, &sig)
-    }
-
-    pub fn update_web_gate(&self, now: NaiveDateTime, asleep_since: Option<NaiveDateTime>, gap: Option<(NaiveDateTime, NaiveDateTime)>) {
-        let mut signals: Vec<&'static str> = Vec::new();
-        {
-            let mut g = self.web_gate.lock();
-            let was = g.open;
-            if let Some(w) = gap {
-                g.closed.push(w);
-            }
-            match (was, asleep_since) {
-                (None, Some(a)) => {
-                    g.open = Some(a);
-                    signals.push("sleep");
-                }
-                (Some(a), None) => {
-                    g.open = None;
-                    g.closed.push((a, now));
-                    signals.push("wake");
-                }
-                (None, None) if gap.is_some() => signals.extend(["sleep", "wake"]),
-                _ => {}
-            }
-            let keep = now - chrono::Duration::hours(WEB_WINDOW_KEEP_HOURS);
-            g.closed.retain(|w| w.1 >= keep);
-            g.closed.sort();
-        }
-        if signals.is_empty() {
-            return;
-        }
-        log::debug!("web gate: {signals:?}");
-        if let Some(f) = self.on_web.lock().as_ref() {
-            for m in signals {
-                f(m);
-            }
-        }
+        self.health.lock().tick(&cfg.health, now, &sig)
     }
 
     /// Pause or resume recording. The tracker notices within ~100 ms: on pause it closes
@@ -202,7 +148,7 @@ impl Shared {
         self.set_paused_at(paused, now())
     }
 
-    fn set_paused_at(&self, paused: bool, at: NaiveDateTime) -> bool {
+    pub(crate) fn set_paused_at(&self, paused: bool, at: NaiveDateTime) -> bool {
         let mut since = self.paused_at.lock();
         let changed = self.paused.swap(paused, Ordering::SeqCst) != paused;
         if changed {
@@ -239,6 +185,7 @@ impl Shared {
     /// The tracker thread ended on its own (seen by the shell's watchdog): show [`State::Error`] instead of the last
     /// state the dead thread published.
     pub fn mark_tracker_dead(&self) {
+        *self.live.lock() = LiveNow { state: State::Error, tick: now(), run: None };
         self.publish_status(Status { state: State::Error, process: None });
     }
 
@@ -278,6 +225,8 @@ impl Tracker {
     pub fn start(shared: Arc<Shared>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
+        // Before the thread runs: an extension can be faster.
+        shared.hold_pages();
         let handle = std::thread::Builder::new()
             .name("tai-tracker".into())
             .spawn(move || run(shared, s2))
@@ -363,37 +312,93 @@ pub const FAILS_BEFORE_ERROR: u32 = 3;
 #[cfg(windows)]
 struct OsProbe {
     audio: crate::win::AudioMeter,
+    pads: PadWatch,
+    titles: crate::titles::TitleCleaner,
+    /// File descriptions by path.
+    descriptions: std::collections::HashMap<String, String>,
+    /// See [`crate::win::registered_browsers`]; read again for every new process in `known`, it may have just been
+    /// installed.
+    browsers: HashSet<String>,
+    known: HashSet<String>,
 }
 
 #[cfg(windows)]
 impl OsProbe {
     fn new() -> Self {
-        Self { audio: crate::win::AudioMeter::new() }
+        Self {
+            audio: crate::win::AudioMeter::new(),
+            pads: PadWatch::new(),
+            titles: Default::default(),
+            descriptions: Default::default(),
+            browsers: Default::default(),
+            known: Default::default(),
+        }
+    }
+
+    /// The cleaned title of the window in front, None for a browser.
+    fn title(&mut self, f: &crate::win::ForegroundApp) -> Option<crate::titles::WindowTitle> {
+        let key = crate::filter::process_key(&f.process);
+        if self.known.insert(key.clone()) {
+            self.browsers = crate::win::registered_browsers();
+        }
+        if self.browsers.contains(&key) {
+            return None;
+        }
+        if !self.descriptions.contains_key(&f.exe_path) {
+            self.descriptions.insert(f.exe_path.clone(), crate::win::file_description(&f.exe_path));
+        }
+        Some(self.titles.clean(&f.process, &self.descriptions[&f.exe_path], &crate::win::window_title(f.hwnd)))
     }
 
     fn observe(&mut self, shared: &Shared, t: NaiveDateTime, paused: bool, sleep_watch: bool) -> Observation {
-        let idle = crate::win::idle_millis();
+        let away_ms = shared.config.read().behavior.away_ms();
+        let input_idle = crate::win::idle_millis();
+        // Gamepads are polled only without keyboard / mouse input and only when it matters (#99).
+        let idle = if paused || !sleep_watch {
+            input_idle
+        } else {
+            self.pads.idle_ms(crate::win::tick_millis(), input_idle, crate::win::gamepad_state)
+        };
         // While paused nothing is recorded, so skip the window/filter/audio work.
-        let fg = if paused { None } else { crate::win::foreground_app() }.map(|f| {
-            let trackable = !f.is_system && shared.filter.read().should_track_app(&f.process, &f.exe_path);
-            Observed { process: f.process, exe_path: f.exe_path, trackable }
-        });
         let locked = crate::win::is_session_locked();
+        let fg = if paused {
+            None
+        } else {
+            // The filter is not held while the database is asked.
+            let front = crate::win::foreground_app(&shared.filter.read());
+            front.map(|f| {
+                let to = if f.is_system { None } else { shared.db.leads_to(&f.process) };
+                let to = to.as_ref().map(|(name, path)| (name.as_str(), path.as_str()));
+                let (trackable, with_title) = {
+                    let filter = shared.filter.read();
+                    let trackable = !f.is_system && filter.counts(&f.process, &f.exe_path, to);
+                    (trackable, trackable && filter.records_title(&f.process) && to.is_none_or(|t| filter.records_title(t.0)))
+                };
+                let title = if with_title { self.title(&f) } else { None };
+                Observed { process: f.process, exe_path: f.exe_path, trackable, title }
+            })
+        };
+        // Only sample audio / full-screen state when it matters (idle for a while): both are system calls.
+        let idle_long = !paused && sleep_watch && idle >= away_ms.min(SAMPLE_FROM_MS);
+        // 我们的旁路：空闲一会儿之后请摄像头看一眼，标定区域里没人就提前按离座处理。
+        // 关掉功能、锁屏、暂停或已离座时永远是 false，统计规则与不用摄像头时一致。
         let cfg = shared.config.read();
-        // 空闲一会儿之后请摄像头看一眼：标定区域里没人就立刻按离座处理（关掉功能时永远是 false）。
-        let absent = shared
-            .presence
-            .observe(&cfg.presence, idle, locked || paused || !sleep_watch, shared.status.lock().state == State::Away);
+        let absent = shared.presence.observe(
+            &cfg.presence,
+            idle,
+            locked || paused || !sleep_watch,
+            shared.status.lock().state == State::Away,
+        );
         drop(cfg);
         Observation {
             now: t,
             foreground: fg,
             idle_ms: idle,
             locked,
-            // Only sample audio when it matters (idle), it's a COM call.
-            audio_playing: !paused && idle >= crate::session::AWAY_AFTER_MS && self.audio.is_playing(),
+            audio_playing: idle_long && self.audio.is_playing(),
             sleep_watch,
             paused,
+            fullscreen: idle_long && crate::win::is_d3d_fullscreen(),
             presence_absent: absent,
         }
     }
@@ -409,7 +414,7 @@ impl OsProbe {
     }
 
     fn observe(&mut self, _: &Shared, t: NaiveDateTime, paused: bool, sleep_watch: bool) -> Observation {
-        Observation { now: t, foreground: None, idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, presence_absent: false }
+        Observation { now: t, foreground: None, idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, fullscreen: false, presence_absent: false }
     }
 }
 
@@ -417,9 +422,23 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
     #[cfg(windows)]
     crate::win::com_init();
     log::info!("tracker started");
+    match shared.db.repair_titles() {
+        Ok(0) => {}
+        Ok(n) => log::info!("{n} window title row(s) without app time removed"),
+        Err(e) => log::error!("repair window titles: {e:#}"),
+    }
     let mut probe = OsProbe::new();
     run_loop(&shared, &stop, Duration::from_secs(1), |sh, t, paused, sleep_watch| probe.observe(sh, t, paused, sleep_watch));
     log::info!("tracker stopped");
+}
+
+/// A longer gap is always taken for a suspend: the computer can go to sleep while a tick waits for the database.
+const HELD_UP_MAX_SECS: i64 = 120;
+
+/// The tick comes `gap_secs` after the last one because that one took so long (`work`; the database was locked), not
+/// because the computer slept.
+fn held_up(gap_secs: i64, work: Duration) -> bool {
+    gap_secs > SUSPEND_GAP_SECS && gap_secs <= HELD_UP_MAX_SECS && work.as_secs() as i64 + SUSPEND_GAP_SECS >= gap_secs
 }
 
 /// The tracking loop: one tick every `every` (sooner on stop or a pause toggle). Each tick runs under
@@ -433,47 +452,81 @@ fn run_loop(
     mut observe: impl FnMut(&Shared, NaiveDateTime, bool, bool) -> Observation,
 ) {
     let mut engine = Engine::new();
+    let mut runs = RunTracker::default();
     // Apps whose metadata/icon was refreshed today (C# refreshed once per day too).
     let mut refreshed: HashSet<String> = HashSet::new();
+    // Storing an app failed: not again before this tick.
+    let mut retry_app: Option<NaiveDateTime> = None;
+    // The last tick, and how long it took.
+    let mut last: Option<NaiveDateTime> = None;
+    let mut work = Duration::ZERO;
     let mut refreshed_day = now().date();
     let mut fails: u32 = 0;
 
     while !stop.load(Ordering::SeqCst) {
         let paused = shared.is_paused();
+        let started = std::time::Instant::now();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let t = now();
             if t.date() != refreshed_day {
                 refreshed.clear();
                 refreshed_day = t.date();
             }
-            let sleep_watch = shared.config.read().behavior.is_sleep_watch;
+            let (sleep_watch, away_ms) = {
+                let c = shared.config.read();
+                (c.behavior.is_sleep_watch, c.behavior.away_ms())
+            };
+            // Applied live: a changed away time counts from the next tick.
+            engine.set_away_ms(away_ms);
+            let gap = last.replace(t).map_or(0, |t0| (t - t0).num_seconds());
+            if held_up(gap, work) {
+                engine.next_is_late();
+                log::warn!("tracker held up for {gap} s");
+            }
             let obs = observe(shared, t, paused, sleep_watch);
 
+            if let Some(f) = &obs.foreground {
+                shared.saw_in_front(t, &f.process);
+            }
             if let Some(f) = obs.foreground.as_ref().filter(|f| f.trackable) {
-                if !refreshed.contains(&f.process) {
+                if !refreshed.contains(&f.process) && retry_app.is_none_or(|at| t >= at) {
+                    // Marked first: if this panics, the next tick goes on without it.
                     refreshed.insert(f.process.clone());
-                    ensure_app(shared, &f.process, &f.exe_path);
+                    retry_app = None;
+                    if !ensure_app(shared, &f.process, &f.exe_path) {
+                        refreshed.remove(&f.process);
+                        retry_app = Some(t + chrono::Duration::seconds(30));
+                    }
                 }
             }
 
             let segs = engine.tick(&obs);
             // 健康提醒：用同一次观察结果推进状态机（功能关掉时什么都不做）。
-            let fired = shared.tick_reminders(&obs, engine.state(), t);
+            let fired = shared.tick_health(&obs, engine.state(), t);
             if let Some((from, to)) = engine.last_gap() {
                 log::info!("suspend gap: {from} -> {to} ({} min)", (to - from).num_minutes());
             }
-            write(shared, segs);
+            // Before the write, which can take a while.
             if !fired.is_empty() {
-                let hook = shared.on_reminder.lock();
+                let hook = shared.on_health.lock();
                 if let Some(hook) = hook.as_ref() {
                     for f in &fired {
                         hook(f);
                     }
                 }
             }
-            shared.publish_status(Status { state: engine.state(), process: engine.current_process().map(str::to_owned) });
             shared.update_web_gate(t, engine.asleep_since(), engine.last_gap());
+            commit(shared, &mut runs, t, Ticked::of(&mut engine, segs));
+            // Now, not `t`: records came in while the write took its time.
+            shared.write_settled_pages(now(), engine.settled());
+            // Not while paused: the page resumes only from the paused state.
+            shared.publish_status(if !paused && shared.writes_failing() {
+                Status { state: State::Error, process: None }
+            } else {
+                Status { state: engine.state(), process: engine.current_process().map(str::to_owned) }
+            });
         }));
+        work = started.elapsed();
         match result {
             Ok(()) => {
                 if fails > 0 {
@@ -489,9 +542,10 @@ fn run_loop(
                 }
                 if fails == FAILS_BEFORE_ERROR {
                     // Save what the old engine holds, then start over.
-                    let segs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.finish(now()))).unwrap_or_default();
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(shared, segs)));
+                    let last = Ticked { state: State::Error, ..finish(&mut engine) };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(shared, &mut runs, now(), last)));
                     engine = Engine::new();
+                    engine.set_away_ms(shared.config.read().behavior.away_ms());
                     refreshed.clear();
                     shared.publish_status(Status { state: State::Error, process: None });
                     log::error!("tracker keeps failing: status set to error, session restarted");
@@ -511,14 +565,27 @@ fn run_loop(
             slept += slice;
         }
     }
-    let segs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.finish(now()))).unwrap_or_default();
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(shared, segs))).is_err() {
+    let last = finish(&mut engine);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(shared, &mut runs, now(), last))).is_err() {
         log::error!("tracker: final write failed");
     }
+    shared.write_all_pages();
+    shared.write_waiting();
 }
 
-/// Create or refresh the app row (description, path, icon).
-fn ensure_app(shared: &Shared, process: &str, exe: &str) {
+/// Everything the engine still holds; nothing when it panics.
+fn finish(engine: &mut Engine) -> Ticked<'static> {
+    let (segs, titles) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (engine.finish(now()), engine.take_titles()))).unwrap_or_default();
+    Ticked { segs, titles, open: None, state: State::Idle, gap: false }
+}
+
+/// Create or refresh the app row (description, path, icon). False when the database could not be read or written.
+fn ensure_app(shared: &Shared, process: &str, exe: &str) -> bool {
+    // Its time goes to another app, whose row says what that one is.
+    if shared.db.leads_to(process).is_some() {
+        return true;
+    }
     #[cfg(windows)]
     let description = crate::win::file_description(exe);
     #[cfg(not(windows))]
@@ -530,6 +597,9 @@ fn ensure_app(shared: &Shared, process: &str, exe: &str) {
     #[cfg(windows)]
     let icon = if abs.exists() {
         rel
+    } else if exe.is_empty() {
+        // Path unreadable (protected process, #99): keep the default icon, retry when a path shows up.
+        String::new()
     } else if crate::win::extract_icon_png(exe, &abs) {
         log::debug!("icon extracted for {process}");
         rel
@@ -543,38 +613,23 @@ fn ensure_app(shared: &Shared, process: &str, exe: &str) {
     let db = &shared.db;
     let result = (|| -> anyhow::Result<()> {
         let known = db.app_by_name(process)?.is_some();
-        let mut app = db.ensure_app(process, &description, exe, &icon)?;
+        let app = db.ensure_app(process, &description, exe, &icon)?;
         if !known {
             log::info!("new app: {process} ({exe})");
         }
-        let mut changed = false;
-        if !description.is_empty() && app.description != description {
-            app.description = description.clone();
-            changed = true;
-        }
-        if app.file != exe {
-            app.file = exe.to_string();
-            changed = true;
-        }
-        if !icon.is_empty() && app.icon_file != icon {
-            app.icon_file = icon.clone();
-            changed = true;
-        }
-        // Directory-match auto categorization.
-        if app.category_id == 0 {
-            if let Some(cat) = match_category(db, exe)? {
-                app.category_id = cat;
-                changed = true;
-            }
-        }
-        if changed {
-            db.update_app(&app)?;
+        // An unreadable path (#99) never wipes a path recorded before.
+        let differs = |new: &str, old: &str| !new.is_empty() && new != old;
+        // Merged into another app a moment ago, or that could not be read above: that one stays as it is.
+        let own = same_name(&app.name, process);
+        if own && (differs(&description, &app.description) || differs(exe, &app.file) || differs(&icon, &app.icon_file)) {
+            db.set_app_meta(app.id, &description, exe, &icon)?;
         }
         Ok(())
     })();
-    if let Err(e) = result {
+    if let Err(e) = &result {
         log::error!("ensure_app {process}: {e:#}");
     }
+    result.is_ok()
 }
 
 /// Same naming rule as the C# `Iconer`, so existing `AppIcons` files are reused.
@@ -584,45 +639,138 @@ pub fn icon_file_name(process: &str, description: &str) -> String {
     format!("{s}.png")
 }
 
-fn match_category(db: &Db, exe: &str) -> anyhow::Result<Option<i64>> {
-    let exe_l = exe.to_lowercase();
-    for c in db.categories()? {
-        if c.is_directory_match
-            && c.directories.iter().any(|d| !d.is_empty() && exe_l.starts_with(&d.to_lowercase()))
-        {
-            return Ok(Some(c.id));
-        }
-    }
-    Ok(None)
+/// What one tick of the engine gave. Titles can come without segments, see [`Engine::take_titles`].
+pub(crate) struct Ticked<'a> {
+    segs: Vec<Segment>,
+    titles: Vec<TitleSpan>,
+    /// See [`Engine::open_from`].
+    open: Option<(&'a str, NaiveDateTime)>,
+    state: State,
+    /// The computer slept before this tick.
+    gap: bool,
 }
 
-fn write(shared: &Shared, segs: Vec<Segment>) {
-    if segs.is_empty() {
-        return;
+impl<'a> Ticked<'a> {
+    pub(crate) fn of(engine: &'a mut Engine, segs: Vec<Segment>) -> Self {
+        let titles = engine.take_titles();
+        Self { segs, titles, open: engine.open_from(), state: engine.state(), gap: engine.last_gap().is_some() }
     }
-    let links = shared.config.read().links.clone();
-    let mut running: Option<HashSet<String>> = None;
-    for s in &segs {
-        log::debug!("segment: {} {} +{}s", s.process, s.start, s.seconds);
-        if let Err(e) = shared.db.record_app_duration(&s.process, s.seconds, s.start) {
-            log::error!("record {}: {e:#}", s.process);
+}
+
+/// While it lives, [`Shared::live_seq`] is odd. Dropped without `done` (a write panicked): there are no live numbers
+/// until the next tick.
+pub(crate) struct LiveGuard<'a> {
+    shared: &'a Shared,
+    done: bool,
+}
+
+impl<'a> LiveGuard<'a> {
+    pub(crate) fn new(shared: &'a Shared) -> Self {
+        shared.live_seq.fetch_add(1, Ordering::SeqCst);
+        Self { shared, done: false }
+    }
+}
+
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.shared.live.lock().run = None;
         }
-        // Linked processes get the same time if they are running.
-        for link in links.iter().filter(|l| l.process_list.len() >= 2 && l.process_list.contains(&s.process)) {
-            #[cfg(windows)]
-            let run = running.get_or_insert_with(|| crate::win::running_process_names().into_iter().collect());
-            #[cfg(not(windows))]
-            let run = running.get_or_insert_with(HashSet::new);
-            // Kept apart from the app's own time (`LinkLogModels`): linked time must not add to any total.
-            for other in link.process_list.iter().filter(|p| **p != s.process && run.contains(*p)) {
-                log::debug!("segment (linked via {}): {other} +{}s", s.process, s.seconds);
-                if let Err(e) = shared.db.record_link_duration(other, s.seconds, s.start) {
-                    log::error!("record link {other}: {e:#}");
+        self.shared.live_seq.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Store what a tick gave and publish the live numbers, also when it gave nothing to store.
+pub(crate) fn commit(shared: &Shared, runs: &mut RunTracker, t: NaiveDateTime, tick: Ticked) {
+    // before the write, so the current use stays right when that fails
+    let run = runs.feed(t, &tick.segs, tick.open, tick.state, tick.gap, &shared.db.names());
+    let waiting = shared.has_pending();
+    let some = !tick.segs.is_empty() || !tick.titles.is_empty();
+    let written = {
+        let mut guard = LiveGuard::new(shared);
+        let written = (some || waiting) && record(shared, tick.segs, tick.titles);
+        *shared.live.lock() = LiveNow { state: tick.state, tick: t, run };
+        guard.done = true;
+        written
+    };
+    // Both read the database: not when it is stuck, each would wait for it once more.
+    if written {
+        shared.check_reminders();
+        shared.notify();
+    }
+}
+
+/// The other apps in the link groups of `process` that are running, each once. A group is a list of apps, whatever name
+/// they are written with; `running` gives the names of all processes in lower case.
+fn linked(links: &[Link], names: &Names, process: &str, mut running: impl FnMut() -> HashSet<String>) -> Vec<String> {
+    let me = names.who(process);
+    let mut on: Option<HashSet<String>> = None;
+    let mut out: Vec<(Who, String)> = Vec::new();
+    for link in links {
+        let mut apps: Vec<(Who, &String)> = Vec::new();
+        for p in link.process_list.iter().filter(|p| !p.is_empty()) {
+            let who = names.who(p);
+            if apps.iter().all(|a| a.0 != who) {
+                apps.push((who, p));
+            }
+        }
+        if apps.len() < 2 || apps.iter().all(|a| a.0 != me) {
+            continue;
+        }
+        let on = on.get_or_insert_with(&mut running);
+        for (who, listed) in apps {
+            if who == me || out.iter().any(|o| o.0 == who) {
+                continue;
+            }
+            let (runs, name) = match &who {
+                Who::App(id) => {
+                    let own = names.of(*id).unwrap_or_default();
+                    let mut all = names.aliases.iter().filter(|a| a.1 == *id).map(|a| a.0.as_str()).chain([own]);
+                    (all.any(|n| on.contains(&n.to_lowercase())), own.to_string())
                 }
+                Who::Name(n) => (on.contains(n), listed.clone()),
+            };
+            if runs {
+                out.push((who, name));
             }
         }
     }
-    shared.notify();
+    out.into_iter().map(|o| o.1).collect()
+}
+
+#[cfg(windows)]
+fn running_processes() -> HashSet<String> {
+    crate::win::running_process_names().into_iter().map(|n| n.to_lowercase()).collect()
+}
+
+#[cfg(not(windows))]
+fn running_processes() -> HashSet<String> {
+    HashSet::new()
+}
+
+/// See [`Shared::write_time`] for what it returns.
+fn record(shared: &Shared, segs: Vec<Segment>, titles: Vec<TitleSpan>) -> bool {
+    let mut links = shared.config.read().links.clone();
+    links.retain(|l| l.process_list.len() >= 2);
+    let names = if links.is_empty() || segs.is_empty() { Default::default() } else { shared.db.names() };
+    let mut running: Option<HashSet<String>> = None;
+    let mut writes = Vec::new();
+    for s in segs {
+        log::debug!("segment: {} {} +{}s", s.process, s.start, s.seconds);
+        // Kept apart from the app's own time (`LinkLogModels`): linked time must not add to any total.
+        let mut also: Vec<Write> = Vec::new();
+        for process in linked(&links, &names, &s.process, || running.get_or_insert_with(running_processes).clone()) {
+            log::debug!("segment (linked via {}): {process} +{}s", s.process, s.seconds);
+            also.push(Write::Link { process, start: s.start, seconds: s.seconds });
+        }
+        writes.push(Write::App(s));
+        writes.append(&mut also);
+    }
+    // After the app's time, which limits them, and before the reminders, which may count them for another category.
+    if !titles.is_empty() {
+        writes.push(Write::Titles(titles));
+    }
+    shared.write_time(writes)
 }
 
 #[cfg(test)]
@@ -673,6 +821,17 @@ mod tests {
     }
 
     #[test]
+    fn held_up_is_not_asleep() {
+        let secs = Duration::from_secs;
+        assert!(!held_up(1, secs(0)));
+        assert!(!held_up(15, secs(14)), "no gap at all");
+        assert!(held_up(30, secs(29)));
+        assert!(!held_up(30, secs(0)), "slept between two ticks");
+        assert!(!held_up(3600, secs(3599)), "slept while a tick was waiting");
+        assert!(!held_up(-5, secs(1)), "the clock was set back");
+    }
+
+    #[test]
     fn restart_backoff_slows_down_and_resets() {
         let t0 = std::time::Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
@@ -708,45 +867,64 @@ mod tests {
         Shared::new(Arc::new(Db::open_in_memory().unwrap()), std::env::temp_dir(), Config::default())
     }
 
-    /// #326: sleep/wake signals follow the engine's stretches, and browser time inside them is dropped or cut.
+    /// Another program has the database: only the write waits for it. Reminders and the page would each wait again, and
+    /// a tick that takes too long looks like a sleeping computer.
     #[test]
-    fn web_gate_signals_and_clips() {
-        let shared = shared_mem();
-        let got = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let g2 = got.clone();
-        *shared.on_web.lock() = Some(Box::new(move |m| g2.lock().push(m)));
-        shared.update_web_gate(ndt("10:00:00"), None, None);
-        assert!(got.lock().is_empty());
-        assert!(!shared.is_web_asleep());
-        // away from 10:05 (last input), detected at 10:10
-        shared.update_web_gate(ndt("10:10:00"), Some(ndt("10:05:00")), None);
-        shared.update_web_gate(ndt("10:10:01"), Some(ndt("10:05:00")), None);
-        assert_eq!(*got.lock(), ["sleep"]);
-        assert!(shared.is_web_asleep());
-        // a record from 10:00 that the extension kept counting through the away stretch is cut at 10:05
-        assert_eq!(shared.web_allowed_seconds(ndt("10:00:00"), 900), 300);
-        // a record starting inside the open stretch is dropped
-        assert_eq!(shared.web_allowed_seconds(ndt("10:06:00"), 60), 0);
-        // back at 10:20
-        shared.update_web_gate(ndt("10:20:00"), None, None);
-        assert_eq!(*got.lock(), ["sleep", "wake"]);
-        assert!(!shared.is_web_asleep());
-        assert_eq!(shared.web_allowed_seconds(ndt("10:12:00"), 60), 0, "inside the closed stretch");
-        assert_eq!(shared.web_allowed_seconds(ndt("10:20:00"), 60), 60);
-        // suspend gap while counting: sleep + wake, the gap is a stretch
-        shared.update_web_gate(ndt("12:00:00"), None, Some((ndt("10:30:00"), ndt("12:00:00"))));
-        assert_eq!(*got.lock(), ["sleep", "wake", "sleep", "wake"]);
-        assert_eq!(shared.web_allowed_seconds(ndt("10:25:00"), 7200), 300);
-        // paused at 12:30: a new client starts asleep, records starting after it are dropped
-        shared.set_paused_at(true, ndt("12:30:00"));
-        assert!(shared.is_web_asleep());
-        assert_eq!(shared.web_allowed_seconds(ndt("12:31:00"), 60), 0);
-        // a record from before the pause, sent right after it (before the tracker ticks), is cut at the pause
-        assert_eq!(shared.web_allowed_seconds(ndt("12:00:00"), 1800 + 5), 1800);
-        assert_eq!(shared.web_allowed_seconds(ndt("12:10:00"), 60), 60);
-        // resumed: the cut goes away (the engine's closed stretch covers the pause from then on)
-        shared.set_paused_at(false, ndt("12:40:00"));
-        assert_eq!(shared.web_allowed_seconds(ndt("12:41:00"), 60), 60);
+    fn a_locked_database_is_asked_only_once() {
+        use crate::config::Reminder;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.db");
+        let config = Config { reminders: (1..4).map(|id| Reminder { id, target_id: 1, minutes: 1, ..Default::default() }).collect(), ..Default::default() };
+        let shared = Shared::new(Arc::new(Db::open(&path).unwrap()), dir.path().into(), config);
+        shared.db.ensure_app("code", "", "", "").unwrap();
+        shared.db.conn().busy_timeout(Duration::from_millis(50)).unwrap();
+        let (updates, fired) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (u, f) = (updates.clone(), fired.clone());
+        *shared.on_update.lock() = Some(Box::new(move || {
+            u.fetch_add(1, Ordering::SeqCst);
+        }));
+        *shared.on_reminder.lock() = Some(Box::new(move |_| {
+            f.fetch_add(1, Ordering::SeqCst);
+        }));
+        let start = now().date().and_hms_opt(0, 0, 0).unwrap();
+        let seg = |min: i64| Segment { process: "code".into(), exe_path: String::new(), start: start + chrono::Duration::minutes(min), seconds: 60 };
+        let ticked = |segs: Vec<Segment>| Ticked { segs, titles: vec![], open: None, state: State::Tracking, gap: false };
+        let mut runs = RunTracker::default();
+
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let logs = crate::diag::testlog::capture(|| commit(&shared, &mut runs, start, ticked(vec![seg(0), seg(1)])));
+        assert_eq!(logs.iter().filter(|l| !l.starts_with("DEBUG")).count(), 1, "each question would log: {logs:?}");
+        assert!(shared.has_pending());
+        assert_eq!((updates.load(Ordering::SeqCst), fired.load(Ordering::SeqCst)), (0, 0));
+
+        other.execute_batch("ROLLBACK").unwrap();
+        shared.write_time_at(vec![], std::time::Instant::now() + Duration::from_secs(60), false);
+        assert!(!shared.has_pending());
+        commit(&shared, &mut runs, start, ticked(vec![seg(2)]));
+        assert_eq!((updates.load(Ordering::SeqCst), fired.load(Ordering::SeqCst)), (1, 3));
+        assert_eq!(shared.db.app_day_seconds(1, start.date()).unwrap(), 180);
+    }
+
+    /// Without the row of an app its time cannot be stored: when that fails, it is tried again, not only the next day.
+    #[test]
+    fn an_app_that_could_not_be_stored_is_stored_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(Arc::new(Db::open_in_memory().unwrap()), dir.path().to_path_buf(), Config::default());
+        shared.db.conn().pragma_update(None, "query_only", true).unwrap();
+        let stop = AtomicBool::new(false);
+        let (t0, mut n) = (now(), 0);
+        run_loop(&shared, &stop, Duration::from_millis(1), |sh, _, paused, sleep_watch| {
+            n += 1;
+            if n == 10 {
+                sh.db.conn().pragma_update(None, "query_only", false).unwrap();
+            }
+            stop.store(n == 100, Ordering::SeqCst);
+            let fg = Observed { process: "testapp".into(), exe_path: r"C:\nowhere\testapp.exe".into(), trackable: true, title: None };
+            Observation { now: t0 + chrono::Duration::seconds(n), foreground: Some(fg), idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, fullscreen: false, presence_absent: false }
+        });
+        let a = shared.db.app_by_name("testapp").unwrap().expect("stored when it could be");
+        assert!(a.total_time >= 60, "{}", a.total_time);
     }
 
     /// #323 / #407: linked apps get their time in LinkLogModels, never in the hour / day tables behind totals.
@@ -775,6 +953,65 @@ mod tests {
         assert_eq!(shared.db.link_hours(2, d, d).unwrap(), vec![(start, 3600)]);
     }
 
+    /// A link group is a list of apps: whatever name one is written with, it counts once.
+    #[test]
+    fn link_groups_know_merged_apps() {
+        let db = Db::open_in_memory().unwrap();
+        for a in ["tg", "Telegram", "code"] {
+            db.ensure_app(a, "", "", "").unwrap();
+        }
+        db.merge_apps(1, 2).unwrap();
+        let names = Names::load(&db.conn()).unwrap();
+        let group = |list: &[&str]| Link { name: String::new(), process_list: list.iter().map(|s| s.to_string()).collect() };
+        let get = |links: &[Link], front: &str, running: &[&str]| linked(links, &names, front, || running.iter().map(|s| s.to_lowercase()).collect());
+        let one = [group(&["tg", "Code", "Telegram"])];
+        assert_eq!(get(&one, "code", &["TG"]), ["Telegram"]);
+        assert_eq!(get(&one, "code", &["tg", "telegram"]), ["Telegram"], "one app under two names");
+        assert_eq!(get(&one, "tg", &["code", "telegram"]), ["code"], "not itself");
+        assert_eq!(get(&one, "CODE", &["other"]), Vec::<String>::new());
+        assert_eq!(get(&one, "other", &["tg", "code"]), Vec::<String>::new());
+        // only one app is left in it
+        assert_eq!(get(&[group(&["tg", "Telegram"])], "tg", &["telegram", "tg"]), Vec::<String>::new());
+        // in two groups with it, and an app that was never recorded
+        let two = [group(&["code", "tg"]), group(&["CODE", "telegram", "New", "new"])];
+        assert_eq!(get(&two, "code", &["tg", "new"]), ["Telegram", "New"]);
+    }
+
+    /// The old program goes on under its name: its time goes to the app it was merged into, whose row stays as it is.
+    #[test]
+    fn a_merged_app_is_recorded_under_its_old_name() {
+        let shared = shared_mem();
+        shared.db.ensure_app("tg", "Old", r"C:\old\tg.exe", "").unwrap();
+        shared.db.ensure_app("Telegram", "New", r"C:\new\Telegram.exe", "").unwrap();
+        shared.db.merge_apps(1, 2).unwrap();
+        assert!(ensure_app(&shared, "tg", r"C:\old\tg.exe"));
+        let apps = shared.db.all_apps().unwrap();
+        assert_eq!((apps.len(), apps[0].name.as_str(), apps[0].file.as_str(), apps[0].description.as_str()), (1, "Telegram", r"C:\new\Telegram.exe", "New"));
+        let seg = |process: &str| Segment { process: process.into(), exe_path: format!(r"C:\old\{process}.exe"), start: ndt("10:00:00"), seconds: 60 };
+        let title = TitleSpan { process: "tg".into(), start: ndt("10:00:00"), seconds: 60, title: Some("a".into()) };
+        record(&shared, vec![seg("tg")], vec![title]);
+        let day = ndt("10:00:00").date();
+        assert_eq!((shared.db.all_apps().unwrap().len(), shared.db.app_day_seconds(2, day).unwrap()), (1, 60));
+        assert_eq!(shared.db.app_windows(2, day, day).unwrap().named_secs, 60);
+    }
+
+    /// Merged between the two questions to the database, or the first one could not be answered.
+    #[test]
+    fn a_merge_in_between_leaves_the_target_as_it_is() {
+        let shared = shared_mem();
+        shared.db.ensure_app("Telegram", "New", r"C:\new\Telegram.exe", "").unwrap();
+        assert_eq!(shared.db.leads_to("tg"), None);
+        // nobody says that a row changed: the names from before are used
+        shared.db.conn().execute_batch("INSERT INTO AppAliasModels (Name, AppID) VALUES ('tg', 1)").unwrap();
+        assert_eq!(shared.db.leads_to("tg"), None);
+        assert!(ensure_app(&shared, "tg", r"C:\old\tg.exe"));
+        let apps = shared.db.all_apps().unwrap();
+        assert_eq!((apps.len(), apps[0].name.as_str(), apps[0].file.as_str()), (1, "Telegram", r"C:\new\Telegram.exe"));
+        // its own row follows the program, also when only the case differs
+        assert!(ensure_app(&shared, "telegram", r"D:\Telegram.exe"));
+        assert_eq!(shared.db.all_apps().unwrap()[0].file, r"D:\Telegram.exe");
+    }
+
     /// L2: a panicking tick costs that tick only; three in a row publish Error and restart the engine; the next good
     /// tick reports the normal state again.
     #[test]
@@ -795,8 +1032,8 @@ mod tests {
                 if n >= 7 {
                     stop.store(true, Ordering::SeqCst);
                 }
-                let fg = Observed { process: "testapp".into(), exe_path: r"C:\nowhere\testapp.exe".into(), trackable: true };
-                Observation { now: t, foreground: Some(fg), idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, presence_absent: false }
+                let fg = Observed { process: "testapp".into(), exe_path: r"C:\nowhere\testapp.exe".into(), trackable: true, title: None };
+                Observation { now: t, foreground: Some(fg), idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, fullscreen: false, presence_absent: false }
             });
         });
         assert_eq!(n, 7, "the loop kept ticking after the panics");
@@ -867,17 +1104,18 @@ mod tests {
             Message::text(format!(r#"{{"Url":"https://github.com/x","Title":"X","Icon":"","Duration":{secs},"ActiveTime":{}}}"#, ts(start)))
         };
         let day0 = now().date();
+        shared.hold_pages();
 
         let mut ws1 = connect();
         let mut ws2: Option<Ws> = None;
         let (mut got1, mut got2) = (Vec::<String>::new(), Vec::<String>::new());
         let stop = AtomicBool::new(false);
-        let (mut n, mut t2, mut t3) = (0, now(), now());
+        let (mut n, mut t2, mut t3, mut paused_from) = (0, now(), now(), now());
         // Assertions inside the loop would be swallowed by its catch_unwind: collect, assert afterwards.
         run_loop(&shared, &stop, Duration::from_millis(5), |sh, t, _, sleep_watch| {
             n += 1;
-            let fg = Some(Observed { process: "testapp".into(), exe_path: r"C:\nowhere\testapp.exe".into(), trackable: true });
-            let mut o = Observation { now: t, foreground: fg, idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused: false, presence_absent: false };
+            let fg = Some(Observed { process: "testapp".into(), exe_path: r"C:\nowhere\testapp.exe".into(), trackable: true, title: None });
+            let mut o = Observation { now: t, foreground: fg, idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused: false, fullscreen: false, presence_absent: false };
             match n {
                 1 => {}
                 // no input for 400 s -> away since t2 - 400 s -> "sleep"
@@ -902,22 +1140,27 @@ mod tests {
                     ws1.send(record(t3, 1)).unwrap();
                     std::thread::sleep(Duration::from_millis(200));
                     sh.set_paused(true);
-                    o.now = now();
+                    paused_from = now();
+                    o.now = paused_from;
                     o.paused = true;
                 }
-                // a browser connecting during the pause starts asleep; resume -> "wake"
+                // a browser connecting during the pause starts asleep
                 5 => {
                     got1.push(read(&mut ws1));
                     let mut w = connect();
                     got2.push(read(&mut w));
-                    // started during the pause: dropped
-                    w.send(record(now(), 30)).unwrap();
+                    std::thread::sleep(Duration::from_millis(2100));
+                    // read during the pause: dropped
+                    w.send(record(paused_from, 2)).unwrap();
                     std::thread::sleep(Duration::from_millis(200));
                     ws2 = Some(w);
                     sh.set_paused(false);
+                    o.paused = true;
                 }
+                // resume -> "wake"
+                6 => {}
                 // lock -> "sleep"
-                6 => {
+                7 => {
                     got1.push(read(&mut ws1));
                     got2.push(read(ws2.as_mut().unwrap()));
                     o.locked = true;
@@ -931,7 +1174,7 @@ mod tests {
             }
             o
         });
-        assert_eq!(n, 7);
+        assert_eq!(n, 8);
         assert_eq!(got1, ["sleep", "wake", "sleep", "wake", "sleep"]);
         assert_eq!(got2, ["sleep", "wake", "sleep"]);
         std::thread::sleep(Duration::from_millis(300));

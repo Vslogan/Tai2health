@@ -4,6 +4,7 @@
 // Δ badge: green up / red down with a tinted background ("semantic", honours deltaInverse); deltaMode "neutral" keeps
 // it muted grey (no judgement).
 import { computed } from "vue";
+import { t } from "../../i18n";
 import Icon from "../Icon.vue";
 import Skeleton from "./Skeleton.vue";
 import type { Tone } from "./types";
@@ -36,7 +37,6 @@ const props = withDefaults(
   {
     delta: undefined,
     deltaInverse: false,
-    deltaLabel: "较上期",
     deltaMode: "semantic",
     variant: "card",
     size: "md",
@@ -59,17 +59,16 @@ const dText = computed(() => {
   const d = props.delta;
   if (d === null) return "—";
   if (d === undefined) return "";
-  if (d === 0) return "持平";
+  if (d === 0) return t("ui.delta.same");
   const a = Math.abs(d);
   return (d > 0 ? "+" : "−") + (a >= 1000 ? Math.round(a / 100) / 10 + "k" : a) + "%";
 });
-const dTitle = computed(() =>
-  props.delta === null
-    ? "上期无数据"
-    : props.delta === 0
-      ? `${props.deltaLabel}持平`
-      : `${props.deltaLabel} ${props.delta! > 0 ? "+" : "−"}${Math.abs(props.delta ?? 0)}%`,
-);
+const dTitle = computed(() => {
+  const d = props.delta;
+  if (d === null) return t("ui.delta.none");
+  const label = props.deltaLabel ?? t("ui.delta.label");
+  return d === 0 ? t("ui.delta.sameTip", { label }) : t("ui.delta.tip", { label, v: `${d! > 0 ? "+" : "−"}${Math.abs(d ?? 0)}%` });
+});
 </script>
 
 <template>

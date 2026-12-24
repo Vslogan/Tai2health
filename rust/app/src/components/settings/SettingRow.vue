@@ -2,7 +2,8 @@
 // Grouped settings row (12-dense-varied §3: 12px label, 11px description, min-height 36): [outline icon square] label / description ……… [control] [›]
 // The separator is inset to start at the label. `stack` puts the default slot under the row,
 // full width (lists, editors). `clickable` turns the row into a button with a chevron (or ↗ for `external`).
-// `keywords` extend the search text (label + description are always searchable).
+// `keywords` extend the search text (label + description are always searchable). The `icon` slot replaces the icon square
+// (22px, e.g. an app icon).
 import { computed, inject, onBeforeUnmount, watchEffect } from "vue";
 import Icon from "../Icon.vue";
 import IconTile from "./IconTile.vue";
@@ -16,6 +17,8 @@ const props = withDefaults(
     icon?: string;
     tone?: TileTone;
     stack?: boolean;
+    /** Top-align label and control instead of vertical centering. */
+    alignTop?: boolean;
     disabled?: boolean;
     clickable?: boolean;
     external?: boolean;
@@ -24,7 +27,7 @@ const props = withDefaults(
     /** Value text shown right-aligned before the chevron (iOS "detail" style). */
     detail?: string;
   }>(),
-  { stack: false, disabled: false, clickable: false, external: false, danger: false },
+  { stack: false, alignTop: false, disabled: false, clickable: false, external: false, danger: false },
 );
 const emit = defineEmits<{ click: [e: MouseEvent] }>();
 
@@ -53,14 +56,14 @@ function onKey(e: KeyboardEvent) {
   <div
     v-show="shown"
     class="gr"
-    :class="{ 'has-icon': !!icon, stack, disabled, clickable, danger, hit }"
+    :class="{ 'has-icon': !!icon || !!$slots.icon, stack, alignTop, disabled, clickable, danger, hit }"
     :role="clickable ? 'button' : undefined"
     :tabindex="clickable && !disabled ? 0 : undefined"
     @click="onClick"
     @keydown.enter.self="onKey"
   >
     <div class="main">
-      <IconTile v-if="icon" :icon="icon" :tone="tone" class="ic" />
+      <slot name="icon"><IconTile v-if="icon" :icon="icon" :tone="tone" class="ic" /></slot>
       <div class="lbl">
         <div class="l">
           <slot name="label">{{ label }}</slot>
@@ -108,6 +111,10 @@ function onKey(e: KeyboardEvent) {
   min-height: var(--group-row-h, 36px);
   padding: 6px 0;
   min-width: 0;
+}
+.gr.alignTop .main,
+.gr.alignTop .ctl {
+  align-items: flex-start;
 }
 .lbl {
   flex: 1;

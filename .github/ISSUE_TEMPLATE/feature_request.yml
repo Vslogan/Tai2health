@@ -1,0 +1,17 @@
+name: Feature request / 功能建议
+description: Something you would like Tai to do / 希望 Tai 能做到的事
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to find out or do? / 你想知道什么、想做什么？
+      description: The situation helps more than a finished design. / 说清楚使用场景比给出具体设计更有用。
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea / 你的想法
+      description: How it could look, other programs that do it. / 可以是什么样子，有没有别的软件做到了。
+    validations:
+      required: false

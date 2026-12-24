@@ -21,11 +21,14 @@
 // (back chip); an icon opens the app / site page for the block's days; right-click = app / site menu.
 // No plates, no thick left edges, no opacity-as-time (§9.3.1, §9.3.3).
 import { computed, onBeforeUnmount, ref, watch, watchEffect } from "vue";
-import { api, type App, type HourTops, type HourTopsBucket, type TopCell, type WebSite } from "../../lib/api";
+import { t as tx, tn } from "../../i18n";
+import { dateRange, dateText } from "../../i18n/fmt";
+import { api, dataGen, type App, type HourTops, type HourTopsBucket, type TopCell, type WebSite } from "../../lib/api";
 import { displayName } from "../../lib/actions";
 import { state } from "../../lib/store";
-import { accentText, cssColor, hideTip, mixColor, showTip, tip, tipRow, tipSub, tipTitle, tokens } from "../../lib/charts";
+import { accentText, cssColor, hideTip, mixColor, showTip, textPx as textW, tip, tipRow, tipSub, tipTitle, tokens } from "../../lib/charts";
 import { isMono, itemColor } from "../../lib/iconColor";
+import { corner } from "../../lib/corners";
 import { addDays, bucketsOf, parseYmd, rangeShort, spanDays, weekStart, ymd, type Unit } from "../../lib/time";
 import AppIcon from "../AppIcon.vue";
 import { Skeleton } from "../ui";
@@ -86,25 +89,26 @@ const customSE = computed(() => {
   if (props.r.mode === "range") return { s: props.r.start, e: props.r.end };
   return null;
 });
-interface View { s: string; e: string; bucket: HourTopsBucket; label: string }
+/** `label`: its name on the back chip */
+interface View { s: string; e: string; bucket: HourTopsBucket; label: () => string }
 function viewFor(k: RKey): View {
   const ref = parseYmd(props.r.refDay);
   if (k === "week") {
     const ws = weekStart(ref);
-    return { s: ymd(ws), e: ymd(addDays(ws, 6)), bucket: "day", label: "这周" };
+    return { s: ymd(ws), e: ymd(addDays(ws, 6)), bucket: "day", label: () => tx("ov.heat.back.week") };
   }
-  if (k === "month") return { s: ymd(new Date(ref.getFullYear(), ref.getMonth(), 1)), e: ymd(new Date(ref.getFullYear(), ref.getMonth() + 1, 0)), bucket: "week", label: `${ref.getMonth() + 1} 月` };
-  if (k === "year") return { s: `${ref.getFullYear()}-01-01`, e: `${ref.getFullYear()}-12-31`, bucket: "month", label: `${ref.getFullYear()} 年` };
+  if (k === "month") return { s: ymd(new Date(ref.getFullYear(), ref.getMonth(), 1)), e: ymd(new Date(ref.getFullYear(), ref.getMonth() + 1, 0)), bucket: "week", label: () => dateText("date.mSp", ref) };
+  if (k === "year") return { s: `${ref.getFullYear()}-01-01`, e: `${ref.getFullYear()}-12-31`, bucket: "month", label: () => dateText("date.ySp", ref) };
   const c = customSE.value ?? { s: ymd(addDays(ref, -6)), e: props.r.refDay };
   const n = spanDays({ start: parseYmd(c.s), end: parseYmd(c.e) });
-  return { ...c, bucket: n <= 14 ? "day" : n <= 120 ? "week" : n <= 731 ? "month" : "quarter", label: rangeShort({ start: parseYmd(c.s), end: parseYmd(c.e) }) };
+  return { ...c, bucket: n <= 14 ? "day" : n <= 120 ? "week" : n <= 731 ? "month" : "quarter", label: () => rangeShort({ start: parseYmd(c.s), end: parseYmd(c.e) }) };
 }
 /** drill stack (week / month / quarter row → its days / weeks / months); reset when the base view changes */
 const drill = ref<View[]>([]);
 const base = computed(() => viewFor(rkey.value));
 watch(() => `${base.value.s}|${base.value.e}|${base.value.bucket}`, () => (drill.value = []));
 const view = computed(() => drill.value[drill.value.length - 1] ?? base.value);
-const backLabel = computed(() => (drill.value.length ? (drill.value.length > 1 ? drill.value[drill.value.length - 2].label : base.value.label) : ""));
+const backLabel = computed(() => (drill.value.length ? (drill.value[drill.value.length - 2] ?? base.value).label() : ""));
 
 function pickRange(v: string) {
   saved.value = { ...saved.value, range: v as RKey };
@@ -156,6 +160,10 @@ async function load() {
 }
 watch(() => [view.value.s, view.value.e, view.value.bucket, kind.value, props.r.today], load, { immediate: true });
 watch(() => props.tick, () => view.value.e >= props.r.today && load());
+watch(dataGen, () => {
+  cache.clear();
+  void load();
+});
 
 /** web data in the view (网站 is offered only then): one cheap summary call per view */
 const hasWeb = ref(true);
@@ -174,9 +182,9 @@ watch(
   { immediate: true },
 );
 const modeOpts = computed(() => [
-  { v: "time" as HMode, l: "时长" },
-  { v: "app" as HMode, l: "应用" },
-  ...(props.webEnabled && (hasWeb.value || mode.value === "site") ? [{ v: "site" as HMode, l: "网站" }] : []),
+  { v: "time" as HMode, l: tx("common.duration") },
+  { v: "app" as HMode, l: tx("common.apps") },
+  ...(props.webEnabled && (hasWeb.value || mode.value === "site") ? [{ v: "site" as HMode, l: tx("common.sites") }] : []),
 ]);
 
 // ------------------------------------------------------------------ rows (past from the backend + future buckets)
@@ -197,21 +205,21 @@ const rows = computed<HeatRow[]>(() => {
 });
 const isDayRows = computed(() => view.value.bucket === "day");
 const crossYear = computed(() => view.value.s.slice(0, 4) !== view.value.e.slice(0, 4));
-const WD = ["日", "一", "二", "三", "四", "五", "六"];
-const mdOf = (x: string) => `${Number(x.slice(5, 7))}/${Number(x.slice(8, 10))}`;
-function rowLabel(x: HeatRow): string {
-  const b = view.value.bucket;
-  if (b === "day") return `${mdOf(x.from)} ${WD[parseYmd(x.from).getDay()]}`;
-  if (b === "week") return x.from.slice(5, 7) === x.to.slice(5, 7) ? `${mdOf(x.from)}–${Number(x.to.slice(8, 10))}` : `${mdOf(x.from)}–${mdOf(x.to)}`;
-  if (b === "month") return crossYear.value ? `${x.key.slice(0, 4)}/${Number(x.key.slice(5, 7))}` : `${Number(x.key.slice(5, 7))}月`;
+function rowLabel(x: HeatRow, b = view.value.bucket): string {
+  if (b === "day") return dateText("date.rowDay", x.from);
+  if (b === "week") return dateRange(x.from, x.to, "tiny");
+  if (b === "month") return dateText(crossYear.value ? "date.ymNum" : "date.m", x.key);
   return `${x.key.slice(0, 4)} Q${Math.floor((Number(x.key.slice(5, 7)) - 1) / 3) + 1}`;
 }
-function rowTitle(x: HeatRow): string {
-  const b = view.value.bucket;
-  if (b === "day") return `${mdOf(x.from)} 周${WD[parseYmd(x.from).getDay()]}`;
-  return x.from === x.to ? mdOf(x.from) : `${mdOf(x.from)}–${mdOf(x.to)}`;
+function rowTitle(x: HeatRow, b = view.value.bucket): string {
+  if (b === "day") return dateText("date.mdNumW", x.from);
+  return x.from === x.to ? dateText("date.mdNum", x.from) : dateRange(x.from, x.to, "days");
 }
-const labelW = computed(() => ({ day: 40, week: 58, month: crossYear.value ? 40 : 28, quarter: 48 })[view.value.bucket]);
+const labelW = computed(() => {
+  const usual = { day: 40, week: 58, month: crossYear.value ? 40 : 28, quarter: 48 }[view.value.bucket];
+  const w = Math.ceil(Math.max(0, ...rows.value.map((x) => textW(rowLabel(x), "600 10px"))));
+  return w > usual + 3 ? w : usual;
+});
 /** a row's capped total (each hour ≤ 1 h per day) */
 const cellCap = (c: TopCell | null, days: number) => (c ? Math.min(3600 * days, c.total) : 0);
 const rowTotal = (x: HeatRow) => x.hours.reduce((s, c) => s + cellCap(c, x.days), 0);
@@ -274,7 +282,7 @@ const futText = computed(() => {
   if (!f.length) return "";
   const a = f[0].from;
   const b = f[f.length - 1].to;
-  return `${a === b ? mdOf(a) : `${mdOf(a)} – ${mdOf(b)}`} 还没到`;
+  return tx("cat.dash.futDate", { date: a === b ? dateText("date.mdNum", a) : dateRange(a, b, "spaced") });
 });
 const geo = computed(() => {
   const GAP = GAP_V.value;
@@ -309,13 +317,6 @@ const fillOf = (color: string, step: number) => `color-mix(in oklab, ${color} ${
  *  hairlined — so touching cells of one item read as one block, never as separate rounded cells */
 interface Piece { key: string; region: number; x: number; y: number; w: number; h: number; bg: string; br: string; bw: string; bc?: string }
 interface Mark { key: string; region: number; id: number; x: number; y: number; size: number; name: string; total: string; nameColor: string; totColor: string; lw: number }
-let ctx: CanvasRenderingContext2D | null = null;
-function textW(t: string, font: string): number {
-  ctx ??= document.createElement("canvas").getContext("2d");
-  if (!ctx) return t.length * 7;
-  ctx.font = `${font} ${getComputedStyle(document.body).fontFamily}`;
-  return ctx.measureText(t).width;
-}
 const draw = computed(() => {
   const g = geo.value;
   const m = model.value;
@@ -355,7 +356,7 @@ const draw = computed(() => {
       const x1 = g.gridX + (h + 1) * g.cw + (R ? 1.5 : -1);
       const y0 = g.ys[r];
       const y1 = D ? g.ys[r + 1] + 0.5 : g.ys[r] + g.hs[r];
-      const rad = Math.max(0, Math.min(4, g.hs[r] / 2, g.cw / 2 - 1));
+      const rad = Math.max(0, Math.min(corner(4), g.hs[r] / 2, g.cw / 2 - 1));
       const c = (a: boolean, b: boolean) => (!a && !b ? rad : 0);
       pieces.push({
         key: `${r}:${h}`, region: reg, x: x0, y: y0, w: x1 - x0, h: y1 - y0,
@@ -462,7 +463,7 @@ function tipTop(c: TopCell | null, days: number): string {
   return c.top
     .map(([id, s]) => {
       const it = itemOf(id);
-      return tipRow(null, it.name, days > 1 ? `${durShort(s)} · 每天 ${durShort(s / days)}` : durShort(s), { icon: it.icon, kind: kind.value });
+      return tipRow(null, it.name, days > 1 ? tx("ov.heat.tip.perDay", { dur: durShort(s), avg: durShort(s / days) }) : durShort(s), { icon: it.icon, kind: kind.value });
     })
     .join("");
 }
@@ -477,17 +478,17 @@ watchEffect(() => {
   const cell = row.hours[h.h];
   const sum = row.hours.slice(a, b).reduce((s, c) => s + cellCap(c, row.days), 0);
   const n = b - a;
-  const head = tipTitle(`${rowTitle(row)} · ${a}–${b} 点`);
-  const lead = run ? tipSub(`${nameOfId(run.id)} 用得最多`) : "";
-  const body = cell ? tipTop(cell, row.days) : tipSub("没有记录");
-  const foot = sum > 0 ? tipSub(`这 ${n} 个小时一共用了 ${durShort(sum)}${row.days > 1 ? ` · 每天平均 ${durShort(sum / row.days)}` : ""}`) : "";
+  const head = tipTitle(`${rowTitle(row)} · ${tx("clock.hours", { a, b })}`);
+  const lead = run ? tipSub(tx("ov.heat.tip.top", { name: nameOfId(run.id) })) : "";
+  const body = cell ? tipTop(cell, row.days) : tipSub(tx("chart.none"));
+  const foot = sum > 0 ? tipSub([tn("ov.heat.tip.sum", n, { dur: durShort(sum) }), row.days > 1 && tx("ov.heat.tip.avg", { dur: durShort(sum / row.days) })].filter(Boolean).join(" · ")) : "";
   showTip({ clientX: h.x, clientY: h.y }, tip(head, lead, `<div style="height:1px;background:var(--border);margin:4px 0"></div>`, body, foot));
 });
 
 function drillInto(row: HeatRow) {
   const b = view.value.bucket;
   const next: HourTopsBucket = b === "week" ? "day" : b === "month" ? "week" : "month";
-  const label = b === "week" ? rowTitle(row) : b === "month" ? `${Number(row.key.slice(5, 7))} 月` : rowLabel(row);
+  const label = () => (b === "week" ? rowTitle(row, b) : b === "month" ? dateText("date.mSp", row.key) : rowLabel(row, b));
   hideTip();
   hov.value = null;
   drill.value = [...drill.value, { s: row.from, e: row.to, bucket: next, label }];
@@ -553,13 +554,13 @@ const foot = computed(() => {
     const peak = byHour.reduce((b, v, h) => (v > byHour[b] ? h : b), 0);
     if (!(byHour[peak] > 0)) return { foot: "", sub: "" };
     const active = rs.reduce((s, x) => s + x.hours.filter((c) => cellCap(c, x.days) / x.days >= 120).length, 0);
-    return { foot: `最常在 ${peak}–${peak + 1} 点`, sub: `${active} 个${isDayRows.value ? "小时" : "时段"}有记录` };
+    return { foot: tx("ov.heat.peak", { a: peak, b: peak + 1 }), sub: tn(isDayRows.value ? "ov.heat.active.hour" : "ov.heat.active.slot", active) };
   }
   const m = model.value;
   const top = m.counts[0];
   if (!top) return { foot: "", sub: "" };
-  const unit = isDayRows.value ? "个小时" : "个时段";
-  return { foot: `${top.n} ${unit}都是 ${nameOfId(top.id)} 用得最多`, sub: `一共 ${m.recorded} ${unit}有记录` };
+  const day = isDayRows.value;
+  return { foot: tn(day ? "ov.heat.top.hour" : "ov.heat.top.slot", top.n, { name: nameOfId(top.id) }), sub: tn(day ? "ov.heat.all.hour" : "ov.heat.all.slot", m.recorded) };
 });
 const empty = computed(() => !!data.value && !rows.value.some((x) => x.hours.some(Boolean)));
 
@@ -570,8 +571,8 @@ const heat = computed(() => {
   const today = props.r.today;
   return {
     days: rs.map((x) => x.from),
-    titles: rs.map(rowTitle),
-    labels: isDayRows.value ? undefined : rs.map(rowLabel),
+    titles: rs.map((x) => rowTitle(x)),
+    labels: isDayRows.value ? undefined : rs.map((x) => rowLabel(x)),
     values: rs.map((x) => (x.future ? null : Array.from({ length: 24 }, (_, h) => Math.min(3600, cellCap(x.hours[h], x.days) / x.days)))),
     mark: rs.findIndex((x) => x.from <= (isDayRows.value ? props.r.anchor : today) && (isDayRows.value ? props.r.anchor : today) <= x.to),
   };
@@ -590,15 +591,9 @@ function onHeatPick(p: { row: number; day: string; hour: number; x: number; y: n
 // ------------------------------------------------------------------ header words
 const cardW = computed(() => W.value + 24);
 const folded = computed(() => cardW.value > 0 && cardW.value < 480);
-const rangeOpts = [
-  { v: "week", l: "周" },
-  { v: "month", l: "月" },
-  { v: "year", l: "年" },
-];
+const rangeOpts = computed(() => (["week", "month", "year"] as const).map((v) => ({ v, l: tx(`period.unit.${v}`) })));
 const desc = computed(() => {
-  if (mode.value !== "time") return `每格 = 那个小时用得最多的${kind.value === "site" ? "网站" : "应用"}`;
-  const rowsWord = { day: "每天", week: "每周", month: "每月", quarter: "每季" }[view.value.bucket];
-  return `${rowsWord} × 24 小时${isDayRows.value ? " · 行尾 = 当天合计" : " · 颜色 = 每天平均"}`;
+  return tx(`ov.heat.desc.${mode.value === "time" ? view.value.bucket : kind.value}`);
 });
 const totText = (x: HeatRow) => {
   if (x.future) return "";
@@ -610,9 +605,9 @@ const markRow = computed(() => heat.value.mark);
 </script>
 
 <template>
-  <BCard title="时段热力" :description="dense ? '' : desc" :foot="foot.foot" :foot-sub="foot.sub">
+  <BCard :title="tx('ov.heat.title')" :description="dense ? '' : desc" :foot="foot.foot" :foot-sub="foot.sub">
     <template #right>
-      <div class="seg" role="radiogroup" aria-label="格子显示">
+      <div class="seg" role="radiogroup" :aria-label="tx('ov.heat.show')">
         <button v-for="o in modeOpts" :key="o.v" type="button" role="radio" :aria-checked="mode === o.v" :class="{ on: mode === o.v }" @click="setMode(o.v)">{{ o.l }}</button>
       </div>
       <CardRange :options="rangeOpts" :value="rkey" :custom="customSE" :folded="folded" @pick="pickRange" @custom="pickCustom" />
@@ -632,7 +627,7 @@ const markRow = computed(() => heat.value.mark);
           :values="heat.values"
           :highlight="markRow >= 0 ? markRow : null"
           :tip-of="heatTip"
-          :value-label="isDayRows ? '时长' : '每天平均'"
+          :value-label="tx(isDayRows ? 'common.duration' : 'ov.heat.perDay')"
           :max-aspect="heat.days.length <= 5 ? 3.2 : 1.9"
           @pick="onHeatPick"
         />
@@ -683,7 +678,7 @@ const markRow = computed(() => heat.value.mark);
             </span>
           </div>
         </div>
-        <div v-if="empty" class="none">这段时间没有记录</div>
+        <div v-if="empty" class="none">{{ tx("common.noRecords") }}</div>
       </template>
     </div>
   </BCard>

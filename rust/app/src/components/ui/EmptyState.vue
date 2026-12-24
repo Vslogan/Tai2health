@@ -1,9 +1,9 @@
 <script setup lang="ts">
+import { t } from "../../i18n";
 import Icon from "../Icon.vue";
 
 withDefaults(defineProps<{ icon?: string; title?: string; description?: string; size?: "sm" | "md" }>(), {
   icon: "inbox",
-  title: "暂无数据",
   size: "md",
 });
 </script>
@@ -12,11 +12,11 @@ withDefaults(defineProps<{ icon?: string; title?: string; description?: string; 
   <div class="ui-empty" :class="`s-${size}`">
     <template v-if="size === 'sm'">
       <Icon :name="icon" :size="14" />
-      <span class="t">{{ title }}</span>
+      <span class="t">{{ title ?? t('common.noData') }}</span>
     </template>
     <template v-else>
       <span class="ic"><Icon :name="icon" :size="18" /></span>
-      <div class="t">{{ title }}</div>
+      <div class="t">{{ title ?? t('common.noData') }}</div>
       <div v-if="$slots.default || description" class="d"><slot>{{ description }}</slot></div>
     </template>
     <div v-if="$slots.action" class="a"><slot name="action" /></div>

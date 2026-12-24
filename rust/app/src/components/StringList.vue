@@ -7,10 +7,12 @@
 import { computed, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { t, tn } from "../i18n";
+import T from "../i18n/T";
 import { fail, toast } from "../lib/store";
 import { Button, IconButton, Input } from "./ui";
 import Icon from "./Icon.vue";
-import { RULE_COLORS, ruleKind } from "./settings/rules";
+import { RULE_COLORS, ruleKind, urlEntry, urlRuleKind } from "./settings/rules";
 
 const props = withDefaults(
   defineProps<{
@@ -22,10 +24,12 @@ const props = withDefaults(
     fileName?: string;
     /** Flag entries that contain regex metacharacters with a「正则」badge. */
     regex?: boolean;
+    /** A list of websites: a pasted address becomes its domain. */
+    urls?: boolean;
     emptyText?: string;
     maxHeight?: number;
   }>(),
-  { io: false, fileName: "list.json", regex: true, emptyText: "空", maxHeight: 132 },
+  { io: false, fileName: "list.json", regex: true, maxHeight: 132 },
 );
 const list = defineModel<string[]>({ required: true });
 const emit = defineEmits<{ changed: [] }>();
@@ -35,7 +39,7 @@ const filter = ref("");
 const inputRef = ref<InstanceType<typeof Input>>();
 
 function kind(v: string) {
-  return ruleKind(v, props.regex);
+  return props.urls ? urlRuleKind(v) : ruleKind(v, props.regex);
 }
 const items = computed(() => list.value.map((v, i) => ({ v, i, k: kind(v) })));
 const showFilter = computed(() => list.value.length >= 16);
@@ -58,9 +62,9 @@ const comp = computed(() => {
   if (!n || !props.regex || (!counts.value.rx && !counts.value.bad)) return [];
   return (
     [
-      { k: "plain", v: counts.value.plain, c: RULE_COLORS.plain, l: "普通" },
-      { k: "regex", v: counts.value.rx, c: RULE_COLORS.regex, l: "正则" },
-      { k: "bad", v: counts.value.bad, c: RULE_COLORS.bad, l: "无效" },
+      { k: "plain", v: counts.value.plain, c: RULE_COLORS.plain, l: t("rule.plain") },
+      { k: "regex", v: counts.value.rx, c: RULE_COLORS.regex, l: t("rule.regex") },
+      { k: "bad", v: counts.value.bad, c: RULE_COLORS.bad, l: t("rule.bad") },
     ] as const
   )
     .filter((x) => x.v > 0)
@@ -70,24 +74,30 @@ const comp = computed(() => {
 function add() {
   const parts = draft.value
     .split(/[\r\n]+/)
-    .map((s) => s.trim())
+    .map((s) => (props.urls ? urlEntry(s.trim()) : s.trim()))
     .filter(Boolean);
   if (!parts.length) return;
   const fresh = [...new Set(parts)].filter((p) => !list.value.includes(p));
   if (!fresh.length) {
-    toast("已存在", "error");
+    toast(t("ui.list.has"), "error");
     return;
   }
   list.value = [...list.value, ...fresh];
   draft.value = "";
   emit("changed");
 }
+/** Take over what is typed but not added yet (before the owner saves the list). */
+function flush() {
+  if (draft.value.split(/[\r\n]+/).every((s) => !s.trim() || list.value.includes(s.trim()))) draft.value = "";
+  else add();
+}
+defineExpose({ flush });
 function remove(i: number) {
   list.value = list.value.filter((_, j) => j !== i);
   emit("changed");
 }
 function edit(i: number) {
-  if (draft.value.trim()) return toast("请先添加或清空输入框中的内容", "error");
+  if (draft.value.trim()) return toast(t("ui.list.boxFull"), "error");
   draft.value = list.value[i];
   remove(i);
   inputRef.value?.focus();
@@ -102,12 +112,12 @@ async function importJson() {
     if (typeof path !== "string") return;
     const text = await readFile(path);
     const arr = JSON.parse(text.replace(/^﻿/, ""));
-    if (!Array.isArray(arr) || arr.some((x) => typeof x !== "string")) throw new Error("文件格式不正确，应为字符串数组");
+    if (!Array.isArray(arr) || arr.some((x) => typeof x !== "string")) throw new Error(t("ui.list.badFile"));
     const merged = [...new Set([...list.value, ...arr.map((s: string) => s.trim()).filter(Boolean)])];
     const added = merged.length - list.value.length;
     list.value = merged;
     emit("changed");
-    toast(added ? `已导入 ${added} 项` : "没有新的条目");
+    toast(added ? tn("ui.list.imported", added) : t("ui.list.nothingNew"));
   } catch (e) {
     fail(e);
   }
@@ -117,7 +127,7 @@ async function exportJson() {
     const path = await save({ filters: [{ name: "JSON", extensions: ["json"] }], defaultPath: props.fileName });
     if (!path) return;
     await writeFile(path, JSON.stringify(list.value, null, 2));
-    toast(`已导出 ${list.value.length} 项`);
+    toast(tn("ui.list.exported", list.value.length));
   } catch (e) {
     fail(e);
   }
@@ -128,14 +138,14 @@ async function exportJson() {
   <div class="sl">
     <div class="add">
       <Input ref="inputRef" v-model="draft" class="inp" size="sm" icon="plus" :placeholder="placeholder" @enter="add" @escape="draft = ''" />
-      <Button size="sm" variant="outline" :disabled="!draft.trim()" @click="add">添加</Button>
+      <Button size="sm" variant="outline" :disabled="!draft.trim()" @click="add">{{ t('common.add') }}</Button>
       <template v-if="io">
-        <IconButton icon="upload" size="sm" variant="outline" title="从 JSON 导入" @click="importJson" />
-        <IconButton icon="download" size="sm" variant="outline" title="导出为 JSON" :disabled="!list.length" @click="exportJson" />
+        <IconButton icon="upload" size="sm" variant="outline" :title="t('ui.list.import')" @click="importJson" />
+        <IconButton icon="download" size="sm" variant="outline" :title="t('ui.list.export')" :disabled="!list.length" @click="exportJson" />
       </template>
       <span class="meta tnum">
-        <b>{{ list.length }}</b> 项<template v-if="counts.rx"> · <span class="m-rx"><i class="kd" :style="{ background: RULE_COLORS.regex }" />{{ counts.rx }} 正则</span></template
-        ><template v-if="counts.bad"> · <span class="m-bad">{{ counts.bad }} 无效</span></template>
+        <T k="ui.list.count" :n="list.length" /><template v-if="counts.rx"> · <span class="m-rx"><i class="kd" :style="{ background: RULE_COLORS.regex }" />{{ tn('ui.list.nRegex', counts.rx) }}</span></template
+        ><template v-if="counts.bad"> · <span class="m-bad">{{ t('ui.list.nBad', { n: counts.bad }) }}</span></template>
       </span>
     </div>
     <div v-if="comp.length" class="comp" :title="comp.map((c) => `${c.l} ${c.v}`).join(' · ')">
@@ -143,7 +153,7 @@ async function exportJson() {
     </div>
     <div v-if="hint" class="hint">{{ hint }}</div>
     <div v-if="showFilter" class="flt">
-      <Input v-model="filter" size="sm" icon="search" placeholder="筛选条目" class="flt-in" @escape="filter = ''" />
+      <Input v-model="filter" size="sm" icon="search" :placeholder="t('ui.list.filter')" class="flt-in" @escape="filter = ''" />
       <span v-if="filter.trim()" class="flt-n tnum">{{ shown.length }} / {{ list.length }}</span>
     </div>
     <div class="box" :style="{ maxHeight: maxHeight + 'px' }">
@@ -152,16 +162,16 @@ async function exportJson() {
         :key="it.v"
         class="chip"
         :class="{ bad: it.k === 'bad' }"
-        :title="it.k === 'bad' ? `${it.v}\n正则表达式可能无效 · 双击编辑` : `${it.v}\n双击编辑`"
+        :title="`${it.v}\n${t(it.k === 'bad' ? 'ui.list.badTip' : 'ui.list.editTip')}`"
         @dblclick="edit(it.i)"
       >
         <span class="tx">{{ it.v }}</span>
-        <span v-if="it.k === 'regex'" class="rx"><i class="kd" :style="{ background: RULE_COLORS.regex }" />正则</span>
-        <span v-else-if="it.k === 'bad'" class="rx bad">无效</span>
-        <button type="button" class="x" title="移除" @click.stop="remove(it.i)"><Icon name="close" :size="9" :stroke="2.4" /></button>
+        <span v-if="it.k === 'regex'" class="rx"><i class="kd" :style="{ background: RULE_COLORS.regex }" />{{ t('rule.regex') }}</span>
+        <span v-else-if="it.k === 'bad'" class="rx bad">{{ t('rule.bad') }}</span>
+        <button type="button" class="x" :title="t('common.remove')" @click.stop="remove(it.i)"><Icon name="close" :size="9" :stroke="2.4" /></button>
       </span>
-      <span v-if="!list.length" class="empty">{{ emptyText }}</span>
-      <span v-else-if="!shown.length" class="empty">没有匹配的条目</span>
+      <span v-if="!list.length" class="empty">{{ emptyText ?? t('ui.list.empty') }}</span>
+      <span v-else-if="!shown.length" class="empty">{{ t('ui.list.noMatch') }}</span>
     </div>
   </div>
 </template>
@@ -189,7 +199,7 @@ async function exportJson() {
   color: var(--muted-foreground);
   white-space: nowrap;
 }
-.meta b {
+.meta :deep(b) {
   font-weight: var(--fw-semibold);
   color: var(--foreground);
 }

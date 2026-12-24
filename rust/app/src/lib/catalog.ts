@@ -9,8 +9,11 @@ import {
   type SiteCatalogRow,
   type WebSite,
 } from "./api";
+import { t as tx, tn, type Key } from "../i18n";
+import { compareNames, dateText } from "../i18n/fmt";
 import { displayName, siteName } from "./actions";
-import { addDays, isLiveRange, parseYmd, previousRange, rangeOf, spanDays, today, weekStart, ymd, type Range, type Sel } from "./time";
+import { nonePrev, periodIn, periodName, periodRef, vsPrev } from "./period";
+import { addDays, dayShort, isLiveRange, parseYmd, previousRange, rangeOf, spanDays, today, weekStart, ymd, type Range, type Sel } from "./time";
 
 // ------------------------------------------------------------------ types
 
@@ -50,6 +53,9 @@ export interface CatalogItem {
   site?: WebSite;
   /** Sites: the most-visited page title (all time). */
   topTitle?: string;
+  /** On the categories pages: what went to websites in app categories or, with `windows`, to the app's windows in other
+   *  categories (already taken off the seconds above). */
+  taken?: { period: number; prev: number; total: number; windows: boolean };
 }
 
 /** Ranges for one catalogue call. Dates are yyyy-MM-dd. */
@@ -245,7 +251,6 @@ const SHORT: Record<string, string> = {
   FlutterPlugins: "Flutter",
   SamsungMagician: "Magician",
   "网易UU远程服务": "UU远程服务",
-  "流迹 FlowTrace": "流迹",
   "Opera GX Internet Browser": "Opera GX",
   "Steam Client WebHelper": "Steam",
   "QQ音乐 听我想听": "QQ音乐",
@@ -257,43 +262,48 @@ const SHORT: Record<string, string> = {
   "Google Gemini": "Gemini",
   "Wukogroup Core": "Wukogroup",
   "Caporia Core": "Caporia",
-  "Signin Ap-northeast-1": "AWS 登录",
   "Telegram My": "my.telegram",
-  "Bilibili T": "B站动态",
   "Google Chrome": "Chrome",
   "Telegram Desktop": "Telegram",
-  "Windows 资源管理器": "资源管理器",
-  "Windows Terminal Host": "终端",
   "Visual Studio Code": "VS Code",
   "Microsoft Edge": "Edge",
   "PyCharm Professional Edition": "PyCharm",
   "OpenVPN Connect": "OpenVPN",
-  WXWork: "企业微信",
-  WeChatAppEx: "微信小程序",
   "Google Mail": "Gmail",
   "The Interactive Disassembler": "IDA",
-  WeChatDataAnalysis: "微信数据分析",
   Smspool: "SMSPool",
   "Caporia Api": "Caporia API",
-  "辅助功能屏幕键盘": "屏幕键盘",
   "Localhost:18767": "localhost:18767",
-  Xiaohongshu: "小红书",
   "Google Aistudio": "AI Studio",
-  Goofish: "闲鱼",
-  "Google Accounts": "Google 账号",
-  Sspai: "少数派",
-  "Weixin Mp": "公众号",
   "Openainotopen Starport": "Starport",
-  BaiduNetdisk: "百度网盘",
-  BaiduNetdiskUnite: "百度网盘",
   "Windows host process (Rundll32)": "Rundll32",
-  "File Picker UI Host": "文件选择器",
   "qemu-system-x86_64": "qemu",
-  "mspaint.exe": "画图",
+};
+/** The ones whose short name depends on the language. */
+const SHORT_KEY: Record<string, Key> = {
+  "流迹 FlowTrace": "short.flowTrace",
+  "Signin Ap-northeast-1": "short.awsSignIn",
+  "Bilibili T": "short.bilibiliPosts",
+  "Windows 资源管理器": "short.explorer",
+  "Windows Terminal Host": "short.terminal",
+  WXWork: "short.weCom",
+  WeChatAppEx: "short.weChatMini",
+  WeChatDataAnalysis: "short.weChatData",
+  "辅助功能屏幕键盘": "short.screenKeyboard",
+  Xiaohongshu: "short.xiaohongshu",
+  Goofish: "short.goofish",
+  "Google Accounts": "short.googleAccount",
+  Sspai: "short.sspai",
+  "Weixin Mp": "short.officialAccounts",
+  BaiduNetdisk: "short.baiduNetdisk",
+  BaiduNetdiskUnite: "short.baiduNetdisk",
+  "File Picker UI Host": "short.filePicker",
+  "mspaint.exe": "short.paint",
 };
 /** Short display name (design 14 / 16 §3.4), the one table for every page: `T3 Code (Beta)` → `T3 Code`; `Telegram Desktop` → `Telegram`; known long names → their common short form. */
 export function shortName(n: string): string {
   if (SHORT[n]) return SHORT[n];
+  if (SHORT_KEY[n]) return tx(SHORT_KEY[n]);
   let s = n.replace(/\s*[(（][^)）]*[)）]\s*$/, "").replace(/\s+Desktop$/i, "");
   if (/^(Google|Microsoft)\s+\S/.test(s)) s = s.replace(/^(Google|Microsoft)\s+/, "");
   return s || n;
@@ -375,8 +385,6 @@ export function naturalDir(key: SortKey): SortDir {
   return key === "name" || key === "cat" ? "asc" : "desc";
 }
 
-const collator = new Intl.Collator("zh-CN");
-
 /** New array, sorted. Ties → last used desc → id. `catName` is needed for the `cat` key. */
 export function sortRows(items: CatalogItem[], sort: SortState, catName: (item: CatalogItem) => string = () => ""): CatalogItem[] {
   const sign = sort.dir === "asc" ? 1 : -1;
@@ -387,8 +395,8 @@ export function sortRows(items: CatalogItem[], sort: SortState, catName: (item: 
     t: num((r) => r.period),
     ever: num((r) => r.total),
     first: str((r) => r.firstDay),
-    name: (a, b) => collator.compare(a.name, b.name),
-    cat: (a, b) => collator.compare(catName(a), catName(b)),
+    name: (a, b) => compareNames(a.name, b.name),
+    cat: (a, b) => compareNames(catName(a), catName(b)),
     cmp: num((r) => r.period - r.prev),
     nd: num((r) => r.days),
   };
@@ -401,47 +409,15 @@ export function clickSort(cur: SortState, key: SortKey): SortState {
   return cur.key === key ? { key, dir: cur.dir === "asc" ? "desc" : "asc" } : { key, dir: naturalDir(key) };
 }
 
-// ------------------------------------------------------------------ wording (§2.2 / §2.4, plain Chinese)
-
-const md = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
+// ------------------------------------------------------------------ wording (§2.2 / §2.4)
 
 /** The period as a short noun: 今天 / 这天 / 本周 / 12/7 那周 / 这个月 / 11 月 / 今年 / 2025 年 / 这段时间.
  *  今天 / 本周 / 这个月 / 今年 only when the period really is the current one. */
-export function periodWord(sel: Sel): string {
-  const r = rangeOf(sel.period, sel.anchor, sel.end);
-  const live = isLiveRange(r);
-  switch (sel.period) {
-    case "day":
-      return live ? "今天" : "这天";
-    case "week":
-      return live ? "本周" : `${md(r.start)} 那周`;
-    case "month":
-      return live ? "这个月" : `${r.start.getMonth() + 1} 月`;
-    case "year":
-      return live ? "今年" : `${r.start.getFullYear()} 年`;
-    case "custom":
-      return "这段时间";
-  }
-}
+export const periodWord = (sel: Sel) => periodName(periodRef(sel, "word"));
 
 /** Quick-scope label (14 §13, owner: "今天用过改为今日"): 今日 / 12/14 / 本周 / 12/7 那周 / 本月 / 11 月 / 今年 /
  *  2025 年 / 这段时间. The count follows it in the scope row. */
-export function scopeLabel(sel: Sel): string {
-  const r = rangeOf(sel.period, sel.anchor, sel.end);
-  const live = isLiveRange(r);
-  switch (sel.period) {
-    case "day":
-      return live ? "今日" : md(r.start);
-    case "week":
-      return live ? "本周" : `${md(r.start)} 那周`;
-    case "month":
-      return live ? "本月" : `${r.start.getMonth() + 1} 月`;
-    case "year":
-      return live ? "今年" : `${r.start.getFullYear()} 年`;
-    case "custom":
-      return "这段时间";
-  }
-}
+export const scopeLabel = (sel: Sel) => periodName(periodRef(sel, "scope"));
 
 /** 最近使用 divider of the table (14 §13): 今天 · 昨天 · 前天 · 本周早些时候 · 上周 · 12 月 (this year's months) ·
  *  2025 年 (older). Consecutive rows sorted by last use fall into contiguous buckets. */
@@ -449,100 +425,31 @@ export function lastUsedBucket(lastUsed: string, now: Date = new Date()): string
   const t = parseYmd(lastUsed);
   const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const dd = Math.round((day0.getTime() - t.getTime()) / 86400000);
-  if (dd <= 0) return "今天";
-  if (dd === 1) return "昨天";
-  if (dd === 2) return "前天";
+  if (dd <= 0) return tx("date.today");
+  if (dd === 1) return tx("date.yesterday");
+  if (dd === 2) return tx("date.dayBefore");
   const ws = weekStart(day0);
-  if (t >= ws) return "本周早些时候";
-  if (t >= addDays(ws, -7)) return "上周";
-  if (t.getFullYear() === now.getFullYear()) return `${t.getMonth() + 1} 月`;
-  return `${t.getFullYear()} 年`;
+  if (t >= ws) return tx("list.earlierThisWeek");
+  if (t >= addDays(ws, -7)) return tx("period.name.lastWeek");
+  return dateText(t.getFullYear() === now.getFullYear() ? "date.mSp" : "date.ySp", t);
 }
 
-/** 排序 menu option for `t`: 这天用得最多 / 本周用得最多 / 11 月用得最多 … */
-export const sortLabelT = (sel: Sel) => `${periodWord(sel)}用得最多`;
-
-export function sortLabel(key: SortKey, sel: Sel): string {
-  switch (key) {
-    case "last":
-      return "最近使用";
-    case "t":
-      return sortLabelT(sel);
-    case "ever":
-      return "一共用得最多";
-    case "first":
-      return "第一次用";
-    case "name":
-      return "名称";
-    case "cat":
-      return "分类";
-    case "cmp":
-      return "比上期";
-    case "nd":
-      return "用过几天";
-  }
-}
+/** 排序 menu option; `t`: 这天用得最多 / 本周用得最多 / 11 月用得最多 … */
+export const sortLabel = (key: SortKey, sel: Sel): string => tx(`list.sort.${key}`, { period: periodIn(periodRef(sel, "word")) });
 /** The 5 options of the 排序 menu, in order. */
 export const SORT_MENU: SortKey[] = ["last", "t", "ever", "first", "name"];
 
 /** Period column header (50 px): 12/14 · 今天 · 本周 · 12/7 周 · 12 月 · 2026 · 这段时间. */
-export function periodHeader(sel: Sel): string {
-  const r = rangeOf(sel.period, sel.anchor, sel.end);
-  const live = isLiveRange(r);
-  switch (sel.period) {
-    case "day":
-      return live ? "今天" : md(r.start);
-    case "week":
-      return live ? "本周" : `${md(r.start)} 周`;
-    case "month":
-      return `${r.start.getMonth() + 1} 月`;
-    case "year":
-      return String(r.start.getFullYear());
-    case "custom":
-      return "这段时间";
-  }
-}
+export const periodHeader = (sel: Sel) => periodName(periodRef(sel, "head"));
 
-/** 比上期 header: 比前一天 / 比昨天这时 / 比上一周 / 比上周这时 / 比 10 月 / 比上月这时 / 比 2025 年 / 比去年这时 / 比前 25 天. */
-export function cmpHeader(sel: Sel): string {
-  const r = rangeOf(sel.period, sel.anchor, sel.end);
-  const live = isLiveRange(r);
-  switch (sel.period) {
-    case "day":
-      return live ? "比昨天这时" : "比前一天";
-    case "week":
-      return live ? "比上周这时" : "比上一周";
-    case "month":
-      return live ? "比上月这时" : `比 ${new Date(r.start.getFullYear(), r.start.getMonth() - 1, 1).getMonth() + 1} 月`;
-    case "year":
-      return live ? "比去年这时" : `比 ${r.start.getFullYear() - 1} 年`;
-    case "custom":
-      return `比前 ${spanDays(r)} 天`;
-  }
-}
-
-/** "previous period had nothing" words for the 比上期 cell (always muted grey). */
-export function prevNoneWord(sel: Sel): string {
-  const r = rangeOf(sel.period, sel.anchor, sel.end);
-  const live = isLiveRange(r);
-  switch (sel.period) {
-    case "day":
-      return live ? "昨天这时没用" : "前一天没用";
-    case "week":
-      return live ? "上周没用" : "上一周没用";
-    case "month":
-      return live ? "上月没用" : `${new Date(r.start.getFullYear(), r.start.getMonth() - 1, 1).getMonth() + 1} 月没用`;
-    case "year":
-      return live ? "去年没用" : `${r.start.getFullYear() - 1} 年没用`;
-    case "custom":
-      return "之前没用";
-  }
-}
+/** 比上期 header: 比前一天 / 比昨天这时 / 比上一周 / 比上周这时 / 比 10 月 / 比上月这时 / 比 2025 年 / 比去年这时 / 比前 25 天.
+ *  One short word where that does not fit the column; the full one (`vsPrev`) is then its hover text. */
+export const cmpHeader = (sel: Sel) => tx("period.vsHead", { vs: vsPrev(sel) });
 
 /** 近 30 天 column header: `近 30 天`, or `11 月每天` for a past month (the 30 bars then end on the month's last day). */
 export function trendHeader(sel: Sel): string {
   const r = rangeOf(sel.period, sel.anchor, sel.end);
-  return sel.period === "month" && !isLiveRange(r) ? `${r.start.getMonth() + 1} 月每天` : "近 30 天";
+  return sel.period === "month" && !isLiveRange(r) ? dateText("date.monthDaily", r.start) : tn("period.lastDays", 30);
 }
 
 /** One short duration style for the page (seconds in): `<1m` · `26m` · `2h 23m` · `2h` · `12h` (>= 10 h: hours only) · `0`. */
@@ -563,12 +470,12 @@ export function cmpCell(item: CatalogItem, sel: Sel, periodStart: string): CmpCe
   const t = item.period / 60;
   const p = item.prev / 60;
   if (t <= 0 && p <= 0) return { text: "—", kind: "empty" };
-  if (t > 0 && item.firstDay >= periodStart) return { text: "新来的", kind: "up" };
-  if (p <= 0) return { text: prevNoneWord(sel), kind: "none" };
-  if (t <= 0) return p >= 1 ? { text: `少 ${durShort(item.prev)}`, kind: "down" } : { text: "—", kind: "empty" };
-  if (Math.abs(t - p) < Math.max(5, 0.15 * p)) return { text: "差不多", kind: "same" };
-  if (t >= 2 * p && p >= 10) return { text: `${Math.round(t / p)} 倍`, kind: "up" };
-  return t > p ? { text: `多 ${durShort(item.period - item.prev)}`, kind: "up" } : { text: `少 ${durShort(item.prev - item.period)}`, kind: "down" };
+  if (t > 0 && item.firstDay >= periodStart) return { text: tx("list.new"), kind: "up" };
+  if (p <= 0) return { text: nonePrev(sel, "list"), kind: "none" };
+  if (t <= 0) return p >= 1 ? { text: tx("cmp.cell.less", { dur: durShort(item.prev) }), kind: "down" } : { text: "—", kind: "empty" };
+  if (Math.abs(t - p) < Math.max(5, 0.15 * p)) return { text: tx("cmp.cell.same"), kind: "same" };
+  if (t >= 2 * p && p >= 10) return { text: tx("cmp.cell.times", { n: Math.round(t / p) }), kind: "up" };
+  return t > p ? { text: tx("cmp.cell.more", { dur: durShort(item.period - item.prev) }), kind: "up" } : { text: tx("cmp.cell.less", { dur: durShort(item.prev - item.period) }), kind: "down" };
 }
 
 /** "yyyy-MM-dd HH:mm" → Date (local). */
@@ -589,21 +496,17 @@ export function lastUsedText(lastUsed: string, now: Date = new Date()): { text: 
   const tDay = new Date(t.getFullYear(), t.getMonth(), t.getDate());
   const dd = Math.round((day0.getTime() - tDay.getTime()) / 86400000);
   const recent = dd <= 1;
-  if (mins < 2) return { text: "刚刚", recent };
-  if (mins < 60) return { text: `${Math.floor(mins)} 分钟前`, recent };
-  if (dd <= 0) return { text: `${Math.floor(mins / 60)} 小时前`, recent };
-  if (dd === 1) return { text: "昨天", recent };
-  if (dd === 2) return { text: "前天", recent };
-  if (dd < 7) return { text: `${dd} 天前`, recent };
-  if (t.getFullYear() === now.getFullYear()) return { text: md(t), recent };
-  return { text: `${t.getFullYear()}/${md(t)}`, recent };
+  if (mins < 2) return { text: tx("date.justNow"), recent };
+  if (mins < 60) return { text: tx("date.minAgo", { n: Math.floor(mins) }), recent };
+  if (dd <= 0) return { text: tx("date.hAgo", { n: Math.floor(mins / 60) }), recent };
+  if (dd === 1) return { text: tx("date.yesterday"), recent };
+  if (dd === 2) return { text: tx("date.dayBefore"), recent };
+  if (dd < 7) return { text: tn("date.daysAgo", dd), recent };
+  return { text: dayShort(t, now), recent };
 }
 
 /** 第一次用 cell: `5/20` this year, else `2024/5/24`. */
-export function firstDayText(day: string, now: Date = new Date()): string {
-  const d = parseYmd(day);
-  return d.getFullYear() === now.getFullYear() ? md(d) : `${d.getFullYear()}/${md(d)}`;
-}
+export const firstDayText = (day: string, now: Date = new Date()): string => dayShort(day, now);
 
 /** 占比 cell: `20%` · `<1%` · `—` (under 30 s or no period total). */
 export function shareText(sec: number, periodTotal: number): string {

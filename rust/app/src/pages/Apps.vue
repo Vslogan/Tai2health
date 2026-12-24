@@ -9,6 +9,8 @@
 // the page shares `tab` and the ⋯ 显示后台程序 switch between the list and the charts.
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import { t as tx } from "../i18n";
+import { dateRange, dateText } from "../i18n/fmt";
 import { rangeOf, rangeShort, sameSelQuery, selFromQuery, selToQuery, today, weekStart, ymd, type Period, type Sel } from "../lib/time";
 import { loadPrefs, readListState, tabKind, type CatalogTab } from "../lib/catalog";
 import { hideTip } from "../lib/charts";
@@ -54,26 +56,22 @@ watch(
 );
 
 /** Top-bar title (mock wording): `明细 · 12月14日 周一` · `明细 · 今天 12月16日` · `明细 · 本周` · `明细 · 11月` · `明细 · 2025年`. */
-const WEEK = ["一", "二", "三", "四", "五", "六", "日"];
 const title = computed(() => {
   const s = sel.value;
   const a = s.anchor;
   const t = today();
-  const md = (d: Date) => `${d.getMonth() + 1}月${d.getDate()}日`;
-  const thisYear = (d: Date) => d.getFullYear() === t.getFullYear();
+  const thisYear = a.getFullYear() === t.getFullYear();
   switch (s.period) {
     case "day":
-      if (ymd(a) === ymd(t)) return `今天 ${md(a)}`;
-      return `${thisYear(a) ? "" : `${a.getFullYear()}年`}${md(a)} 周${WEEK[(a.getDay() + 6) % 7]}`;
+      return dateText(ymd(a) === ymd(t) ? "date.todayMd" : thisYear ? "date.mdw" : "date.ymdw", a);
     case "week": {
       const r = rangeOf("week", a);
-      if (ymd(r.start) === ymd(weekStart(t))) return "本周";
-      return `${r.start.getMonth() + 1}/${r.start.getDate()}–${r.end.getMonth() + 1}/${r.end.getDate()} 那周`;
+      return ymd(r.start) === ymd(weekStart(t)) ? tx("period.name.thisWeek") : tx("period.weekRange", { range: dateRange(r.start, r.end, "days") });
     }
     case "month":
-      return thisYear(a) ? `${a.getMonth() + 1}月` : `${a.getFullYear()}年${a.getMonth() + 1}月`;
+      return dateText(thisYear ? "date.m" : "date.ym", a);
     case "year":
-      return `${a.getFullYear()}年`;
+      return dateText("date.y", a);
     case "custom":
       return rangeShort(rangeOf("custom", a, s.end));
   }
@@ -93,13 +91,12 @@ watch([kind, sel], hideTip);
 const ww = useWindowWidth();
 const narrow = computed(() => ww.value < 1200);
 const wide = computed(() => ww.value >= 1800);
-const swarmLabel = computed(() => (kind.value === "site" ? "零碎网站有多少" : "零碎程序有多少"));
 </script>
 
 <template>
   <div class="apps-root">
     <Teleport to="#tb-title" defer>
-      <span class="tb-t" :title="`明细 · ${title}`">明细 · {{ title }}</span>
+      <span class="tb-t" :title="tx('apps.title', { period: title })">{{ tx("apps.title", { period: title }) }}</span>
     </Teleport>
     <Teleport to="#tb-period" defer>
       <PeriodNav v-model:period="period" v-model:anchor="anchor" v-model:end="endD" :periods="PERIODS" hotkeys size="sm" />
@@ -118,13 +115,13 @@ const swarmLabel = computed(() => (kind.value === "site" ? "零碎网站有多�
       </template>
       <template v-else>
         <div class="cell r">
-          <TabbedCard :labels="['一天里几点用', '常一起用的']" :cell="0">
+          <TabbedCard :labels="[tx('apps.ridge.title'), tx('apps.co.title')]" :cell="0">
             <template #a><RidgeCard :kind="kind" :sel="sel" :show-background="showBg" /></template>
             <template #b><CoUseCard :kind="kind" :sel="sel" :show-background="showBg" /></template>
           </TabbedCard>
         </div>
         <div class="cell l">
-          <TabbedCard :labels="['从哪天开始用的', swarmLabel]" :cell="1">
+          <TabbedCard :labels="[tx('apps.life.title'), tx(`apps.swarm.title.${kind}`)]" :cell="1">
             <template #a>
               <LifelineCard :kind="kind" :sel="sel" :show-background="showBg" :list-total="listStats?.total" :list-stale="listStats?.stale" />
             </template>
@@ -191,6 +188,11 @@ const swarmLabel = computed(() => (kind.value === "site" ? "零碎网站有多�
 /* < 1200: the breadcrumb collided with the nav capsule, and PeriodNav already shows the date (14 §1.3) */
 @media (max-width: 1199px) {
   .tb-t {
+    display: none;
+  }
+}
+@media (max-width: 1439px) {
+  html:not(:lang(zh)) .tb-t {
     display: none;
   }
 }

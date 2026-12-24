@@ -1,17 +1,24 @@
 <script setup lang="ts">
-// 从 1.x 导入 (one instance, App.vue). At start-up: no marker + a fresh 2.0 (nothing older than 7 days) + a usable
+// 导入数据, from a 1.x folder or a backup file (one instance, App.vue). At start-up: no marker + a fresh 2.0 (nothing older than 7 days) + a usable
 // 1.x folder (readable, not empty) found → open by itself. Settings › 数据 opens it through lib/legacy.ts and always
-// scans. Whenever 2.0 has any records, the dialog warns that they will be replaced (a backup is made first).
-// Step "pick": the found folders (radio when several), 导入 / 选择文件夹… / 不用了. Step "done" (only when 1.x's
-// autostart still points at the imported folder): offer to turn it off. Every success ends with a page reload so all
-// cached views refetch; the toast survives the reload through sessionStorage.
+// scans. Whenever 2.0 has any records, the user chooses 合并 or 替换; an empty one is simply filled.
+// Step "pick": the found folders and what was chosen by hand (radio when several), 选择文件夹… / 选择备份文件… under them,
+// 合并 / 替换 / 导入 and 不用了 below. Step "done": what a merge added, and when 1.x's autostart still points at the imported
+// folder the offer to turn it off; a replacement without that skips the step. Every success ends with a page reload so
+// all cached views refetch; the toast survives the reload through sessionStorage.
 import { computed, onMounted, ref, watch } from "vue";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, isTauri, type LegacyCandidate } from "../lib/api";
+import { t as tx, tn } from "../i18n";
+import { dateText } from "../i18n/fmt";
+import { api, isTauri, type ImportMode, type LegacyCandidate, type MergeReport } from "../lib/api";
+import { fileSize } from "../lib/backup";
+import { errText } from "../lib/err";
+import { logError } from "../lib/errlog";
 import { legacyDialog } from "../lib/legacy";
 import { fail, toast } from "../lib/store";
+import { dur } from "../lib/time";
 import Icon from "./Icon.vue";
-import { Button, Dialog } from "./ui";
+import { Button, Dialog, Segmented, type SegOption } from "./ui";
 
 const TOAST_KEY = "tai.legacyToast";
 
@@ -25,9 +32,19 @@ const busy = ref(false);
 const checking = ref(false);
 const pickError = ref("");
 const importError = ref("");
-/** 2.0 already has records (the import replaces them; a backup is made first). */
+/** 2.0 already has records. */
 const hasRows = ref(false);
-const autostartMsg = ref<"" | "off" | "denied">("");
+/** Those are of the last week only: a merge takes the old settings too. */
+const fresh = ref(false);
+/** Window titles are recorded here. */
+const hasTitles = ref(false);
+const picked = ref<ImportMode>("merge");
+/** Nothing to merge with: the content is simply taken over. */
+const mode = computed<ImportMode>(() => (hasRows.value ? picked.value : "replace"));
+const modes = computed<SegOption<ImportMode>[]>(() => (["merge", "replace"] as const).map((v) => ({ value: v, label: tx(`legacy.mode.${v}`) })));
+const merged = ref<MergeReport | null>(null);
+const autostart = ref(false);
+const autostartMsg = ref<"" | "off" | "declined" | "failed">("");
 const disabling = ref(false);
 
 const current = computed(() => list.value.find((c) => c.dir === selected.value) ?? null);
@@ -35,28 +52,42 @@ const current = computed(() => list.value.find((c) => c.dir === selected.value) 
 const usable = (c: LegacyCandidate) => !c.error && c.days > 0;
 const canImport = computed(() => !!current.value && !current.value.running && usable(current.value) && !busy.value);
 const title = computed(() => {
-  if (step.value === "done") return "导入完成";
-  return manual.value || scanning.value || !list.value.length ? "从 1.x 导入" : "发现 1.x 的记录";
+  if (step.value === "done") return tx(merged.value ? "legacy.title.merged" : "legacy.title.done");
+  return tx(manual.value || scanning.value || !list.value.length ? "legacy.title.manual" : "legacy.title.found");
+});
+
+const lead = computed(() => {
+  if (mode.value === "merge") return tx(fresh.value && current.value?.hasConfig ? "legacy.merge.leadFresh" : "legacy.merge.lead");
+  return tx(current.value?.file ? "legacy.leadFile" : "legacy.lead");
+});
+const action = computed(() => {
+  if (busy.value) return tx(mode.value === "merge" ? "legacy.merging" : "legacy.importing");
+  return tx(hasRows.value ? `legacy.mode.${mode.value}` : "legacy.import");
+});
+
+/** What a merge did, in one sentence. */
+const result = computed(() => {
+  const m = merged.value;
+  if (!m) return "";
+  // The time on websites is part of the browser's.
+  const secs = m.addedSeconds || m.addedWebSeconds;
+  const d = dur(secs);
+  if (m.ownBackup) return secs ? tx("legacy.merged.ownNew", { dur: d }) : tx("legacy.merged.own");
+  if (m.seenBefore && !m.sameUntil) return secs ? tx("legacy.merged.seenNew", { dur: d }) : tx("legacy.merged.seen");
+  if (!secs) return tx("legacy.merged.nothing");
+  if (m.sameUntil === "all") return tx("legacy.merged.same", { dur: d });
+  if (m.sameUntil) return tx("legacy.merged.sameUntil", { date: day(m.sameUntil), dur: d });
+  return tn("legacy.merged.added", m.addedDays, { dur: d });
 });
 
 const best = (cs: LegacyCandidate[]) => cs.find(usable) ?? cs[0];
 
-function day(s: string | null) {
-  if (!s) return "";
-  const [y, m, d] = s.split("-").map(Number);
-  return `${y}/${m}/${d}`;
-}
-function size(b: number) {
-  const mb = b / 1024 / 1024;
-  if (mb >= 10) return `${Math.round(mb)} MB`;
-  if (mb >= 1) return `${mb.toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(b / 1024))} KB`;
-}
+const day = (s: string | null) => (s ? dateText("date.ymdNum", s) : "");
 function facts(c: LegacyCandidate) {
-  if (c.error) return "无法读取这个数据库";
-  if (!c.days) return `没有记录 · ${size(c.dbBytes)}`;
-  const range = c.firstDay === c.lastDay ? day(c.firstDay) : `${day(c.firstDay)} – ${day(c.lastDay)}`;
-  return `${range} · ${c.days} 天 · ${size(c.dbBytes)}`;
+  if (c.error) return tx("legacy.unreadable");
+  if (!c.days) return tx("legacy.empty", { size: fileSize(c.dbBytes) });
+  const range = c.firstDay === c.lastDay ? day(c.firstDay) : tx("date.range.spaced", { a: day(c.firstDay), b: day(c.lastDay) });
+  return `${tn("period.rangeDays", c.days, { range })} · ${fileSize(c.dbBytes)}`;
 }
 /** Truncate in the middle so both the drive and the folder name stay visible. */
 function mid(s: string, max = 52) {
@@ -75,6 +106,9 @@ function reset() {
   pickError.value = "";
   importError.value = "";
   autostartMsg.value = "";
+  picked.value = "merge";
+  merged.value = null;
+  autostart.value = false;
 }
 
 /** Start-up check: only a never-decided, fresh 2.0 is asked. */
@@ -86,11 +120,12 @@ async function autoCheck() {
     if (!cs.some(usable) || open.value) return;
     reset();
     manual.value = false;
-    hasRows.value = st.hasRows;
+    [hasRows.value, fresh.value, hasTitles.value] = [st.hasRows, st.fresh, st.hasTitles];
     setList(cs);
     open.value = true;
   } catch (e) {
     console.error("legacy check failed", e);
+    logError("legacy check", e);
   }
 }
 
@@ -101,7 +136,7 @@ async function openManual() {
   scanning.value = true;
   try {
     const [st, cs] = await Promise.all([api.legacyStatus(), api.legacyScan()]);
-    hasRows.value = st.hasRows;
+    [hasRows.value, fresh.value, hasTitles.value] = [st.hasRows, st.fresh, st.hasTitles];
     setList(cs);
   } catch (e) {
     fail(e);
@@ -121,10 +156,13 @@ onMounted(() => {
   const t = sessionStorage.getItem(TOAST_KEY);
   if (t) {
     sessionStorage.removeItem(TOAST_KEY);
-    toast(t);
+    t.split("\n").forEach((line) => toast(line));
   }
-  if (isTauri) autoCheck();
+  if (isTauri) autoCheck().finally(() => (checked.value = true));
 });
+/** The start-up check is over. */
+const checked = ref(false);
+watch([checked, open], () => (legacyDialog.busy = !checked.value || open.value));
 
 /** 重新检查: re-read the selected folder (running state, stats). */
 async function recheck() {
@@ -134,7 +172,7 @@ async function recheck() {
   try {
     const fresh = await api.legacyInspect(c.dir);
     list.value = list.value.map((x) => (x.dir === c.dir ? fresh : x));
-    if (fresh.running) toast("1.x 还在运行", "error");
+    if (fresh.running) toast(tx("legacy.stillRunning"), "error");
   } catch (e) {
     fail(e);
   } finally {
@@ -142,9 +180,11 @@ async function recheck() {
   }
 }
 
-async function pickFolder() {
+async function pick(file: boolean) {
   pickError.value = "";
-  const dir = await openDialog({ directory: true, title: "选择 1.x 所在的文件夹" });
+  const dir = await openDialog(
+    file ? { title: tx("legacy.chooseFileTitle"), filters: [{ name: "Tai", extensions: ["db"] }] } : { directory: true, title: tx("legacy.chooseTitle") },
+  );
   if (typeof dir !== "string") return;
   try {
     const c = await api.legacyInspect(dir);
@@ -152,33 +192,41 @@ async function pickFolder() {
     list.value = [c, ...list.value.filter((x) => x.dir.toLowerCase() !== key)];
     selected.value = c.dir;
   } catch (e) {
-    pickError.value = typeof e === "string" ? e : "这个文件夹里没有 Tai 1.x 的数据";
+    pickError.value = errText(e);
   }
 }
 
-function finish(text: string) {
-  sessionStorage.setItem(TOAST_KEY, text);
+const hasBackup = ref(false);
+let doneText = "";
+/** A second toast: reminders whose target is gone. */
+let lostText = "";
+function finish() {
+  const lines = [doneText, lostText].filter(Boolean);
+  if (lines.length) sessionStorage.setItem(TOAST_KEY, lines.join("\n"));
   location.reload();
 }
 
-let doneText = "";
 async function doImport() {
   const c = current.value;
   if (!c || !canImport.value) return;
   busy.value = true;
   importError.value = "";
   try {
-    const r = await api.legacyImport(c.dir);
-    doneText = `已导入 ${r.days} 天的记录`;
-    if (r.backup) doneText += "，原来的记录已备份到 Data\\backup";
-    // The autostart step's lead text confirms success; the toast comes after the reload.
-    if (r.autostart) {
+    const r = await api.legacyImport(c.dir, mode.value);
+    merged.value = r.merge;
+    hasBackup.value = !!r.backup;
+    autostart.value = r.autostart;
+    // The result of a merge is read in the dialog.
+    doneText = r.merge ? "" : tn(r.backup ? "legacy.doneBackup" : "legacy.done", r.days);
+    lostText = r.remindersLost ? tn("legacy.remindersLost", r.remindersLost) : "";
+    // The step's lead text confirms success; the toast comes after the reload.
+    if (r.merge || r.autostart) {
       step.value = "done";
     } else {
-      finish(doneText);
+      finish();
     }
   } catch (e) {
-    importError.value = typeof e === "string" ? e : String(e);
+    importError.value = errText(e);
     // The folder may have started running meanwhile: refresh its state.
     api.legacyInspect(c.dir).then((x) => (list.value = list.value.map((y) => (y.dir === c.dir ? x : y)))).catch(() => {});
   } finally {
@@ -189,9 +237,9 @@ async function doImport() {
 async function disableAutostart() {
   disabling.value = true;
   try {
-    autostartMsg.value = (await api.legacyDisableAutostart()) ? "off" : "denied";
+    autostartMsg.value = await api.legacyDisableAutostart();
   } catch {
-    autostartMsg.value = "denied";
+    autostartMsg.value = "failed";
   } finally {
     disabling.value = false;
   }
@@ -210,7 +258,7 @@ async function dismiss() {
 
 function onClosed() {
   // Closing the second step still has to show the imported data.
-  if (step.value === "done") finish(doneText);
+  if (step.value === "done") finish();
 }
 </script>
 
@@ -224,10 +272,11 @@ function onClosed() {
     @close="onClosed"
   >
     <template v-if="step === 'pick'">
-      <p class="lead">复制旧版的记录、图标和设置到 2.0，旧版文件不会改动。</p>
+      <Segmented v-if="hasRows" v-model="picked" class="mode" :class="{ off: busy }" :options="modes" block :aria-label="tx('legacy.mode')" />
+      <p class="lead">{{ lead }}</p>
 
-      <div v-if="scanning" class="empty"><span class="spin" />正在查找…</div>
-      <div v-else-if="!list.length" class="empty">没有找到 1.x 的文件夹，可以手动选择。</div>
+      <div v-if="scanning" class="empty"><span class="spin" />{{ tx('legacy.scanning') }}</div>
+      <div v-else-if="!list.length" class="empty">{{ tx('legacy.noFolder') }}</div>
       <div v-else class="list" role="radiogroup">
         <button
           v-for="c in list"
@@ -248,42 +297,52 @@ function onClosed() {
         </button>
       </div>
 
+      <div v-if="!scanning" class="more">
+        <Button size="sm" icon="folderopen" :disabled="busy" @click="pick(false)">{{ tx('legacy.choose') }}</Button>
+        <Button size="sm" icon="database" :disabled="busy" @click="pick(true)">{{ tx('legacy.chooseFile') }}</Button>
+      </div>
+
       <div v-if="current?.running" class="note warn">
         <Icon name="alert" :size="13" />
-        <span class="grow">1.x 正在运行，请先在托盘里退出它</span>
-        <Button size="sm" variant="outline" icon="refresh" :loading="checking" @click="recheck">重新检查</Button>
+        <span class="grow">{{ tx('legacy.running') }}</span>
+        <Button size="sm" variant="outline" icon="refresh" :loading="checking" @click="recheck">{{ tx('legacy.check') }}</Button>
       </div>
-      <div v-if="hasRows && list.length" class="note warn">
+      <div v-if="hasRows && list.length && mode === 'replace'" class="note warn">
         <Icon name="alert" :size="13" />
-        <span>会替换 2.0 现在的记录，导入前会自动备份</span>
+        <span>{{ tx('legacy.replaces') }}<template v-if="hasTitles && current && !current.hasTitles"><br />{{ tx('legacy.replaces.titles') }}</template></span>
       </div>
+      <p v-else-if="mode === 'merge'" class="hint">{{ tx(busy ? 'legacy.merging.note' : 'legacy.merge.note') }}</p>
       <div v-if="pickError" class="note err"><Icon name="alert" :size="13" /><span>{{ pickError }}</span></div>
       <div v-if="importError" class="note err"><Icon name="alert" :size="13" /><span>{{ importError }}</span></div>
     </template>
 
     <template v-else>
-      <p class="lead">{{ doneText }}。</p>
-      <div v-if="autostartMsg !== 'off'" class="note warn">
+      <template v-if="merged">
+        <p class="result">{{ result }}</p>
+        <p v-if="hasBackup" class="hint">{{ tx('legacy.merged.backup') }}</p>
+        <p v-if="merged.skippedRules" class="hint">{{ tn('legacy.merged.rules', merged.skippedRules) }}</p>
+      </template>
+      <p v-else class="lead">{{ tx('legacy.doneLead', { text: doneText }) }}</p>
+      <div v-if="autostart && autostartMsg !== 'off'" class="note warn">
         <Icon name="alert" :size="13" />
-        <span>1.x 的开机自启还开着，两个版本会同时记录</span>
+        <span>{{ tx('legacy.autostartOn') }}<br />{{ tx('legacy.autostartAsk') }}</span>
       </div>
-      <div v-if="autostartMsg === 'off'" class="note ok"><Icon name="check" :size="13" /><span>已关掉 1.x 的开机自启</span></div>
-      <div v-if="autostartMsg === 'denied'" class="note err">
-        <Icon name="alert" :size="13" /><span>没有权限，请在 1.x 的设置里关掉开机自启</span>
+      <div v-if="autostartMsg === 'off'" class="note ok"><Icon name="check" :size="13" /><span>{{ tx('legacy.autostartOff') }}</span></div>
+      <div v-if="autostartMsg === 'declined' || autostartMsg === 'failed'" class="note err">
+        <Icon name="alert" :size="13" /><span>{{ tx(autostartMsg === 'declined' ? 'legacy.autostartDeclined' : 'legacy.autostartFailed') }}</span>
       </div>
     </template>
 
     <template #footer>
       <template v-if="step === 'pick'">
-        <Button variant="ghost" :disabled="busy" @click="dismiss">{{ manual ? "取消" : "不用了" }}</Button>
-        <Button icon="folderopen" :disabled="busy" @click="pickFolder">选择文件夹…</Button>
+        <Button variant="ghost" :disabled="busy" @click="dismiss">{{ tx(manual ? 'common.cancel' : 'legacy.noThanks') }}</Button>
         <Button variant="primary" icon="download" :loading="busy" :disabled="!canImport" @click="doImport">
-          {{ busy ? "正在导入…" : "导入" }}
+          {{ action }}
         </Button>
       </template>
       <template v-else>
-        <Button v-if="autostartMsg !== 'off'" icon="power" :loading="disabling" @click="disableAutostart">关掉 1.x 自启</Button>
-        <Button variant="primary" @click="finish(doneText)">完成</Button>
+        <Button v-if="autostart && autostartMsg !== 'off'" icon="shield" :loading="disabling" @click="disableAutostart">{{ tx('legacy.disable') }}</Button>
+        <Button variant="primary" @click="finish">{{ tx('common.done') }}</Button>
       </template>
     </template>
   </Dialog>
@@ -292,6 +351,20 @@ function onClosed() {
 <style scoped>
 .lead {
   font-size: var(--fs-base);
+  color: var(--muted-foreground);
+}
+.mode.off {
+  pointer-events: none;
+  opacity: 0.6;
+}
+.result {
+  font-size: var(--fs-md);
+  line-height: 1.6;
+  color: var(--foreground);
+}
+.hint {
+  font-size: var(--fs-sm);
+  line-height: 1.6;
   color: var(--muted-foreground);
 }
 .empty {
@@ -307,6 +380,11 @@ function onClosed() {
 .list {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+}
+.more {
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .cand {

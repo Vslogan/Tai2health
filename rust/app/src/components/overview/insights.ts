@@ -15,14 +15,18 @@
 // plain shares (一半多 / 四分之三). Never green / red (more or less screen time is neither good nor bad), never ranks,
 // never 中位 / 均值 / 同期 / 阈值 / ±Δ. Never 专注/focus, goals or productivity. Cumulative numbers come from summed logs
 // (AppModels.TotalTime is stale). Tai stores app time per clock hour, so every time of day is hour precision.
+import { t, tn } from "../../i18n";
+import { cap } from "../../i18n/core";
+import { aroundWord, clockWord, dateParams, dateRange, dateText, partIn, spanWord } from "../../i18n/fmt";
 import type { App, AppUsage } from "../../lib/api";
 import type { AppTrend } from "../../lib/insights";
 import { displayName } from "../../lib/actions";
+import { logError } from "../../lib/errlog";
 import { parseYmd } from "../../lib/time";
 import { dayDiff, daysBetween, lenOf, sd, soFar, sum, windowStarts, type CRange } from "./data";
 import { durShort, siteLabel, spanOf } from "./fmt";
 import { RANGE_HOUR_DAYS, type BData, type InsightExtra } from "./load";
-import { amt as amtW, frac as fracW, tot as totW } from "./words";
+import { amt, amtOf, frac as fracW, fracOf, refIn, tot, wordFirst, type Ref } from "./words";
 
 export type Group = 1 | 2 | 3;
 export type Family =
@@ -109,92 +113,77 @@ const median = (xs: number[]) => {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
 const nm = (a: App) => displayName(a).replace(/\*/g, "").replace(/\[\[|\]\]/g, "").trim() || a.name;
-/** the one bold number */
-const B = (s: string) => `**${s}**`;
-/** an app / site name (weight 500) */
-const N = (s: string) => `[[${s}]]`;
-const md = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`;
-const WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-const wdOf = (d: string) => WD[parseYmd(d).getDay()];
+const md = (d: string) => dateText("date.mdNum", d);
+/** 周二 / Tuesday */
+const wdOf = (d: string) => dateText("date.wdWord", d);
+const list = (xs: (string | number)[]) => xs.join(t("common.listSep"));
 /** strip the markers for tooltips */
 const plain = (s: string) => s.replace(/\*\*|\[\[|\]\]/g, "");
 
 // ------------------------------------------------------------------ word helpers (§9.5.2)
-/** clock hour → words; accepts the 5..29 scale (26 → 凌晨 2 点). */
-export function clockWord(h: number): string {
-  const x = Math.round(h);
-  if (x > 24) return `凌晨 ${x - 24} 点`;
-  if (x === 24) return "半夜 12 点";
-  if (x < 5) return `凌晨 ${x} 点`;
-  if (x < 10) return `早上 ${x} 点`;
-  if (x < 12) return `上午 ${x} 点`;
-  if (x === 12) return "中午 12 点";
-  if (x < 18) return `下午 ${x - 12} 点`;
-  return `晚上 ${x - 12} 点`;
-}
-const partOf = (h: number) => (h < 5 ? "凌晨" : h < 10 ? "早上" : h < 12 ? "上午" : h < 13 ? "中午" : h < 18 ? "下午" : "晚上");
-const h12 = (h: number) => (h > 12 ? h - 12 : h);
-/** a usual hour that may be a half (7.5): "8 点前后"; a whole one: "早上 8 点" */
+/** a usual hour that may be a half (7.5 → around 8) */
+const usualAt = (u: number) => ({ around: u % 1 !== 0, h: Math.ceil(u) });
+/** "8 点前后" / "早上 8 点" */
 function usualWord(u: number): string {
-  return u % 1 ? `${Math.ceil(u) > 24 ? Math.ceil(u) - 24 : Math.ceil(u)} 点前后` : clockWord(u);
+  const { around, h } = usualAt(u);
+  return around ? aroundWord(h) : clockWord(h);
 }
-/** span [a, b) of clock hours: "下午 2–4 点" when both ends share a part of the day, else "上午 9 点到下午 1 点" */
-function spanWord(a: number, b: number): string {
-  if (partOf(a) === partOf(b) && b <= 24 && a !== 12) return `${partOf(a)} ${h12(a)}–${h12(b)} 点`;
-  return `${clockWord(a)}到${clockWord(b)}`;
-}
+/** 平时早上 8 点, but a space before a number: 平时 8 点前后 */
+const usualForm = (u: number) => (usualAt(u).around ? "num" : "word");
 /** the part of the day a span mostly sits in (its midpoint) */
-const spanPart = (a: number, b: number) => partOf(Math.floor((a + b - 1) / 2));
-/** a difference in plain words (shared with the category card, ./words): 20 分钟 / 快一小时 / 1.5 小时 */
-export const amt = amtW;
-/** a total, one unit style on every card: 11h 18m / 40m / 3437 小时 */
-export const tot = totW;
-/** "多 1.5 小时" / "多了快一小时": a number gets a space, a word ("快…") takes 了 and no space */
-const more = (w: string, le: string, a: string) => (/^\d/.test(a) ? `${w}${le} ${a}` : `${w}了${a}`);
-/** compare x with u, phrased against `ref` (平时 / 前几周这时候 / 前几周 / 之前 / 平常的周X) */
-export function vs(x: number, u: number, ref: string): string {
-  const le = /前几周/.test(ref) ? "了" : "";
-  if (u < 3 * M) return x >= 10 * M ? `${ref}几乎不用` : `和${ref}差不多`;
+const spanPart = (a: number, b: number) => partIn(Math.floor((a + b - 1) / 2));
+/** 平时这时候 6h 47m */
+const refTag = (ref: Ref, dur: string) => cap(t("cmp.total", { ref: refIn(ref), dur }));
+const isWeeks = (ref: Ref) => ref.id === "weeks" || ref.id === "weeksNow";
+type VsStep = "rare" | "same" | "times" | "nearDouble" | "more" | "less" | "halfPlus" | "underHalf" | "third" | "fourth" | "scrap" | "none";
+/** how x compares with u; finer around "the same" than the category card (./words vsKind) */
+function vsStep(x: number, u: number): VsStep {
+  if (u < 3 * M) return x >= 10 * M ? "rare" : "same";
   const r = x / u;
-  if (Math.abs(x - u) < 3 * M || (r >= 0.95 && r < 1.05)) return `和${ref}差不多`;
-  if (r >= 1.9) {
-    const n = r < 3 ? Math.round(r * 2) / 2 : Math.round(r);
-    return `是${ref}的 ${n} 倍`;
-  }
-  if (r >= 1.7) return `比${ref}多了快一倍`;
-  if (r >= 1.05) return `比${ref}${more("多", le, amt(x - u))}`;
-  if (r >= 0.65) return `比${ref}${more("少", le, amt(u - x))}`;
-  if (r >= 0.5) return `只有${ref}的一半多`;
-  if (r >= 0.4) return `不到${ref}的一半`;
-  if (r >= 0.25) return `大约${ref}的三分之一`;
-  if (r >= 0.2) return `只有${ref}的四分之一左右`;
-  if (r >= 0.1) return `不到${ref}的五分之一`;
-  return "几乎没开";
+  if (Math.abs(x - u) < 3 * M || (r >= 0.95 && r < 1.05)) return "same";
+  if (r >= 1.9) return "times";
+  if (r >= 1.7) return "nearDouble";
+  if (r >= 1.05) return "more";
+  if (r >= 0.65) return "less";
+  if (r >= 0.5) return "halfPlus";
+  if (r >= 0.4) return "underHalf";
+  if (r >= 0.25) return "third";
+  if (r >= 0.2) return "fourth";
+  return r >= 0.1 ? "scrap" : "none";
+}
+/** 2.5 / 3 / 4: halves only below three times */
+const timesOf = (r: number) => (r < 3 ? Math.round(r * 2) / 2 : Math.round(r));
+/** compare x with u, phrased against `ref` */
+export function vs(x: number, u: number, ref: Ref): string {
+  const step = vsStep(x, u);
+  const d = Math.abs(x - u);
+  if (step !== "more" && step !== "less") return t(`vs.${step}`, { ref: refIn(ref), n: timesOf(x / u) });
+  // Chinese: 多了快一小时, 比前几周多了 1.5 小时, but 比平时多 1.5 小时
+  return t(`vs.${step}.${wordFirst(amtOf(d)) ? "word" : isWeeks(ref) ? "weeks" : "num"}`, { ref: refIn(ref), amt: amt(d) });
 }
 /** G1 sentence with the comparison as the bold part (the total itself is on the 屏幕时间 card):
  *  周一比平时多用了 **1.5 小时** / 这周比前几周这时候少了 **4 个多小时** / 昨天只用了平时的 **一半多** */
-function vsHead(who: string, x: number, u: number, ref: string): string {
-  if (u < 3 * M) return `${who}用了 ${B(tot(x))}`;
-  const r = x / u;
-  const le = /前几周/.test(ref) ? "了" : "用了";
-  if (Math.abs(x - u) < 3 * M || (r >= 0.95 && r < 1.05)) return `${who}用得和${ref}${B("差不多")}`;
-  if (r >= 1.9) return `${who}用的时间是${ref}的 ${B(`${r < 3 ? Math.round(r * 2) / 2 : Math.round(r)} 倍`)}`;
-  if (r >= 1.7) return `${who}比${ref}多用了${B("快一倍")}`;
-  if (r >= 1.05) return `${who}比${ref}多${le} ${B(amt(x - u))}`;
-  if (r >= 0.65) return `${who}比${ref}少${le} ${B(amt(u - x))}`;
-  const part = r >= 0.5 ? "一半多" : r >= 0.4 ? "不到一半" : r >= 0.25 ? "三分之一左右" : r >= 0.1 ? "零头" : "一点点";
-  return `${who}只用了${ref}的 ${B(part)}`;
+function vsHead(who: string, x: number, u: number, ref: Ref): string {
+  if (u < 3 * M) return t("ins.head.plain", { who, dur: tot(x) });
+  const step = vsStep(x, u);
+  const p = { who, ref: refIn(ref), n: timesOf(x / u), amt: amt(x - u) };
+  switch (step) {
+    case "more":
+    case "less": return t(`ins.head.${step}.${isWeeks(ref) ? "weeks" : "day"}`, p);
+    case "rare": // only below 3 minutes, handled above
+    case "same": return t("ins.head.same", p);
+    case "fourth":
+    case "scrap": return t("ins.head.scrap", p);
+    default: return t(`ins.head.${step}`, p);
+  }
 }
 /** a share in plain words (0..1): 一半多 / 三分之二 / 四分之三, otherwise 62% */
 export const frac = (p: number) => fracW(p * 100);
 /** a stretch of days: 9 天 / 3 周 / 两个多月 */
 export function ago(n: number): string {
-  if (n < 14) return `${n} 天`;
-  if (n < 28) return `${Math.floor(n / 7)} 周`;
-  if (n < 60) return "一个多月";
-  if (n < 90) return "两个多月";
-  if (n < 180) return "三个多月";
-  return "半年多";
+  if (n < 14) return tn("common.nDays", n);
+  if (n < 28) return tn("common.nWeeks", Math.floor(n / 7));
+  return t(`ins.ago.${n < 60 ? "month" : n < 90 ? "months2" : n < 180 ? "months3" : "halfYear"}`);
 }
 
 const SYS = /^(explorer|tai|tai-app|lockapp|searchhost|searchapp|shellexperiencehost|startmenuexperiencehost|applicationframehost|textinputhost|dwm|systemsettings)$/i;
@@ -263,10 +252,14 @@ function derive(c: InsightCtx) {
   const len = lenOf(r);
   /** range: how many earlier windows the comparison uses (4 when ≤ 28 days, else the previous range only) */
   const nWin = range ? windowStarts(r).length - 1 : 4;
-  /** the period in sentences: 这周 / 这 25 天 */
-  const pnoun = range ? `这 ${len} 天` : "这周";
+  /** the period: 这周 / 这 25 天, as a label and inside a sentence */
+  const pnoun = range ? tn("period.name.days", len) : t("ins.week.name");
+  const pnounIn = range ? tn("period.in.days", len) : t("ins.week.in");
+  /** days are called by their date, not by their weekday */
+  const byDate = range && len > 7;
   /** a day inside a multi-day period: 周二 (week) / 12/3 (range) */
-  const dayWord = (x: string) => (range && len > 7 ? md(x) : wdOf(x));
+  const dayWord = (x: string) => (byDate ? md(x) : wdOf(x));
+  const dayIn = (x: string) => (byDate ? t("period.in.day", dateParams(x)) : dateText("date.onWd", x));
   const liveDay = day && r.live;
   const hoursOf = (d: string) => x.hours.get(d) ?? b.hourMap.get(d) ?? zero24();
   const dailyOf = (d: string) => x.allDaily.get(d) ?? b.daily.get(d) ?? 0;
@@ -320,8 +313,10 @@ function derive(c: InsightCtx) {
   const recordedAll = Math.max([...x.allDaily.values()].filter((v) => v > 0).length, [...b.daily.values()].filter((v) => v > 0).length);
   const y1 = sd(r.today, -1);
   /** how a day is called in sentences (§9.5.1) */
-  const nounOf = (dd: string) => (dd === r.today ? "今天" : dd === y1 ? "昨天" : dayDiff(r.today, dd) < 7 ? wdOf(dd) : "这天");
+  const nounOf = (dd: string) => (dd === r.today ? t("date.today") : dd === y1 ? t("date.yesterday") : dayDiff(r.today, dd) < 7 ? wdOf(dd) : t("period.name.thatDay"));
+  const nounInOf = (dd: string) => (dd === r.today ? t("period.in.today") : dd === y1 ? t("period.in.yesterday") : dayDiff(r.today, dd) < 7 ? dateText("date.onWd", dd) : t("period.in.thatDay"));
   const noun = !day ? pnoun : nounOf(r.anchor);
+  const nounIn = !day ? pnounIn : nounInOf(r.anchor);
 
   // ---- per-app comparison
   let cmp: Cmp;
@@ -340,18 +335,22 @@ function derive(c: InsightCtx) {
     cmp = { mode: "day", cur: periodSec, base: toMap(x.baseApps, Math.max(1, baseDays.length) / frac), weeks: [], curDays: [], prevDays: [] };
   }
   /** the word for "usual" in app rows */
-  const ref = range ? (nWin > 1 ? "前几段" : `前 ${len} 天`) : cmp.mode === "week" ? (r.live ? "前几周这时候" : "前几周") : cmp.mode === "roll" ? "之前" : liveDay ? "平时这时候" : "平时";
+  const ref: Ref = range
+    ? nWin > 1 ? { id: "spans" } : { id: "prevDays", n: len }
+    : { id: cmp.mode === "week" ? (r.live ? "weeksNow" : "weeks") : cmp.mode === "roll" ? "before" : liveDay ? "usualNow" : "usual" };
   /** what "平时" means, in words (tooltip line 2) */
   const basisTip = range
-    ? nWin > 1 ? `前几段 = 这 ${len} 天之前的 ${nWin} 段，每段 ${len} 天` : `前 ${len} 天 = ${md(r.prevStart)}–${md(r.prevEnd)}`
+    ? nWin > 1 ? tn("ins.basis.spans", len, { k: nWin }) : tn("ins.basis.prevDays", len, { range: dateRange(r.prevStart, r.prevEnd, "days") })
     : cmp.mode === "week"
-    ? r.live ? `前几周这时候 = 前 4 周各自到${wdOf(r.today)}${clockWord(cut)}为止` : "前几周 = 这周之前的 4 周"
-    : cmp.mode === "roll" ? `最近一周 = ${md(sd(y1, -6))}–${md(y1)} 里用过电脑的 ${cmp.curDays.length} 天；之前 = 再往前用过电脑的 ${cmp.prevDays.length} 天`
-    : `平时 = 过去 4 周里用过电脑的 ${baseDays.length} 天${liveDay ? "，算到每天的这个时候" : ""}`;
+    ? r.live ? t("ins.basis.weeksNow", { wd: wdOf(r.today), cw: clockWord(cut) }) : t("ins.basis.weeks")
+    : cmp.mode === "roll" ? tn("ins.basis.roll", cmp.curDays.length, { range: dateRange(sd(y1, -6), y1, "days"), k: cmp.prevDays.length })
+    : tn(liveDay ? "ins.basis.usualNow" : "ins.basis.usual", baseDays.length);
   /** the app is ≥ 75% of a named category this period: its row would repeat the 分类 card's row */
   const catSec = new Map<number, number>(b.catTotals.map((t) => [t.categoryId, t.seconds]));
-  const ownsCat = (a: App) => a.categoryId > 0 && (catSec.get(a.categoryId) ?? 0) > 0 && (periodSec.get(a.id) ?? 0) / catSec.get(a.categoryId)! >= 0.75;
-  return { range, len, nWin, pnoun, dayWord, ownsCat, day, liveDay, morning, hoursOf, dailyOf, rec, baseDays, cut, frac, trendBy, tIdx, tVal, apps, periodSec, ageOf, profOf, appHours, recordedAll, y1, noun, nounOf, cmp, ref, basisTip };
+  const gave = new Map([...(b.siteShare?.browsers ?? []), ...(b.windowShare?.hosts ?? [])].map((x) => [x.id, x.seconds]));
+  const ownsCat = (a: App) =>
+    a.categoryId > 0 && (catSec.get(a.categoryId) ?? 0) > 0 && ((periodSec.get(a.id) ?? 0) - (gave.get(a.id) ?? 0)) / catSec.get(a.categoryId)! >= 0.75;
+  return { range, len, nWin, pnoun, pnounIn, byDate, dayWord, dayIn, ownsCat, day, liveDay, morning, hoursOf, dailyOf, rec, baseDays, cut, frac, trendBy, tIdx, tVal, apps, periodSec, ageOf, profOf, appHours, recordedAll, y1, noun, nounIn, cmp, ref, basisTip };
 }
 type D = ReturnType<typeof derive>;
 
@@ -384,18 +383,18 @@ function g1(c: InsightCtx, d: D): Cand[] {
     const winVal = (ws: string) => sum(daysBetween(ws, sd(ws, d.len - 1)).map(d.dailyOf));
     const cur = sum(r.days.map(d.dailyOf));
     const prev = windowStarts(r).slice(1).reverse().map(winVal).filter((v) => v > 0);
-    const lead = `${d.pnoun}一共`;
-    const avgTip = `平均每天 ${tot(cur / d.len)}`;
+    const p = { period: d.pnoun, dur: tot(cur), avg: tot(cur / d.len) };
     if (!prev.length || (d.nWin > 1 && prev.length < 2)) {
-      return [{ ...base, key: "g1r:none", headline: `${lead} ${B(tot(cur))}`, context: avgTip, short: { headline: `${d.pnoun} ${B(tot(cur))}`, context: avgTip }, tip: [] }];
+      const avg = t("ins.total.avg", { dur: p.avg });
+      return [{ ...base, key: "g1r:none", headline: t("ins.total.all", p), context: avg, short: { headline: t("ins.total.short", p), context: avg }, tip: [] }];
     }
     const m = mean(prev);
     return [{
       ...base, key: `g1r:${Math.round((cur - m) / 900)}`,
-      headline: vsHead(d.pnoun, cur, m, d.ref), context: `${d.ref} ${tot(m)}`,
-      short: { headline: `${d.pnoun} ${B(tot(cur))}`, context: `平时 ${tot(m)}` },
+      headline: vsHead(d.pnoun, cur, m, d.ref), context: refTag(d.ref, tot(m)),
+      short: { headline: t("ins.total.short", p), context: t("ins.usual", { dur: tot(m) }) },
       visual: { kind: "pair", now: cur, usual: m, live: r.live },
-      tip: [`${lead} ${tot(cur)}，${avgTip}`, d.basisTip, prev.length > 1 ? `前几段分别是 ${prev.map((v) => tot(v)).join("、")}，平均 ${tot(m)}` : "", r.live ? "今天还没过完" : ""].filter(Boolean),
+      tip: [t("ins.total.tip.range", p), d.basisTip, prev.length > 1 ? t("ins.total.tip.spans", { list: list(prev.map(tot)), avg: tot(m) }) : "", r.live ? t("ins.total.tip.notOver") : ""].filter(Boolean),
     }];
   }
   if (!d.day) {
@@ -410,18 +409,19 @@ function g1(c: InsightCtx, d: D): Cand[] {
     };
     const cur = weekVal(r.start);
     const prev = [4, 3, 2, 1].map((k) => weekVal(sd(r.start, -7 * k))).filter((v) => v > 0);
-    const lead = r.live ? "这周到现在" : "这周一共";
+    const p = { period: d.pnoun, dur: tot(cur) };
+    const lead = t(r.live ? "ins.total.soFar" : "ins.total.all", p);
     if (prev.length < 2) {
-      return [{ ...base, key: "g1w:none", headline: `${lead} ${B(tot(cur))}`, context: "下周起和前几周比", short: { headline: `这周 ${B(tot(cur))}`, context: "下周起再比" }, tip: [] }];
+      return [{ ...base, key: "g1w:none", headline: lead, context: t("ins.total.noneWeek"), short: { headline: t("ins.total.short", p), context: t("ins.total.noneWeek.short") }, tip: [] }];
     }
     const m = mean(prev);
-    const ref = r.live ? "前几周这时候" : "前几周";
+    const ref: Ref = { id: r.live ? "weeksNow" : "weeks" };
     return [{
       ...base, key: `g1w:${Math.round((cur - m) / 900)}`,
-      headline: vsHead("这周", cur, m, ref), context: `${ref} ${tot(m)}`,
-      short: { headline: `这周 ${B(tot(cur))}`, context: `平时 ${tot(m)}` },
+      headline: vsHead(d.pnoun, cur, m, ref), context: refTag(ref, tot(m)),
+      short: { headline: t("ins.total.short", p), context: t("ins.usual", { dur: tot(m) }) },
       visual: { kind: "pair", now: cur, usual: m, live: r.live },
-      tip: [`${lead} ${tot(cur)}`, d.basisTip, `前 4 周分别是 ${prev.map((v) => tot(v)).join("、")}，平均 ${tot(m)}`],
+      tip: [plain(lead), d.basisTip, t("ins.total.tip.weeks", { list: list(prev.map(tot)), avg: tot(m) })],
     }];
   }
   // day / live day. Live: today so far (from 05:00) vs the same stretch of a usual day, cut at the current minute.
@@ -436,44 +436,44 @@ function g1(c: InsightCtx, d: D): Cand[] {
   const cur = d.liveDay ? sum(c.b.hours.slice(lo)) : d.dailyOf(r.anchor);
   const vals = d.baseDays.map(valOf);
   if (vals.length < 5) {
-    const head = d.liveDay ? `今天到现在用了 ${B(tot(cur))}` : `${d.noun}用了 ${B(tot(cur))}`;
-    return [{ ...base, key: "g1:none", headline: head, context: "再过几天就能和平时比", short: { headline: `用了 ${B(tot(cur))}`, context: "过几天再比" }, tip: [] }];
+    const head = t("ins.head.plain", { who: d.liveDay ? t("ins.todaySoFar") : d.noun, dur: tot(cur) });
+    return [{ ...base, key: "g1:none", headline: head, context: t("ins.total.noneDay"), short: { headline: t("ins.total.used", { dur: tot(cur) }), context: t("ins.total.noneDay.short") }, tip: [] }];
   }
   const m = mean(vals);
   if (d.liveDay) {
     return [{
       ...base, key: `g1:live:${Math.round((cur - m) / 600)}`,
-      headline: cur >= 30 * M ? vsHead("今天到现在", cur, m, "平时这时候") : `今天到现在用了 ${B(tot(cur))}`, context: `平时这时候 ${tot(m)}`,
-      short: { headline: `到现在 ${B(tot(cur))}`, context: `平时 ${tot(m)}` },
+      headline: cur >= 30 * M ? vsHead(t("ins.todaySoFar"), cur, m, { id: "usualNow" }) : t("ins.head.plain", { who: t("ins.todaySoFar"), dur: tot(cur) }), context: refTag({ id: "usualNow" }, tot(m)),
+      short: { headline: t("ins.total.now", { dur: tot(cur) }), context: t("ins.usual", { dur: tot(m) }) },
       visual: { kind: "pair", now: cur, usual: m, live: true },
-      tip: [`今天到现在一共 ${tot(cur)}`, `${d.basisTip}，平均到这时候 ${tot(m)}`],
+      tip: [t("ins.total.tip.today", { dur: tot(cur) }), t("ins.basis.avgNow", { basis: d.basisTip, dur: tot(m) })],
     }];
   }
-  let refWord = "平时";
-  let ctx = `平时 ${tot(m)}`;
+  let ref: Ref = { id: "usual" };
+  let ctx = t("ins.usual", { dur: tot(m) });
   let shortCtx = ctx;
   let u = m;
-  const tip = [`${d.basisTip}，平均每天 ${tot(m)}`];
+  const tip = [t("ins.basis.avg", { basis: d.basisTip, dur: tot(m) })];
   // G7: same weekday over the previous 8 weeks (day view only)
-  const wd = WD[parseYmd(r.anchor).getDay()];
+  const wd = wdOf(r.anchor);
   const same = [1, 2, 3, 4, 5, 6, 7, 8].map((k) => sd(r.anchor, -7 * k)).filter(d.rec).map(d.dailyOf);
   if (same.length >= 4) {
     const wm = mean(same);
     const dw = cur - wm;
     const delta = cur - m;
-    tip.unshift(`${d.noun}一共用了 ${tot(cur)}`);
-    tip.push(`平常的${wd}（前 ${same.length} 个${wd}）平均 ${tot(wm)}`);
+    tip.unshift(t("ins.total.tip.day", { who: d.noun, dur: tot(cur) }));
+    tip.push(tn("ins.usualWd.tip", same.length, { wd, dur: tot(wm) }));
     if (Math.abs(dw) >= 10 * M && (Math.sign(dw) !== Math.sign(delta) || Math.abs(dw) >= 2 * Math.abs(delta))) {
-      refWord = `平常的${wd}`;
-      ctx = `平常${wd} ${tot(wm)}`;
-      shortCtx = `${wd} ${tot(wm)}`;
+      ref = { id: "usualWeekday", wd: parseYmd(r.anchor).getDay() };
+      ctx = t("ins.usualWd", { wd, dur: tot(wm) });
+      shortCtx = t("ins.usualWd.short", { wd, dur: tot(wm) });
       u = wm;
     }
   }
   return [{
     ...base, key: `g1:${Math.round((cur - u) / 600)}`,
-    headline: vsHead(d.noun, cur, u, refWord), context: ctx,
-    short: { headline: `用了 ${B(tot(cur))}`, context: shortCtx },
+    headline: vsHead(d.noun, cur, u, ref), context: ctx,
+    short: { headline: t("ins.total.used", { dur: tot(cur) }), context: shortCtx },
     visual: { kind: "pair", now: cur, usual: u }, tip,
   }];
 }
@@ -494,10 +494,10 @@ function g2(c: InsightCtx, d: D): Cand[] {
   if (n < 3 || n <= med) return [];
   return [{
     id: "longest_run", family: "run", group: 1, key: `g2:${a}:${n}`, mark: "timer",
-    headline: `从${clockWord(a)}一直用到${clockWord(bb)}，${B(`${n} 小时`)}没怎么停`, context: `平时最多连用 ${med} 小时`,
-    short: { headline: `连着用了 ${B(`${n} 小时`)}`, context: `平时 ${med} 小时` },
+    headline: tn("ins.run", n, { a: clockWord(a), b: clockWord(bb) }), context: tn("ins.run.usual", med),
+    short: { headline: tn("ins.run.short", n), context: tn("ins.usualHours", med) },
     visual: { kind: "when24", hours: h, span: [a, bb] },
-    tip: ["每小时都用了半小时以上才算连着用", `平时一天最多连着用 ${med} 小时左右`],
+    tip: [t("ins.run.rule"), tn("ins.run.tip", med)],
     w: 0.7, strength: (n - med) / 4, sig: true,
   }];
 }
@@ -529,37 +529,25 @@ function g3(c: InsightCtx, d: D): Cand[] {
     }
   }
   if (!hits.length) return [];
-  const t = hits.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))[0];
-  const pre = d.day ? "" : `${d.dayWord(t.day)}${d.range && d.len > 7 ? " " : ""}`;
-  const later = t.delta > 0;
-  const dh = B(`${Math.abs(t.delta)} 小时`);
-  const cw = clockWord(t.h);
+  const hit = hits.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))[0];
+  const n = Math.abs(hit.delta);
+  const cw = clockWord(hit.h);
+  /** with its day in front, unless the page is about that day */
+  const on = (text: string) => (d.day ? cap(text) : t(d.byDate ? "ins.onDay.date" : "ins.onDay.wd", { day: d.dayWord(hit.day), text }));
+  const kind = `ins.${hit.kind}.${hit.delta > 0 ? "late" : "early"}` as const;
+  const u = hit.kind === "start" ? uf : ul;
   /** short usual hour: "8 点" (a half reads as the next hour), past midnight on the 24h clock */
-  const hu = (u: number) => `${Math.ceil(u) % 24} 点`;
-  let headline: string;
-  let short: string;
-  let ctx: string;
-  let sctx: string;
-  if (t.kind === "start") {
-    headline = `${pre}${cw}${later ? "才" : "就"}开始用电脑，${later ? "晚" : "早"}了 ${dh}`;
-    short = `${pre}${cw}${later ? "才" : "就"}开始`;
-    ctx = `平时${usualWord(uf).includes("前后") ? " " : ""}${usualWord(uf)}`;
-    sctx = `平时 ${hu(uf)}`;
-  } else {
-    headline = later ? `${pre}一直用到${cw}，晚了 ${dh}` : `${pre}${cw}就停了，早了 ${dh}`;
-    short = later ? `${pre}用到${cw}` : `${pre}${cw}就停了`;
-    ctx = `平时${usualWord(ul).includes("前后") ? " " : ""}${usualWord(ul)}停`;
-    sctx = `平时 ${hu(ul)}停`;
-  }
-  const hrs = d.hoursOf(t.day);
+  const hu = t("clock.h", { h: Math.ceil(u) % 24 });
+  const hrs = d.hoursOf(hit.day);
   // the highlighted hour: the first used hour, or the last one (5..29 scale → that day's clock; past midnight shows 23)
-  const hh = t.kind === "start" ? t.h : Math.min(23, t.h - 1);
+  const hh = hit.kind === "start" ? hit.h : Math.min(23, hit.h - 1);
   return [{
-    id: "start_end_shift", family: "startend", group: 1, key: `g3:${t.day}:${t.kind}:${t.h}`, mark: t.kind === "start" ? "sunrise" : "moon",
-    headline, context: ctx, short: { headline: short, context: sctx },
+    id: "start_end_shift", family: "startend", group: 1, key: `g3:${hit.day}:${hit.kind}:${hit.h}`, mark: hit.kind === "start" ? "sunrise" : "moon",
+    headline: on(tn(kind, n, { cw })), context: t(`ins.${hit.kind}.usual.${usualForm(u)}`, { w: usualWord(u) }),
+    short: { headline: on(t(`${kind}.short`, { cw })), context: t(`ins.${hit.kind}.usual.num`, { w: hu }) },
     visual: { kind: "when24", hours: hrs, span: [hh, hh + 1] },
-    tip: [`${d.basisTip}，平时${t.kind === "start" ? "开始" : "停下"}的时间在${usualWord(t.kind === "start" ? uf : ul)}`, "一小时里用了 2 分钟以上才算在用"],
-    w: 0.7, strength: Math.abs(t.delta) / 4, sig: true,
+    tip: [t(`ins.${hit.kind}.tip`, { basis: d.basisTip, w: usualWord(u) }), t("ins.hourRule")],
+    w: 0.7, strength: n / 4, sig: true,
   }];
 }
 
@@ -585,13 +573,15 @@ function g4(c: InsightCtx, d: D): Cand[] {
     for (let i = 0; i < 5; i++) for (const a of b.hourApps[i] ?? []) drv.set(a.app.id, { app: a.app, s: (drv.get(a.app.id)?.s ?? 0) + a.seconds });
     const top = [...drv.values()].sort((p, q) => q.s - p.s)[0];
     const dom = top && top.s / xv >= 0.5 ? top : null;
+    const last = nth > 1 && prevLate ? t("ins.last", { date: md(prevLate) }) : "";
+    const p = { dur: tot(xv), h: lastHour(r.anchor) + 1 };
     return [{
       id: "late_night", family: "late", group: 1, key: `g4:${r.anchor}`, mark: dom ? appSubject(dom.app) : "moon",
-      headline: `凌晨还用了 ${B(tot(xv))}，${nth > 1 ? `这个月第 ${nth} 次了` : "这个月头一回"}`,
-      context: nth > 1 && prevLate ? `上次 ${md(prevLate)}` : "",
-      short: { headline: `凌晨用了 ${B(tot(xv))}`, context: nth > 1 && prevLate ? `上次 ${md(prevLate)}` : "" },
+      headline: nth > 1 ? tn("ins.late.nth", nth, p) : t("ins.late.first", p),
+      context: last,
+      short: { headline: t("ins.late.short", p), context: last },
       visual: { kind: "when24", hours: d.hoursOf(r.anchor), span: [0, Math.min(5, lastHour(r.anchor) + 1)] },
-      tip: [`半夜 12 点到早上 5 点之间用了 ${tot(xv)}，最晚到凌晨 ${lastHour(r.anchor) + 1} 点${dom ? `，大多在 ${nm(dom.app)}` : ""}`, "这段时间用了 20 分钟以上才算"],
+      tip: [dom ? t("ins.late.tip.app", { ...p, name: nm(dom.app) }) : t("ins.late.tip", p), t("ins.late.rule")],
       w: 0.75, strength: xv / H + (nth >= 3 ? 0.2 : 0), sig: true,
     }];
   }
@@ -602,12 +592,11 @@ function g4(c: InsightCtx, d: D): Cand[] {
   const wins = windowStarts(r).slice(1).filter((ws) => ws >= sd(r.start, -28));
   const prevN = wins.map((ws) => daysBetween(ws, sd(ws, d.len - 1)).filter((x) => lateOf(x) >= TH).length);
   const pm = mean(prevN);
-  const unit = d.range ? "段" : "周";
   return [{
     id: "late_night", family: "late", group: 1, key: `g4w:${nights.length}`, mark: "moon",
-    headline: `${d.pnoun}有 ${B(`${nights.length} 个晚上`)}用到凌晨`, context: `最晚到凌晨 ${latest} 点`,
-    short: { headline: `${B(`${nights.length} 晚`)}用到凌晨`, context: `最晚 ${latest} 点` },
-    tip: [`${nights.map(d.dayWord).join("、")}`, prevN.length ? `前 ${prevN.length} ${unit}分别有 ${prevN.join("、")} 个晚上` : "", "半夜 12 点到早上 5 点之间用了 20 分钟以上才算"].filter(Boolean),
+    headline: tn("ins.nights", nights.length, { period: d.pnounIn }), context: t("ins.nights.latest", { h: latest }),
+    short: { headline: tn("ins.nights.short", nights.length), context: t("ins.nights.latest.short", { h: latest }) },
+    tip: [list(nights.map(d.dayWord)), prevN.length ? tn(d.range ? "ins.nights.before.range" : "ins.nights.before.week", prevN.length, { list: list(prevN) }) : "", t("ins.nights.rule")].filter(Boolean),
     w: 0.75, strength: nights.length / 3 - pm / 4 + 0.2, sig: nights.length > pm + 1,
   }];
 }
@@ -641,15 +630,17 @@ function g5(c: InsightCtx, d: D): Cand[] {
   const lastClock = gp.last <= 18 ? gp.last + 5 : gp.last - 19;
   const isToday = r.anchor === r.today;
   const left = gp.last <= 18
-    ? lastClock >= 18 ? `${isToday ? "昨晚" : "前一晚"} ${lastClock - 12} 点多` : `${isToday ? "昨天" : "前一天"}${clockWord(lastClock)}多`
-    : lastClock === 0 ? "半夜 12 点多" : `凌晨 ${lastClock} 点多`;
+    ? lastClock >= 18
+      ? t(isToday ? "ins.gap.left.lastNight" : "ins.gap.left.nightBefore", { h: lastClock - 12 })
+      : t(isToday ? "ins.gap.left.yesterday" : "ins.gap.left.dayBefore", { cw: clockWord(lastClock) })
+    : lastClock === 0 ? t("ins.gap.left.midnight") : t("ins.gap.left.early", { h: lastClock });
   const back = gp.first - 19;
   return [{
     id: "rest_gap", family: "gap", group: 1, key: `g5:${r.anchor}:${gp.g}`, mark: "moon",
-    headline: `${left}离开电脑，隔了 ${B(`${gp.g} 小时`)}才回来`, context: `平时 ${u} 小时`,
-    short: { headline: `离开电脑 ${B(`${gp.g} 小时`)}`, context: `平时 ${u} 小时` },
+    headline: tn("ins.gap", gp.g, { left }), context: tn("ins.usualHours", u),
+    short: { headline: tn("ins.gap.short", gp.g), context: tn("ins.usualHours", u) },
     visual: { kind: "pair", now: gp.g, usual: u },
-    tip: [`${clockWord(back)}回来`, `${d.basisTip}，晚上平时离开 ${u} 小时左右`],
+    tip: [t("ins.gap.back", { cw: clockWord(back) }), tn("ins.gap.tip", u, { basis: d.basisTip })],
     w: 0.55, strength: Math.abs(diff) / 3, sig,
   }];
 }
@@ -668,25 +659,25 @@ function g6(c: InsightCtx, d: D): Cand[] {
   if (d.day) {
     cur = top3(d.periodSec);
     usualVals = d.baseDays.map((x) => {
-      const vals = c.b.trends.map((t) => d.tVal(t.app.id, x)).sort((a, b) => b - a);
-      const t = d.dailyOf(x);
-      return t > 0 ? Math.min(1, sum(vals.slice(0, 3)) / t) : 0;
+      const vals = c.b.trends.map((a) => d.tVal(a.app.id, x)).sort((a, b) => b - a);
+      const all = d.dailyOf(x);
+      return all > 0 ? Math.min(1, sum(vals.slice(0, 3)) / all) : 0;
     }).filter((v) => v > 0);
   } else {
     cur = top3(d.cmp.cur);
-    usualVals = d.cmp.weeks.map((m) => top3(m)).filter((t) => t.total > 0).map((t) => t.share);
+    usualVals = d.cmp.weeks.map((m) => top3(m)).filter((x) => x.total > 0).map((x) => x.share);
   }
   if (cur.total < H || usualVals.length < 2) return [];
   const u = mean(usualVals);
   const diff = (cur.share - u) * 100;
   const names = cur.ids.map((id) => (d.apps.get(id) ? nm(d.apps.get(id)!) : "?"));
-  const clause = diff <= -8 ? "，时间比平时分散" : diff >= 8 ? "，比平时更集中" : "";
+  const f = frac(cur.share);
   return [{
     id: "concentration", family: "conc", group: 1, key: `g6:${Math.round(cur.share * 20)}`, mark: "layers",
-    headline: `最常用的 3 个应用占了 ${B(frac(cur.share))}${clause}`, context: `平时占${frac(u).endsWith("%") ? " " : ""}${frac(u)}`,
-    short: { headline: `前 3 个应用 ${B(frac(cur.share))}`, context: `平时 ${Math.round(u * 100)}%` },
+    headline: t(diff <= -8 ? "ins.top3.spread" : diff >= 8 ? "ins.top3.close" : "ins.top3", { f }), context: t(fracOf(u * 100).k === "pct" ? "ins.top3.usual.pct" : "ins.top3.usual.word", { f: frac(u) }),
+    short: { headline: t("ins.top3.short", { f }), context: t("ins.top3.usual.short", { p: Math.round(u * 100) }) },
     visual: { kind: "pair", now: cur.share, usual: u },
-    tip: [`${names.join("、")}，一共占 ${Math.round(cur.share * 100)}%，平时 ${Math.round(u * 100)}%`],
+    tip: [t("ins.top3.tip", { list: list(names), p: Math.round(cur.share * 100), u: Math.round(u * 100) })],
     w: 0.6, strength: Math.abs(diff) / 15, sig: Math.abs(diff) >= 8,
   }];
 }
@@ -706,18 +697,18 @@ function g8(c: InsightCtx, d: D): Cand[] {
   const s = spanOf(d.hoursOf(y), d.hoursOf(c.r.today));
   const base = d.baseDays.map((dd) => spanOf(d.hoursOf(dd), d.hoursOf(sd(dd, 1)))).filter((v): v is NonNullable<typeof v> => !!v);
   const uf = median(base.map((v) => v.first));
-  let startTxt = "";
-  if (s && base.length >= 5) {
-    if (s.first - Math.ceil(uf) >= 2) startTxt = `，${clockWord(s.first)}才开始`;
-    else if (s.first - Math.floor(uf) <= -2) startTxt = `，${clockWord(s.first)}就开始了`;
-  }
   const r = x / u;
-  const headline = r < 0.9 ? `昨天只用了 ${B(tot(x))}${startTxt || `，${vs(x, u, "平时")}`}` : `昨天用了 ${B(tot(x))}，${vs(x, u, "平时")}`;
+  let start: "late" | "early" | "" = "";
+  if (s && base.length >= 5) start = s.first - Math.ceil(uf) >= 2 ? "late" : s.first - Math.floor(uf) <= -2 ? "early" : "";
+  const headline = r < 0.9 && s && start
+    ? t(`ins.yesterday.${start}`, { dur: tot(x), cw: clockWord(s.first) })
+    : t(r < 0.9 ? "ins.yesterday.less" : "ins.yesterday", { dur: tot(x), vs: vs(x, u, { id: "usual" }) });
+  const usual = t("ins.usual", { dur: tot(u) });
   return [{
     id: "yesterday_recap", family: "recap", group: 1, key: `g8:${y}`, mark: "calendar",
-    headline, context: `平时 ${tot(u)}`, short: { headline: `昨天 ${B(tot(x))}`, context: `平时 ${tot(u)}` },
+    headline, context: usual, short: { headline: t("ins.total.short", { period: t("date.yesterday"), dur: tot(x) }), context: usual },
     visual: { kind: "pair", now: x, usual: u },
-    tip: [`平时 = 昨天之前 4 周里用过电脑的 ${bd.length} 天，平均每天 ${tot(u)}`],
+    tip: [tn("ins.yesterday.tip", bd.length, { dur: tot(u) })],
     w: 0.6, strength: Math.max(Math.abs(1 - r) * 1.5, k <= 5 ? 0.8 : 0) + 0.3, sig: k <= 5 || Math.abs(1 - r) >= 0.25,
   }];
 }
@@ -725,10 +716,10 @@ function g8(c: InsightCtx, d: D): Cand[] {
 /** G9 the first app of the day, when it is not one of the usual first apps. */
 function g9(c: InsightCtx, d: D): Cand[] {
   if (!d.day || d.morning) return [];
-  const list = c.b.hourApps;
-  const fh = list.findIndex((l, h) => h >= 5 && l.length > 0 && l[0].seconds >= 10 * M && !SYS.test(l[0].app.name));
+  const hours = c.b.hourApps;
+  const fh = hours.findIndex((l, h) => h >= 5 && l.length > 0 && l[0].seconds >= 10 * M && !SYS.test(l[0].app.name));
   if (fh < 0) return [];
-  const a = list[fh][0];
+  const a = hours[fh][0];
   const usual = [...c.x.usualFirst.values()].filter((v): v is AppUsage => !!v).map((v) => v.app.id);
   if (usual.length < 4) return [];
   if (usual.filter((id) => id === a.app.id).length / usual.length >= 0.25) return [];
@@ -739,10 +730,10 @@ function g9(c: InsightCtx, d: D): Cand[] {
   const name = nm(a.app);
   return [{
     id: "first_app", family: "first", group: 1, key: `g9:${a.app.id}`, subject: appSubject(a.app), mark: appSubject(a.app),
-    headline: `${d.noun}先打开的是 ${N(name)}，${clockWord(fh)}`, context: uApp ? `平时先开 ${nm(uApp)}` : "",
-    short: { headline: `先开 ${N(name)}`, context: uApp ? `平时 ${nm(uApp)}` : "" },
+    headline: t("ins.first", { period: d.nounIn, name, cw: clockWord(fh) }), context: uApp ? t("ins.first.usual", { name: nm(uApp) }) : "",
+    short: { headline: t("ins.first.short", { name }), context: uApp ? t("ins.first.usual.short", { name: nm(uApp) }) : "" },
     visual: { kind: "when24", hours: d.appHours(a.app.id), span: [fh, fh + 1] },
-    tip: [`前 7 天每天先打开的：${[...c.x.usualFirst.values()].filter((v): v is AppUsage => !!v).map((v) => nm(v.app)).join("、")}`],
+    tip: [t("ins.first.tip", { list: list([...c.x.usualFirst.values()].filter((v): v is AppUsage => !!v).map((v) => nm(v.app))) })],
     to: `/app/${a.app.id}`, w: 0.45, strength: 0.85, sig: true,
   }];
 }
@@ -758,8 +749,8 @@ function gRoll(_c: InsightCtx, d: D): Cand[] {
   const p = mean(prev);
   return [{
     id: "roll_total", family: "total", group: 2, key: `roll:${Math.round((a - p) / 600)}`, mark: "sigma", pin: true,
-    headline: `最近一周每天用 ${B(tot(a))}，${vs(a, p, "之前")}`, context: `之前每天 ${tot(p)}`,
-    short: { headline: `最近每天 ${B(tot(a))}`, context: `之前 ${tot(p)}` },
+    headline: t("ins.roll", { dur: tot(a), vs: vs(a, p, { id: "before" }) }), context: t("ins.beforePerDay", { dur: tot(p) }),
+    short: { headline: t("ins.roll.short", { dur: tot(a) }), context: t("ins.before", { dur: tot(p) }) },
     visual: { kind: "spark14", values: daysBetween(sd(d.y1, -13), d.y1).map((x) => (d.rec(x) ? d.dailyOf(x) : null)) },
     tip: [d.basisTip],
     w: 1, strength: 0, sig: false,
@@ -773,9 +764,7 @@ function aMovers(_c: InsightCtx, d: D): Cand[] {
   const ids = new Set<number>([...cm.cur.keys(), ...cm.base.keys()]);
   const minAbs = cm.mode === "week" ? 30 * M : 15 * M;
   const scale = 1.5 * H;
-  const ref = d.ref;
-  const tagRef = cm.mode === "roll" ? "之前每天" : ref;
-  const shortRef = cm.mode === "roll" ? "之前" : "平时";
+  const roll = cm.mode === "roll";
   for (const id of ids) {
     const app = d.apps.get(id);
     if (!app || SYS.test(app.name) || INSTALLER.test(app.name)) continue;
@@ -790,9 +779,9 @@ function aMovers(_c: InsightCtx, d: D): Cand[] {
     const up = dd > 0;
     const name = nm(app);
     let visual: Visual = { kind: "pair", now: xv, usual: bv, live: d.liveDay };
-    let where = "";
+    let part = "";
     let note = "";
-    if (cm.mode === "roll") {
+    if (roll) {
       visual = { kind: "spark14", values: spark(d, id, d.y1) };
     } else if (cm.mode === "day" && up && !d.liveDay) {
       // concentrated rise: ≥ 60% of the gain inside ≤ 3 adjacent hours → show when
@@ -806,21 +795,23 @@ function aMovers(_c: InsightCtx, d: D): Cand[] {
         }
         if (best.v >= 0.6 * dd) {
           visual = { kind: "when24", hours: ah, span: [best.s, best.s + best.n] };
-          where = `，大多在${spanPart(best.s, best.s + best.n)}`;
-          note = `多在${spanWord(best.s, best.s + best.n)}`;
+          part = spanPart(best.s, best.s + best.n);
+          note = t("ins.app.when", { span: spanWord(best.s, best.s + best.n) });
         }
       }
     }
-    const phrase = vs(xv, bv, ref);
+    const p = { name, dur: tot(xv), vs: vs(xv, bv, d.ref) };
+    const usual = { dur: tot(bv) };
     let headline: string;
-    if (cm.mode === "roll") headline = `${N(name)} 最近每天 ${B(tot(xv))}，${phrase}`;
-    else if (cm.mode === "week") headline = `${N(name)} ${d.pnoun} ${B(tot(xv))}，${phrase}`;
-    else if (up) headline = `${N(name)} 用了 ${B(tot(xv))}，${phrase}${where}`;
-    else headline = phrase === "几乎没开" ? `${N(name)} 几乎没开，只用了 ${B(tot(xv))}` : `${N(name)} 只用了 ${B(tot(xv))}，${phrase}`;
+    if (xv <= 0) headline = t(roll ? "ins.app.zero.roll" : cm.mode === "week" ? "ins.app.zero.period" : "ins.app.zero", { name, period: d.pnounIn });
+    else if (roll) headline = t("ins.app.roll", p);
+    else if (cm.mode === "week") headline = t("ins.app.period", { ...p, period: d.pnounIn });
+    else if (up) headline = part ? t("ins.app.up.part", { ...p, part }) : t("ins.app.up", p);
+    else headline = t(vsStep(xv, bv) === "none" ? "ins.app.none" : "ins.app.down", p);
     out.push({
       id: up ? "app_riser" : "app_faller", family: up ? "riser" : "faller", group: 2, key: `a1:${id}:${Math.round(dd / 600)}`,
-      subject: appSubject(app), mark: appSubject(app), headline, context: `${tagRef} ${tot(bv)}`,
-      short: { headline: cm.mode === "roll" ? `${N(name)} 每天 ${B(tot(xv))}` : `${N(name)} ${B(tot(xv))}`, context: `${shortRef} ${tot(bv)}` },
+      subject: appSubject(app), mark: appSubject(app), headline, context: roll ? t("ins.beforePerDay", usual) : refTag(d.ref, tot(bv)),
+      short: { headline: t(roll ? "ins.app.perDay" : "ins.app.short", p), context: t(roll ? "ins.before" : "ins.usual", usual) },
       visual,
       tip: [note, d.basisTip].filter(Boolean),
       to: `/app/${id}`, w: 0.8, strength: Math.abs(dd) / scale, sig: Math.abs(dd) >= minAbs && rel >= 0.25,
@@ -838,19 +829,21 @@ function aYoung(c: InsightCtx, d: D): Cand[] {
     const age = dayDiff(r.refDay, n.firstSeen) + 1;
     const cum = n.seconds;
     if (age > 45 || cum < 5 * H) continue;
-    const t = d.trendBy.get(n.app.id);
+    const trend = d.trendBy.get(n.app.id);
     const days = daysBetween(n.firstSeen, r.refDay);
-    const used = t ? days.filter((x) => d.tVal(n.app.id, x) > 0).length : 0;
+    const used = trend ? days.filter((x) => d.tVal(n.app.id, x) > 0).length : 0;
     const name = nm(n.app);
     const roll = d.cmp.mode === "roll";
-    const avg = roll ? d.cmp.cur.get(n.app.id) ?? 0 : 0;
+    const avg = { dur: tot(roll ? d.cmp.cur.get(n.app.id) ?? 0 : 0) };
+    const since = { date: md(n.firstSeen) };
+    const p = { dur: durShort(cum), days: age, used };
     out.push({
       id: "young_app", family: "young", group: 2, key: `a3:${n.app.id}:${Math.floor(cum / (5 * H))}`, subject: appSubject(n.app), mark: appSubject(n.app),
-      headline: `${N(name)} ${ago(age)}前才开始用，已经用了 ${B(amt(cum))}`,
-      context: roll ? `最近每天 ${tot(avg)}` : `${md(n.firstSeen)} 开始用`,
-      short: { headline: `${N(name)} 共 ${B(amt(cum))}`, context: roll ? `每天 ${tot(avg)}` : `${md(n.firstSeen)} 起` },
-      visual: t ? { kind: "spark14", values: spark(d, n.app.id, r.refDay) } : undefined,
-      tip: [`一共 ${durShort(cum)}，${age} 天里有 ${used} 天用过${used ? `，用的那些天平均 ${tot(cum / used)}` : ""}`],
+      headline: t("ins.young", { name, ago: ago(age), amt: amt(cum) }),
+      context: roll ? t("ins.young.perDay", avg) : t("ins.young.since", since),
+      short: { headline: t("ins.young.short", { name, amt: amt(cum) }), context: roll ? t("ins.perDay", avg) : t("ins.since", since) },
+      visual: trend ? { kind: "spark14", values: spark(d, n.app.id, r.refDay) } : undefined,
+      tip: [used ? t("ins.young.tip.avg", { ...p, avg: tot(cum / used) }) : t("ins.young.tip", p)],
       to: `/app/${n.app.id}`, w: 0.8, strength: Math.min(1.5, cum / (20 * H)) * (age <= 30 ? 1 : 0.75), sig: true,
     });
   }
@@ -860,8 +853,8 @@ function aYoung(c: InsightCtx, d: D): Cand[] {
 /** A4 the first ever use of an app inside the period. */
 function aNew(c: InsightCtx, d: D): Cand[] {
   if (d.morning) return [];
-  const list = c.b.newApps.filter((n) => n.seconds >= 10 * M && !INSTALLER.test(n.app.name) && !INSTALLER.test(nm(n.app)) && !SYS.test(n.app.name));
-  return list.map((n) => {
+  const found = c.b.newApps.filter((n) => n.seconds >= 10 * M && !INSTALLER.test(n.app.name) && !INSTALLER.test(nm(n.app)) && !SYS.test(n.app.name));
+  return found.map((n) => {
     const ah = d.day ? d.appHours(n.app.id) : zero24();
     const fh = ah.findIndex((v) => v > 0);
     let lh = fh;
@@ -869,11 +862,11 @@ function aNew(c: InsightCtx, d: D): Cand[] {
     const name = nm(n.app);
     return {
       id: "new_app", family: "new", group: 2, key: `a4:${n.app.id}`, subject: appSubject(n.app), mark: appSubject(n.app),
-      headline: `第一次用 ${N(name)}，用了 ${B(tot(n.seconds))}`,
-      context: d.day && fh >= 0 ? `${clockWord(fh)}开始` : `${d.dayWord(n.firstSeen)}开始`,
-      short: { headline: `新应用 ${N(name)}`, context: d.day && fh >= 0 ? `${fh} 点起` : `${d.dayWord(n.firstSeen)}起` },
+      headline: t("ins.new", { name, dur: tot(n.seconds) }),
+      context: t("ins.new.start", { at: d.day && fh >= 0 ? clockWord(fh) : d.dayWord(n.firstSeen) }),
+      short: { headline: t("ins.new.short", { name }), context: d.day && fh >= 0 ? t("ins.new.fromHour", { h: fh }) : t("ins.new.fromDay", { day: d.dayWord(n.firstSeen) }) },
       visual: d.day && fh >= 0 ? { kind: "when24", hours: ah, span: [fh, lh + 1] } : undefined,
-      tip: [`${md(n.firstSeen)} 第一次用`, "安装程序不算"],
+      tip: [t("ins.new.tip", { date: md(n.firstSeen) }), t("ins.new.rule")],
       to: `/app/${n.app.id}`, w: 0.8, strength: n.seconds / H, sig: true,
     } satisfies Cand;
   });
@@ -885,24 +878,25 @@ function aComeback(c: InsightCtx, d: D): Cand[] {
   if (d.morning || (d.range && d.len > 62)) return [];
   const out: Cand[] = [];
   const si = d.tIdx(c.r.start);
-  for (const t of c.b.trends) {
-    const xv = d.periodSec.get(t.app.id) ?? 0;
-    if (xv < 15 * M || SYS.test(t.app.name)) continue;
+  for (const a of c.b.trends) {
+    const xv = d.periodSec.get(a.app.id) ?? 0;
+    if (xv < 15 * M || SYS.test(a.app.name)) continue;
     let last = -1;
-    for (let i = Math.min(si, t.series.length) - 1; i >= 0; i--) if (t.series[i] > 0) { last = i; break; }
+    for (let i = Math.min(si, a.series.length) - 1; i >= 0; i--) if (a.series[i] > 0) { last = i; break; }
     let gap: number;
     if (last >= 0) gap = si - last - 1;
-    else if ((c.x.cum.get(t.app.id) ?? 0) - sum(t.series) > 120 && d.ageOf(t.app.id) == null) gap = Math.max(si, 90);
+    else if ((c.x.cum.get(a.app.id) ?? 0) - sum(a.series) > 120 && d.ageOf(a.app.id) == null) gap = Math.max(si, 90);
     else continue;
     if (gap < 14) continue;
-    const name = nm(t.app);
+    const name = nm(a.app);
+    const before = last >= 0 ? t("ins.last", { date: md(sd(c.b.trendStart, last)) }) : "";
     out.push({
-      id: "comeback_app", family: "comeback", group: 2, key: `a5:${t.app.id}`, subject: appSubject(t.app), mark: appSubject(t.app),
-      headline: `隔了${ago(gap)}又打开 ${N(name)}，用了 ${B(tot(xv))}`,
-      context: last >= 0 ? `上次 ${md(sd(c.b.trendStart, last))}` : "三个多月没开过",
-      short: { headline: `又用 ${N(name)}`, context: last >= 0 ? `上次 ${md(sd(c.b.trendStart, last))}` : "三个多月没开" },
-      tip: ["隔了两周以上、用了 15 分钟以上才算"],
-      to: `/app/${t.app.id}`, w: 0.75, strength: Math.min(1, gap / 60) * Math.min(1, xv / (30 * M)) + 0.2, sig: true,
+      id: "comeback_app", family: "comeback", group: 2, key: `a5:${a.app.id}`, subject: appSubject(a.app), mark: appSubject(a.app),
+      headline: t("ins.back", { ago: ago(gap), name, dur: tot(xv) }),
+      context: before || t("ins.back.long"),
+      short: { headline: t("ins.back.short", { name }), context: before || t("ins.back.long.short") },
+      tip: [t("ins.back.rule")],
+      to: `/app/${a.app.id}`, w: 0.75, strength: Math.min(1, gap / 60) * Math.min(1, xv / (30 * M)) + 0.2, sig: true,
     });
   }
   return out;
@@ -912,26 +906,26 @@ function aComeback(c: InsightCtx, d: D): Cand[] {
 function aDropped(c: InsightCtx, d: D): Cand[] {
   const end = d.tIdx(c.r.refDay);
   const out: Cand[] = [];
-  for (const t of c.b.trends) {
-    if (SYS.test(t.app.name)) continue;
+  for (const a of c.b.trends) {
+    if (SYS.test(a.app.name)) continue;
     let last = -1;
-    for (let i = end; i >= 0; i--) if (t.series[i] > 0) { last = i; break; }
+    for (let i = end; i >= 0; i--) if (a.series[i] > 0) { last = i; break; }
     if (last < 0) continue;
     const n = end - last;
     if (n < 7) continue;
-    const prior = t.series.slice(Math.max(0, last - 27), last + 1);
+    const prior = a.series.slice(Math.max(0, last - 27), last + 1);
     const recN = prior.filter((_, k) => d.rec(sd(c.b.trendStart, Math.max(0, last - 27) + k))).length;
     const used = prior.filter((v) => v > 0).length;
     const avg = sum(prior) / Math.max(1, recN);
     if (used < 5 || avg < 20 * M) continue;
-    const name = nm(t.app);
+    const name = nm(a.app);
     out.push({
-      id: "dropped_app", family: "dropped", group: 2, key: `a6:${t.app.id}:${n}`, subject: appSubject(t.app), mark: appSubject(t.app),
-      headline: `${N(name)} 已经 ${B(`${n} 天`)}没打开了`, context: `以前每天 ${tot(avg)}`,
-      short: { headline: `${N(name)} ${B(`${n} 天`)}没开`, context: `以前 ${tot(avg)}` },
-      visual: { kind: "spark14", values: spark(d, t.app.id, c.r.refDay) },
-      tip: [`最后一次是 ${md(sd(c.b.trendStart, last))}`],
-      to: `/app/${t.app.id}`, w: 0.6, strength: Math.min(1, n / 14) * Math.min(1, avg / H) + 0.25, sig: true,
+      id: "dropped_app", family: "dropped", group: 2, key: `a6:${a.app.id}:${n}`, subject: appSubject(a.app), mark: appSubject(a.app),
+      headline: tn("ins.dropped", n, { name }), context: t("ins.dropped.was", { dur: tot(avg) }),
+      short: { headline: tn("ins.dropped.short", n, { name }), context: t("ins.dropped.was.short", { dur: tot(avg) }) },
+      visual: { kind: "spark14", values: spark(d, a.app.id, c.r.refDay) },
+      tip: [t("ins.dropped.tip", { date: md(sd(c.b.trendStart, last)) })],
+      to: `/app/${a.app.id}`, w: 0.6, strength: Math.min(1, n / 14) * Math.min(1, avg / H) + 0.25, sig: true,
     });
   }
   return out;
@@ -948,7 +942,7 @@ function aHour(c: InsightCtx, d: D): Cand[] {
     if (dd > top.dd && (d.ageOf(id) ?? 99) >= 28) top = { id, dd };
   }
   const seen = new Set<number>([top.id]);
-  for (const list of c.b.hourApps) for (const a of list) {
+  for (const hour of c.b.hourApps) for (const a of hour) {
     if (seen.has(a.app.id) || SYS.test(a.app.name)) continue;
     seen.add(a.app.id);
     const prof = d.profOf(a.app.id);
@@ -966,12 +960,12 @@ function aHour(c: InsightCtx, d: D): Cand[] {
     }
     if (!best) continue;
     const name = nm(a.app);
-    const sw = spanWord(best.s, best.s + best.n);
+    const p = { name, span: spanWord(best.s, best.s + best.n), dur: tot(best.x), usual: tot(best.u) };
     out.push({
       id: "app_hour", family: "apphour", group: 2, key: `a7:${a.app.id}:${best.s}`, subject: appSubject(a.app), mark: appSubject(a.app),
-      headline: `${N(name)} ${sw}用了 ${B(tot(best.x))}，${best.u < 5 * M ? "平时这时候几乎不开" : `平时这时候只有 ${tot(best.u)}`}`,
-      context: `平时这时候 ${tot(best.u)}`,
-      short: { headline: `${N(name)} ${sw}`, context: `平时 ${tot(best.u)}` },
+      headline: t(best.u < 5 * M ? "ins.hour.rare" : "ins.hour.low", p),
+      context: t("ins.hour.usual", { dur: p.usual }),
+      short: { headline: t("ins.hour.short", p), context: t("ins.usual", { dur: p.usual }) },
       visual: { kind: "when24", hours: ah, span: [best.s, best.s + best.n] },
       tip: [d.basisTip],
       to: `/app/${a.app.id}`, w: 0.7, strength: best.st, sig: true,
@@ -984,7 +978,7 @@ function aHour(c: InsightCtx, d: D): Cand[] {
 function webOk(c: InsightCtx, d: D): boolean {
   const web = c.b.web;
   if (!c.webEnabled || !web || web.fallback) return false;
-  const bIds = c.b.trends.filter((t) => BROWSERS.test(t.app.name)).map((t) => t.app.id);
+  const bIds = c.b.trends.filter((a) => BROWSERS.test(a.app.name)).map((a) => a.app.id);
   if (!bIds.length) return false;
   const curDays = d.day ? [c.r.anchor] : c.r.elapsed;
   const br = sum(curDays.flatMap((x) => bIds.map((id) => d.tVal(id, x))));
@@ -1000,21 +994,23 @@ function aSite(c: InsightCtx, d: D): Cand[] {
   const si = (x: string) => dayDiff(x, c.x.siteStart);
   const out: Cand[] = [];
   const curDays = d.day ? [c.r.anchor] : c.r.elapsed.filter(d.rec);
-  for (const t of c.x.siteTrends) {
-    const xv = (d.day ? 1 : curDays.length) * mean(curDays.map((x) => t.series[si(x)] ?? 0));
-    const bv = (d.day ? 1 : curDays.length) * mean(d.baseDays.map((x) => t.series[si(x)] ?? 0)) * d.frac;
+  for (const s of c.x.siteTrends) {
+    const xv = (d.day ? 1 : curDays.length) * mean(curDays.map((x) => s.series[si(x)] ?? 0));
+    const bv = (d.day ? 1 : curDays.length) * mean(d.baseDays.map((x) => s.series[si(x)] ?? 0)) * d.frac;
     const dd = xv - bv;
     const rel = Math.abs(dd) / Math.max(bv, 1);
     if (Math.abs(dd) < 10 * M || rel < 0.15 || !(bv > 0)) continue;
-    const name = siteLabel(t.site);
-    const sub: Subject = { kind: "site", id: t.site.id, icon: t.site.iconFile || undefined, name };
+    const name = siteLabel(s.site);
+    const sub: Subject = { kind: "site", id: s.site.id, icon: s.site.iconFile || undefined, name };
+    const p = { name, dur: tot(xv), vs: vs(xv, bv, { id: "usual" }) };
+    const usual = t("ins.usual", { dur: tot(bv) });
     out.push({
-      id: "site_shift", family: "site", group: 2, key: `a8:${t.site.id}:${Math.round(dd / 600)}`, subject: sub, mark: sub,
-      headline: `${N(name)} ${d.day ? "" : d.pnoun}看了 ${B(tot(xv))}，${vs(xv, bv, "平时")}`, context: `平时 ${tot(bv)}`,
-      short: { headline: `${N(name)} ${B(tot(xv))}`, context: `平时 ${tot(bv)}` },
+      id: "site_shift", family: "site", group: 2, key: `a8:${s.site.id}:${Math.round(dd / 600)}`, subject: sub, mark: sub,
+      headline: d.day ? t("ins.site.day", p) : t("ins.site.period", { ...p, period: d.pnounIn }), context: usual,
+      short: { headline: t("ins.app.short", p), context: usual },
       visual: { kind: "pair", now: xv, usual: bv, live: d.liveDay },
-      tip: [`平时 = 过去 4 周里用过电脑的 ${d.baseDays.length} 天`],
-      to: `/site/${t.site.id}`, w: 0.7, strength: Math.abs(dd) / (1.5 * H), sig: Math.abs(dd) >= 15 * M && rel >= 0.25,
+      tip: [tn("ins.basis.usual", d.baseDays.length)],
+      to: `/site/${s.site.id}`, w: 0.7, strength: Math.abs(dd) / (1.5 * H), sig: Math.abs(dd) >= 15 * M && rel >= 0.25,
     });
   }
   return out.sort((a, b) => b.strength - a.strength).slice(0, 2);
@@ -1070,15 +1066,16 @@ function rStreak(c: InsightCtx, d: D): Cand[] {
     const avg = total / n;
     if (avg < 10 * M) continue;
     const isRec = n >= best;
+    const since = { date: md(start) };
     const name = nm(app);
     const cells = daysBetween(sd(r.refDay, -13), r.refDay).map((dd) => (!d.rec(dd) ? "none" : v(dd) > 0 ? "on" : "off") as "on" | "off" | "none");
     out.push({
       id: "streak", family: "streak", group: 3, key: `r1:${id}:${n}`, subject: appSubject(app), mark: appSubject(app),
-      headline: `已经连着 ${B(`${n} 天`)}用 ${N(name)}`,
-      context: pending ? "今天还没开" : isRec ? `${md(start)} 起，历来最长` : `最长连着 ${best} 天`,
-      short: { headline: `连着 ${B(`${n} 天`)}`, context: pending ? "今天未开" : isRec ? `${md(start)} 起` : `最长 ${best} 天` },
+      headline: tn("ins.streak", n, { name }),
+      context: pending ? t("ins.streak.pending") : isRec ? t("ins.streak.record", since) : tn("ins.streak.longest", best),
+      short: { headline: tn("ins.streak.short", n), context: pending ? t("ins.streak.pending.short") : isRec ? t("ins.since", since) : tn("ins.streak.longest.short", best) },
       visual: { kind: "dots", cells },
-      tip: [`从 ${md(start)} 起，用的那些天平均 ${tot(avg)}`, "没开电脑的日子不算中断"],
+      tip: [t("ins.streak.tip", { ...since, dur: tot(avg) }), t("ins.streak.rule")],
       to: `/app/${id}`, w: 0.85, strength: Math.min(1, n / 30) * Math.min(1, avg / H) + (isRec ? 0.3 : 0), sig: true,
     });
   }
@@ -1091,21 +1088,22 @@ function rAppHigh(c: InsightCtx, d: D): Cand[] {
   const out: Cand[] = [];
   const i = d.tIdx(c.r.anchor);
   for (const a of c.b.apps.slice(0, 10)) {
-    const t = d.trendBy.get(a.app.id);
-    if (!t || a.seconds < 30 * M || SYS.test(a.app.name)) continue;
+    const trend = d.trendBy.get(a.app.id);
+    if (!trend || a.seconds < 30 * M || SYS.test(a.app.name)) continue;
     let j = i - 1;
-    while (j >= 0 && t.series[j] < a.seconds) j--;
+    while (j >= 0 && trend.series[j] < a.seconds) j--;
     const n = i - j;
     if (n < 21) continue;
     const name = nm(a.app);
-    const span = j >= 0 ? ago(n) : "三个多月";
+    const p = { name, dur: tot(a.seconds), ago: j >= 0 ? ago(n) : t("ins.ago.months3") };
+    const last = j >= 0 ? md(sd(c.b.trendStart, j)) : "";
     out.push({
       id: "app_n_day_high", family: "apphigh", group: 3, key: `r2:${a.app.id}:${c.r.anchor}`, subject: appSubject(a.app), mark: appSubject(a.app),
-      headline: `${N(name)} 用了 ${B(tot(a.seconds))}，${span}来最多的一天`,
-      context: j >= 0 ? `上次更多是 ${md(sd(c.b.trendStart, j))}` : "",
-      short: { headline: `${N(name)} ${span}来最多`, context: j >= 0 ? `上次 ${md(sd(c.b.trendStart, j))}` : "" },
+      headline: t("ins.high", p),
+      context: last && t("ins.high.last", { date: last }),
+      short: { headline: t("ins.high.short", p), context: last && t("ins.last", { date: last }) },
       visual: { kind: "spark14", values: spark(d, a.app.id, c.r.anchor) },
-      tip: [j >= 0 ? `${md(sd(c.b.trendStart, j))} 用了 ${tot(t.series[j])}` : ""],
+      tip: [last && t("ins.high.tip", { date: last, dur: tot(trend.series[j]) })],
       to: `/app/${a.app.id}`, w: 0.5, strength: Math.min(1.5, n / 90) * Math.min(1, a.seconds / H), sig: true,
     });
   }
@@ -1131,7 +1129,7 @@ function rRank(c: InsightCtx, d: D): Cand[] {
     if (!best || k < best.k) best = { day, k, short, vals, x, pos: (kS - 1) / Math.max(1, asc.length - 1) };
   }
   if (!best) return [];
-  const who = d.day ? d.noun : d.range && d.len > 7 ? `${md(best.day)} 这天` : d.dayWord(best.day);
+  const who = d.day ? d.noun : d.byDate ? t("ins.rank.who", { date: md(best.day) }) : d.dayWord(best.day);
   const lo = Math.min(...best.vals);
   const hi = Math.max(...best.vals);
   const med = median(best.vals);
@@ -1142,21 +1140,22 @@ function rRank(c: InsightCtx, d: D): Cand[] {
   let ctx: string;
   let sctx: string;
   if (end) {
-    const word = best.short ? "少" : "多";
-    headline = best.k === 1 ? `${who}是过去 3 个月用得最${word}的一天` : `过去 3 个月，只有 ${B(`${best.k - 1} 天`)}比${who}用得${word}`;
-    short = `3 个月里少有的${word}`;
-    ctx = best.short ? `最少那天 ${tot(lo)}` : `最多那天 ${tot(hi)}`;
-    sctx = best.short ? `最少 ${tot(lo)}` : `最多 ${tot(hi)}`;
+    const side = best.short ? "less" : "more";
+    const limit = { dur: tot(best.short ? lo : hi) };
+    headline = best.k === 1 ? t(`ins.rank.top.${side}`, { who }) : tn(`ins.rank.few.${side}`, best.k - 1, { who });
+    short = t(`ins.rank.short.${side}`);
+    ctx = t(`ins.rank.limit.${side}`, limit);
+    sctx = t(`ins.rank.limit.${side}.short`, limit);
   } else {
-    headline = `${who}用得不多不少，过去 3 个月一半的日子比它多`;
-    short = "不多不少的一天";
-    ctx = `一般一天 ${tot(med)}`;
+    headline = t("ins.rank.mid", { who });
+    short = t("ins.rank.mid.short");
+    ctx = t("ins.rank.typical", { dur: tot(med) });
     sctx = tot(med);
   }
   return [{
     id: "day_rank", family: "rank", group: 3, key: `r3:${best.day}:${best.k}`, mark: "calendar",
     headline, context: ctx, short: { headline: short, context: sctx },
-    tip: [`${md(best.day)} ${wdOf(best.day)}用了 ${tot(best.x)}`, `过去 3 个月里用过电脑的 ${best.vals.length} 天，一般一天 ${tot(med)}`],
+    tip: [t("ins.rank.tip.day", { day: dateText("date.mdNumW", best.day), dur: tot(best.x) }), tn("ins.rank.tip", best.vals.length, { dur: tot(med) })],
     w: d.day ? 0.6 : 0.4, strength: end ? 0.7 + (5 - best.k) * 0.1 : 0.3, sig: end,
   }];
 }
@@ -1169,7 +1168,7 @@ function rMilestone(c: InsightCtx, d: D): Cand[] {
   // window in which a crossing counts
   const wStart = d.liveDay ? sd(r.today, -6) : r.start;
   const wEnd = r.refDay;
-  const when = (day: string) => (!d.day ? d.dayWord(day) : day === r.today ? "今天" : day === d.y1 ? "昨天" : dayDiff(r.today, day) < 7 ? wdOf(day) : md(day));
+  const when = (day: string) => (!d.day ? d.dayIn(day) : day === r.today ? t("period.in.today") : day === d.y1 ? t("period.in.yesterday") : dayDiff(r.today, day) < 7 ? dateText("date.onWd", day) : t("period.in.day", dateParams(day)));
   // year total vs last year (Nov–Dec only)
   const Y = Number(r.refDay.slice(0, 4));
   const mon = Number(r.refDay.slice(5, 7));
@@ -1185,12 +1184,14 @@ function rMilestone(c: InsightCtx, d: D): Cand[] {
         if (!cross && acc >= prevTot) cross = day;
       }
       const ph = Math.round(prevTot / H);
+      const p = { y: Y, date: md(r.refDay), dur: durShort(acc), prev: durShort(prevTot) };
       if (cross && cross >= wStart && cross <= wEnd) {
+        const n = Math.round(acc / H);
         out.push({
           id: "year_total", family: "milestone", group: 3, key: `r4y:${Y}`, mark: "trophy",
-          headline: `今年一共用了 ${B(`${Math.round(acc / H)} 小时`)}，已经超过去年一整年`, context: `去年 ${ph} 小时，${when(cross)}超过`,
-          short: { headline: `今年 ${B(`${Math.round(acc / H)} 小时`)}，超过去年`, context: `${when(cross)}超过` },
-          tip: [`${Y} 年到 ${md(r.refDay)} 一共 ${durShort(acc)}，去年一整年 ${durShort(prevTot)}`],
+          headline: tn("ins.year", n), context: tn("ins.year.passed", ph, { when: when(cross) }),
+          short: { headline: tn("ins.year.short", n), context: t("ins.year.passed.short", { when: when(cross) }) },
+          tip: [t("ins.year.tip", p)],
           w: 0.8, strength: 1, sig: true,
         });
       } else if (!cross) {
@@ -1199,9 +1200,9 @@ function rMilestone(c: InsightCtx, d: D): Cand[] {
         if (gap > 0 && dayMean > 0 && gap < 3 * dayMean) {
           out.push({
             id: "year_total", family: "milestone", group: 3, key: `r4y:${Y}:near`, mark: "trophy",
-            headline: `今年再用 ${B(amt(gap))} 就赶上去年一整年了`, context: `去年 ${ph} 小时`,
-            short: { headline: `再 ${B(amt(gap))} 追平去年`, context: `去年 ${ph}h` },
-            tip: [`${Y} 年到 ${md(r.refDay)} 一共 ${durShort(acc)}，去年一整年 ${durShort(prevTot)}，还差 ${durShort(gap)}`],
+            headline: cap(t("ins.year.near", { amt: amt(gap) })), context: tn("ins.year.last", ph),
+            short: { headline: cap(t("ins.year.near.short", { amt: amt(gap) })), context: t("ins.year.last.short", { n: ph }) },
+            tip: [t("ins.year.near.tip", { ...p, gap: durShort(gap) })],
             w: 0.5, strength: 0.6, sig: false,
           });
         }
@@ -1224,9 +1225,9 @@ function rMilestone(c: InsightCtx, d: D): Cand[] {
       const f = firstOf.get(id);
       out.push({
         id: "milestone", family: "milestone", group: 3, key: `r4:${id}:${m}`, subject: appSubject(app), mark: appSubject(app),
-        headline: `${N(nm(app))} 一共用满 ${B(`${m} 小时`)}了`, context: f ? `从 ${md(f)} 开始用` : "",
-        short: { headline: `${N(nm(app))} 满 ${B(`${m} 小时`)}`, context: f ? `${md(f)} 起` : "" },
-        tip: [`一共 ${durShort(end)}`],
+        headline: tn("ins.sum", m, { name: nm(app) }), context: f ? t("ins.sum.since", { date: md(f) }) : "",
+        short: { headline: tn("ins.sum.short", m, { name: nm(app) }), context: f ? t("ins.since", { date: md(f) }) : "" },
+        tip: [t("ins.sum.tip", { dur: durShort(end) })],
         to: `/app/${id}`, w: 0.8, strength: 0.5 + 0.1 * k, sig: true,
       });
     });
@@ -1310,20 +1311,20 @@ function select(all: Insight[], n: number, morning: boolean): Insight[] {
 export function buildInsights(c: InsightCtx, limit: number): InsightResult {
   const d = derive(c);
   const { r } = c;
-  const basis = d.day ? "和你平时比" : d.range ? `和${d.ref}比` : "和前几周比";
+  const basis = d.day ? t("ins.vsYou") : !d.range ? t("ov.cats.vs.weeks") : d.nWin > 1 ? t("ov.cats.vs.spans") : tn("ov.cats.vs.prevDays", d.len);
   if (d.recordedAll < 7) return { groups: [], young: d.recordedAll, basis };
   const seen = r.live ? readSeen() : {};
   const y2 = sd(r.today, -2);
   let all: Insight[] = [];
-  for (const t of TEMPLATES) {
-    let list: Cand[] = [];
+  for (const template of TEMPLATES) {
+    let rows: Cand[] = [];
     try {
-      list = t(c, d);
+      rows = template(c, d);
     } catch (e) {
-      console.warn("insight template failed", t.name, e);
-      list = [];
+      console.warn("insight template failed", template.name, e);
+      logError(`insight ${template.name}`, e, "", "warn");
     }
-    for (const cand of list) {
+    for (const cand of rows) {
       const ins = mk(cand);
       const ds = seen[ins.key];
       if (ds && ds.includes(d.y1) && ds.includes(y2)) ins.score *= 0.6;
@@ -1333,7 +1334,7 @@ export function buildInsights(c: InsightCtx, limit: number): InsightResult {
   // G5 and a late start tell one fact twice (§9.5.3): keep the start
   if (d.day && all.some((i) => i.id === "start_end_shift" && i.key.includes(":start:") && i.key.includes(r.anchor))) all = all.filter((i) => i.id !== "rest_gap");
   const out = select(all, Math.max(1, limit), d.morning);
-  const labels: Record<Group, string> = { 1: d.day ? d.noun : d.pnoun, 2: d.cmp.mode === "roll" ? "最近一周" : "应用", 3: "小纪录" };
+  const labels: Record<Group, string> = { 1: d.day ? d.noun : d.pnoun, 2: d.cmp.mode === "roll" ? t("ins.group.roll") : t("common.apps"), 3: t("ins.group.records") };
   const rank = (a: Insight, b: Insight) => (a.pin !== b.pin ? (a.pin ? -1 : 1) : a.tier === b.tier ? b.score - a.score : a.tier === "sig" ? -1 : 1);
   const g1rank = (a: Insight, b: Insight) => G1_ORDER.indexOf(a.id) - G1_ORDER.indexOf(b.id);
   const groups = ([1, 2, 3] as Group[])

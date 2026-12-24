@@ -1,31 +1,29 @@
 //  ws心跳间隔
 const TEN_SECONDS_MS = 10 * 1000;
-//  焦点检测间隔
-const FOCUSED_CHECK_MS = 1000;
-//  自动重新通知间隔
-const RENOTIFY_MS = 10 * 1000;
+//  检查当前网页的间隔
+const CHECK_MS = 1000;
+//  一直停在同一个网页时，每隔这么久记一次（关掉浏览器最多丢这么多）
+const RECORD_MS = 60 * 1000;
 //  重连失败次数进入睡眠状态
 const RECONNECTFAIL_SLEEP = 5;
+//  没送出去的记录最多留多少条
+const FAIL_MAX = 500;
 //  Tai WS服务器URL
 const WSURL = 'ws://127.0.0.1:8908/TaiWebSentry';
 
 let webSocket = null;
 let isConnected = false;
-let isChromeFocused = true;
 let autoReConnectIntervalId = null;
 //  是否处于睡眠状态（来源Tai通知）
 let isSleep = false;
-//  焦点网页数据
-let activePage = {
-    url: '',
-    title: '',
-    icon: '',
-    startTime: '',
-    endTime: '',
-    duration: 0
-};
+//  正在计时的网页 { url, title, icon, startTime }；null：浏览器不在前台，或不计时
+let activePage = null;
 //  重连失败次数
 let reconnectFail = 0;
+//  没送出去的记录，连上后补发
+let notifyFailList = [];
+//  最近一次检查的编号
+let lastCheck = 0;
 
 init();
 
@@ -34,8 +32,8 @@ init();
  */
 function init() {
     connect();
-    startWatchFocus();
-    startRenofity();
+    checkPage();
+    setInterval(checkPage, CHECK_MS);
 }
 
 /**
@@ -50,38 +48,34 @@ function connect() {
         clearInterval(autoReConnectIntervalId);
         chrome.action.setIcon({ path: 'icons/socket-active.png' });
         keepAlive();
-        console.log("已连接Tai!");
+        console.log("Connected to Tai");
+        const list = notifyFailList;
+        notifyFailList = [];
+        list.forEach(notifyTai);
     };
     webSocket.onmessage = (event) => {
         console.log(event.data);
         if (event.data === 'sleep') {
             //  Tai：离开 / 锁屏 / 暂停 / 睡眠，结算当前网页并停止计时
             isSleep = true;
-            calDuration();
-            console.log("睡眠");
+            endPage();
+            console.log("Tai: away, stop counting");
         }
         else if (event.data === 'wake') {
             //  Tai：恢复计时，从现在起重新统计当前网页（不用等切换标签页）
             isSleep = false;
-            console.log("唤醒");
-            resumeActive();
+            console.log("Tai: back, count again");
+            checkPage();
         }
 
     };
     webSocket.onclose = (event) => {
         isConnected = false;
         chrome.action.setIcon({ path: 'icons/socket-inactive.png' });
-        console.warn('与Tai失去连接...');
+        console.warn('Lost the connection to Tai');
         webSocket = null;
         startAutoReConnect();
     };
-}
-
-function disconnect() {
-    if (isConnected && webSocket) {
-        webSocket.close();
-        isConnected = false;
-    }
 }
 
 function startAutoReConnect() {
@@ -89,12 +83,13 @@ function startAutoReConnect() {
     autoReConnectIntervalId = setInterval(
         () => {
             if (!isConnected) {
-                console.log("尝试重新连接Tai...")
+                console.log("Connecting to Tai again")
                 connect();
                 reconnectFail++;
                 //  达到重连失败阈值时进入睡眠状态
                 if (reconnectFail >= RECONNECTFAIL_SLEEP && !isSleep) {
                     isSleep = true;
+                    endPage();
                 }
             }
         },
@@ -124,65 +119,25 @@ function keepAlive() {
 
 //  Chrome functions
 
-//  监听Chrome选项卡切换事件
-chrome.tabs.onActivated.addListener(async function
-    (e) {
-    const tab = await getTab(e.tabId);
-    onActivePage(tab);
-}
-);
-
-//  监听Chrome选项卡更新事件
-chrome.tabs.onUpdated.addListener(function
-    (tabId, changeInfo, tab) {
-    if (changeInfo.status == 'complete' && tab.active) {
-        onActivePage(tab);
-    }
-}
-);
+//  切换标签页、网页加载、切换窗口时马上检查一次，不等下一秒
+chrome.tabs.onActivated.addListener(() => checkPage());
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (tab.active) checkPage();
+});
+chrome.windows.onFocusChanged.addListener(() => checkPage());
 
 /**
- * 通过TabId获取Tab
- * @param {Number} tabId TabId
- * @returns Tab
+ * 用户正在看的标签页：有焦点的那个浏览器窗口里选中的那一个
+ * @returns {Promise<ChromeTab|null>} null：浏览器不在前台
  */
-function getTab(tabId) {
-    return new Promise((resolve, reject) => {
-        chrome.tabs.get(
-            tabId,
-            function (e) {
-                resolve(e);
-            }
-        )
-    });
-}
-
-/**
- * 指示当前浏览器是否处于焦点中
- * @returns 焦点中返回true
- */
-function isFocused() {
-    return new Promise((resolve, reject) => {
-        chrome.windows.getCurrent(function (w) {
-            resolve(w.focused);
-        });
-    });
-
-}
-
-/**
- * 获取当前焦点Tab
- * @returns Tab Obj
- */
-function getCurrentTab() {
-    return new Promise((resolve, reject) => {
-        chrome.tabs.query({ active: true }, function (tab) {
-            if (tab && tab.length > 0) {
-                resolve(tab[0]);
-            }
-            else {
-                reject(tab);
-            }
+function getFocusedTab() {
+    return new Promise((resolve) => {
+        chrome.windows.getLastFocused({}, (w) => {
+            //  没有打开的窗口时会有 lastError，读一下避免报错
+            if (chrome.runtime.lastError || !w || !w.focused) return resolve(null);
+            chrome.tabs.query({ active: true, windowId: w.id }, (tabs) => {
+                resolve(chrome.runtime.lastError || !tabs ? null : tabs[0] ?? null);
+            });
         });
     });
 }
@@ -190,150 +145,59 @@ function getCurrentTab() {
 
 //  Tai functions
 
-//  通知失败的集合
-let notifyFailList = [];
-
 /**
- * 重新发送通知失败的数据（最早的一条）
+ * 看一眼用户现在在看哪个网页，和正在计时的不一样就结算、换成新的
  */
-function renotify() {
-    if (isConnected && webSocket && notifyFailList.length > 0) {
-        const item = notifyFailList[0];
-        notifyFailList.splice(0, 1);
-        notifyTai(item);
+async function checkPage() {
+    const check = ++lastCheck;
+    const tab = await getFocusedTab();
+    //  等结果时又开始了一次检查，以新的为准
+    if (check !== lastCheck) return;
+    const url = !isSleep && tab && tab.url ? tab.url : '';
+
+    if (!url || !activePage || activePage.url !== url) {
+        endPage();
+        if (url) {
+            activePage = { url, title: tab.title, icon: tab.favIconUrl, startTime: Date.now() };
+        }
+        return;
+    }
+    //  标题和图标在网页加载完才有
+    activePage.title = tab.title || activePage.title;
+    activePage.icon = tab.favIconUrl || activePage.icon;
+    if (Date.now() - activePage.startTime >= RECORD_MS) {
+        const page = activePage;
+        const seconds = endPage();
+        activePage = { ...page, startTime: page.startTime + seconds * 1000 };
     }
 }
 
 /**
- * 通知Tai更新数据
- * @param {*} data 统计数据
+ * 结算正在计时的网页并通知 Tai
+ * @returns {Number} 记了多少秒
  */
-function notifyTai(data = {
-    Url,
-    Title,
-    Icon,
-    Duration,
-    ActiveTime
-}) {
+function endPage() {
+    if (!activePage) return 0;
+    const { url: Url, title: Title, icon: Icon, startTime } = activePage;
+    activePage = null;
+    const Duration = Math.floor((Date.now() - startTime) / 1000);
+    if (Duration <= 0) return 0;
+    notifyTai({ Url, Title, Icon, Duration, ActiveTime: Math.floor(startTime / 1000) });
+    return Duration;
+}
+
+/**
+ * 通知Tai更新数据
+ * @param {*} data 统计数据 { Url, Title, Icon, Duration, ActiveTime }
+ */
+function notifyTai(data) {
     console.log("notify", data);
     if (isConnected && webSocket) {
         webSocket.send(JSON.stringify(data));
     }
     else {
-        // let item = notifyFailList.find(s => s.Url === data.Url);
-        // if (item) {
-        //     item.Duration += data.Duration;
-        // }
-        // else {
         notifyFailList.push(data);
-        // }
-
+        if (notifyFailList.length > FAIL_MAX) notifyFailList.shift();
         console.log("failList", notifyFailList)
     }
-}
-
-/**
- * 响应网页焦点切换
- * @param {ChromeTab} tab Tab
- */
-function onActivePage(tab) {
-    //  睡眠状态不处理
-    if (isSleep) return;
-
-    if (activePage && activePage.url) {
-        if (activePage.url !== tab.url) {
-            //  统计时间
-            calDuration();
-            setActive(tab);
-        }
-    }
-    else {
-        setActive(tab);
-    }
-}
-
-/**
- * 唤醒后重新开始统计当前焦点网页（浏览器有焦点时）
- */
-async function resumeActive() {
-    try {
-        if (!(await isFocused())) {
-            isChromeFocused = false;
-            return;
-        }
-        isChromeFocused = true;
-        const tab = await getCurrentTab();
-        activePage = null;
-        onActivePage(tab);
-    } catch (e) {
-        console.warn("唤醒后获取当前网页失败", e);
-    }
-}
-
-/**
- * 设置当前焦点网页数据
- * @param {*} tab Tab
- */
-function setActive(tab) {
-    const { url, title, favIconUrl: icon } = tab;
-    if (url) {
-        activePage = {
-            url, title, icon, startTime: new Date().getTime()
-        };
-    }
-    else {
-        activePage = null;
-    }
-}
-
-/**
- * 计算并通知焦点网页浏览时长
- */
-function calDuration() {
-    if (activePage && activePage.url) {
-        let duration = parseInt((new Date().getTime() - activePage.startTime) / 1000);
-        let activeTime = parseInt(activePage.startTime / 1000);
-        const { url: Url, title: Title, icon: Icon } = activePage;
-        activePage = null;
-        notifyTai({ Url, Title, Icon, Duration: duration, ActiveTime: activeTime });
-    }
-}
-
-/**
- * 启动焦点监听（用于检测用户是否处于浏览器中
- */
-function startWatchFocus() {
-    console.log("开始监听焦点");
-    setInterval(
-        async () => {
-            const focused = await isFocused();
-            if (focused) {
-                if (!isChromeFocused) {
-                    isChromeFocused = true;
-                    //  重置统计
-                    const tab = await getCurrentTab();
-                    onActivePage(tab);
-                    console.warn("重置统计")
-                }
-            }
-            else {
-                if (isChromeFocused) {
-                    isChromeFocused = false;
-                    //  更新时间
-                    calDuration();
-                    console.warn("更新时间")
-                }
-            }
-        },
-        FOCUSED_CHECK_MS
-    );
-}
-
-/**
- * 启动定时重新发送失败的数据通知
- */
-function startRenofity() {
-    setInterval(() => {
-        renotify();
-    }, RENOTIFY_MS);
 }

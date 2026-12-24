@@ -6,6 +6,7 @@
 //   显示已忽略的                                 switch
 // The submenu is a position:fixed child of the popover panel, so clicks in it count as "inside" for click-outside.
 import { computed, nextTick, ref, watch } from "vue";
+import { t } from "../../i18n";
 import { ALL_COLUMNS, type CatalogPrefs, type CatalogTab, type ColumnKey } from "../../lib/catalog";
 import Icon from "../Icon.vue";
 import { IconButton, Popover, Switch } from "../ui";
@@ -28,17 +29,17 @@ const subPos = ref({ left: 0, top: 0 });
 const SUB_W = 206;
 
 const names = computed<Record<ColumnKey, string>>(() => ({
-  cat: "分类",
-  last: "最近使用",
-  t: `${props.labels.t} 时长`,
+  cat: t("common.category"),
+  last: t("list.sort.last"),
+  t: t("apps.col.t", { period: props.labels.t }),
   cmp: props.labels.cmp,
-  ever: "一共",
+  ever: t("apps.col.ever"),
   tr: props.labels.tr,
-  share: "占比",
-  first: "第一次用",
-  nd: "用过几天",
-  pr: "常用时段",
-  sub: props.tab === "apps" ? "进程名" : "域名",
+  share: t("common.share"),
+  first: t("list.sort.first"),
+  nd: t("list.sort.nd"),
+  pr: t("apps.col.pr"),
+  sub: t(props.tab === "apps" ? "apps.col.process" : "apps.col.domain"),
 }));
 
 function placeSub() {
@@ -72,7 +73,7 @@ function setIgnored(v: boolean) {
 <template>
   <Popover v-model:open="open" placement="bottom" align="end" :offset="4">
     <template #trigger="{ toggle }">
-      <IconButton icon="more" title="更多" size="sm" variant="outline" :active="open" class="more" @click="toggle" />
+      <IconButton icon="more" :title="t('common.more')" size="sm" variant="outline" :active="open" class="more" @click="toggle" />
     </template>
     <div class="mm" role="menu" @keydown.esc="subOpen = false">
       <button
@@ -86,28 +87,28 @@ function setIgnored(v: boolean) {
         @mouseenter="showSub"
         @click="showSub"
       >
-        <Icon name="grid" :size="13" class="mic" />显示哪些列<Icon name="right" :size="12" class="ar" />
+        <Icon name="grid" :size="13" class="mic" />{{ t("apps.more.columns") }}<Icon name="right" :size="12" class="ar" />
       </button>
       <div class="sep" />
       <div class="ci sw" @mouseenter="subOpen = false" @click="setHidden(!prefs.showHidden)">
-        <span>{{ tab === "apps" ? "显示后台程序" : "显示本机地址" }}</span>
+        <span>{{ t(tab === "apps" ? "apps.more.hidden.app" : "apps.more.hidden.site") }}</span>
         <span class="n tnum">{{ hiddenTotal }}</span>
         <Switch :model-value="prefs.showHidden" size="sm" class="swc" @click.stop @update:model-value="setHidden" />
       </div>
       <div class="ci sw" @mouseenter="subOpen = false" @click="setIgnored(!prefs.showIgnored)">
-        <span>显示已忽略的</span>
+        <span>{{ t("apps.more.ignored") }}</span>
         <Switch :model-value="prefs.showIgnored" size="sm" class="swc" @click.stop @update:model-value="setIgnored" />
       </div>
 
       <div v-if="subOpen" class="sub" role="menu" :style="{ left: subPos.left + 'px', top: subPos.top + 'px', width: SUB_W + 'px' }">
         <div class="ci dis">
-          <span class="box fx"><Icon name="check" :size="10" :stroke="2.6" /></span>{{ tab === "apps" ? "应用名称" : "网站名称" }}<span class="ar fxw">固定</span>
+          <span class="box fx"><Icon name="check" :size="10" :stroke="2.6" /></span>{{ t(tab === "apps" ? "apps.col.name.app" : "apps.col.name.site") }}<span class="ar fxw">{{ t("apps.col.fixed") }}</span>
         </div>
         <button v-for="k in ALL_COLUMNS" :key="k" type="button" class="ci" role="menuitemcheckbox" :aria-checked="columns.includes(k)" @click="toggleCol(k)">
           <span class="box" :class="{ on: columns.includes(k) }"><Icon v-if="columns.includes(k)" name="check" :size="10" :stroke="2.6" /></span>{{ names[k] }}
         </button>
         <div class="sep" />
-        <button type="button" class="ci mu" @click="emit('reset')">恢复默认</button>
+        <button type="button" class="ci mu" @click="emit('reset')">{{ t("apps.more.reset") }}</button>
       </div>
     </div>
   </Popover>
@@ -119,7 +120,7 @@ function setIgnored(v: boolean) {
   height: 26px;
 }
 .mm {
-  width: 186px;
+  min-width: 186px;
 }
 .ci {
   display: flex;
@@ -187,7 +188,7 @@ button.ci:hover,
   flex: none;
   width: 14px;
   height: 14px;
-  border-radius: 4px;
+  border-radius: min(4px, 35%); /* never as round as a radio button */
   box-shadow: inset 0 0 0 1px var(--input-strong);
   color: var(--btn-primary-foreground);
 }

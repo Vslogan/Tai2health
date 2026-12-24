@@ -12,9 +12,14 @@ use anyhow::Result;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+use crate::app_names::{find_app, same_name};
+use crate::cleared::{Cleared, Writes};
 use crate::db::{fmt_dt, parse_dt, Db};
 use crate::filter::Filter;
+use crate::ledger::{clear_slots, id_csv, rows_text, Items};
 use crate::models::*;
+use crate::rules::{category_for, RuleKind};
+use crate::site_share::moved;
 use crate::timeutil::{day_floor, split_days, split_hours};
 
 /// `(bucket time, app, seconds)` rows for export.
@@ -77,6 +82,12 @@ pub(crate) fn merged_days(extra: &str) -> String {
 /// and every text date would sort after it.
 pub(crate) const ALL_LO: &str = "0000-01-01 00:00:00";
 pub(crate) const ALL_HI: &str = "9999-12-31 23:59:59";
+
+/// Set the stored totals of all apps and websites to what their rows add up to.
+pub(crate) const RECOUNT_TOTALS: &str = "
+UPDATE AppModels SET TotalTime=(SELECT COALESCE(SUM(Time),0) FROM DailyLogModels WHERE AppModelID=AppModels.ID);
+UPDATE WebSiteModels SET Duration=(SELECT COALESCE(SUM(Duration),0) FROM WebBrowseLogModels WHERE SiteId=WebSiteModels.ID);
+";
 
 /// `((stats_gen, epoch), app ids left out of statistics)`.
 pub(crate) type StatsMemo = ((u64, u64), Arc<HashSet<i64>>);
@@ -161,7 +172,7 @@ impl Db {
         Ok(format!(" AND {col} NOT IN ({})", v.iter().map(i64::to_string).collect::<Vec<_>>().join(",")))
     }
 
-    fn apps_changed(&self) {
+    pub(crate) fn apps_changed(&self) {
         self.stats_gen.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -195,25 +206,46 @@ impl Db {
         Ok(v)
     }
 
-    /// Insert if no app with this process name exists; returns the stored app.
+    /// Insert if no app with this process name exists (the category rules sort it then); returns the stored app. A row
+    /// whose name differs only by case takes this name: 1.x finds no other.
     pub fn ensure_app(&self, name: &str, description: &str, file: &str, icon_file: &str) -> Result<App> {
         let c = self.conn();
         if let Some(a) = app_by_name(&c, name)? {
-            return Ok(a);
+            if a.name == name || !same_name(&a.name, name) {
+                return Ok(a);
+            }
+            c.execute("UPDATE AppModels SET Name=?2 WHERE ID=?1", params![a.id, name])?;
+            self.apps_changed();
+            return Ok(App { name: name.into(), ..a });
         }
+        let category = category_for(&c, RuleKind::App, name, file);
         c.execute(
-            "INSERT INTO AppModels (Name, Alias, Description, File, CategoryID, IconFile, TotalTime) VALUES (?1,'',?2,?3,0,?4,0)",
-            params![name, description, file, icon_file],
+            "INSERT INTO AppModels (Name, Alias, Description, File, CategoryID, IconFile, TotalTime) VALUES (?1,'',?2,?3,?5,?4,0)",
+            params![name, description, file, icon_file, category],
         )?;
         self.apps_changed();
         Ok(app_by_name(&c, name)?.expect("just inserted"))
     }
 
-    /// Update the editable fields of an app (name/description/file/icon/category/alias).
-    pub fn update_app(&self, app: &App) -> Result<()> {
-        self.conn().execute(
-            "UPDATE AppModels SET Name=?2, Alias=?3, Description=?4, File=?5, CategoryID=?6, IconFile=?7 WHERE ID=?1",
-            params![app.id, app.name, app.alias, app.description, app.file, app.category_id, app.icon_file],
+    /// Store what Windows says about an app; an empty value keeps the stored one. Alias and category belong to the
+    /// user: only an app without a category whose path is read for the first time goes through the rules again.
+    pub fn set_app_meta(&self, id: i64, description: &str, file: &str, icon_file: &str) -> Result<()> {
+        let c = self.conn();
+        let row: Option<(String, bool)> = c
+            .query_row(
+                "SELECT COALESCE(Name,''), COALESCE(File,'')='' AND COALESCE(CategoryID,0) NOT IN (SELECT ID FROM CategoryModels) FROM AppModels WHERE ID=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let category = match row {
+            Some((name, true)) if !file.is_empty() => category_for(&c, RuleKind::App, &name, file),
+            _ => 0,
+        };
+        c.execute(
+            "UPDATE AppModels SET Description=COALESCE(NULLIF(?2,''),Description), File=COALESCE(NULLIF(?3,''),File),
+             IconFile=COALESCE(NULLIF(?4,''),IconFile), CategoryID=CASE WHEN ?5>0 THEN ?5 ELSE CategoryID END WHERE ID=?1",
+            params![id, description, file, icon_file, category],
         )?;
         self.apps_changed();
         Ok(())
@@ -237,7 +269,10 @@ impl Db {
     // ---------------------------------------------------------- categories
 
     pub fn categories(&self) -> Result<Vec<Category>> {
-        let c = self.conn();
+        self.categories_in(&self.conn())
+    }
+
+    pub(crate) fn categories_in(&self, c: &Connection) -> Result<Vec<Category>> {
         let mut s = c.prepare(
             "SELECT ID, Name, IconFile, Color, IsDirectoryMath, Directories FROM CategoryModels ORDER BY ID",
         )?;
@@ -245,43 +280,19 @@ impl Db {
         Ok(v)
     }
 
+    /// [`Db::save_category`] for a new category without rules.
     pub fn create_category(&self, cat: &Category) -> Result<i64> {
-        let c = self.conn();
-        c.execute(
-            "INSERT INTO CategoryModels (Name, IconFile, Color, IsDirectoryMath, Directories) VALUES (?1,?2,?3,?4,?5)",
-            params![
-                cat.name,
-                cat.icon_file,
-                cat.color,
-                cat.is_directory_match as i64,
-                serde_json::to_string(&cat.directories)?
-            ],
-        )?;
-        Ok(c.last_insert_rowid())
+        Ok(self.save_category(&Category { id: 0, ..cat.clone() }, None, &[])?.id)
     }
 
-    pub fn update_category(&self, cat: &Category) -> Result<()> {
-        self.conn().execute(
-            "UPDATE CategoryModels SET Name=?2, IconFile=?3, Color=?4, IsDirectoryMath=?5, Directories=?6 WHERE ID=?1",
-            params![
-                cat.id,
-                cat.name,
-                cat.icon_file,
-                cat.color,
-                cat.is_directory_match as i64,
-                serde_json::to_string(&cat.directories)?
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Delete a category and move its apps back to "uncategorized".
+    /// Delete a category with its rules and websites and move its apps back to "uncategorized".
     pub fn delete_category(&self, id: i64) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
-        let moved = tx.execute("UPDATE AppModels SET CategoryID=0 WHERE CategoryID=?1", [id])?;
+        let moved = forget_category(&tx, id)?;
         let n = tx.execute("DELETE FROM CategoryModels WHERE ID=?1", [id])?;
         tx.commit()?;
+        self.titles_changed();
         log::info!("delete app category {id}: {n} deleted, {moved} app(s) moved to uncategorized");
         Ok(())
     }
@@ -291,7 +302,7 @@ impl Db {
     /// Record `seconds` of use of `process` starting at `start`.
     ///
     /// Splits across hour and day boundaries; caps each hour at 3600 s and each
-    /// day at 86400 s. Returns false if the app is unknown.
+    /// day at 86400 s. Leaves out what was cleared since ([`crate::cleared`]). Returns false if the app is unknown.
     pub fn record_app_duration(&self, process: &str, seconds: i64, start: NaiveDateTime) -> Result<bool> {
         if process.is_empty() || seconds <= 0 {
             return Ok(false);
@@ -300,13 +311,16 @@ impl Db {
         let Some(app) = app_by_name(&c, process)? else {
             return Ok(false);
         };
+        let parts = self.cleared.lock().keep(Writes::App(app.id), start, seconds);
         let tx = c.transaction()?;
-        tx.execute("UPDATE AppModels SET TotalTime = COALESCE(TotalTime,0) + ?2 WHERE ID=?1", params![app.id, seconds])?;
-        for (day, secs) in split_days(start, seconds) {
-            upsert_capped(&tx, "DailyLogModels", "Date", app.id, day, secs, DAY_CAP)?;
-        }
-        for (hour, secs) in split_hours(start, seconds) {
-            upsert_capped(&tx, "HoursLogModels", "DataTime", app.id, hour, secs, HOUR_CAP)?;
+        for (start, seconds) in parts {
+            tx.execute("UPDATE AppModels SET TotalTime = COALESCE(TotalTime,0) + ?2 WHERE ID=?1", params![app.id, seconds])?;
+            for (day, secs) in split_days(start, seconds) {
+                upsert_capped(&tx, "DailyLogModels", "Date", app.id, day, secs, DAY_CAP)?;
+            }
+            for (hour, secs) in split_hours(start, seconds) {
+                upsert_capped(&tx, "HoursLogModels", "DataTime", app.id, hour, secs, HOUR_CAP)?;
+            }
         }
         tx.commit()?;
         Ok(true)
@@ -324,8 +338,9 @@ impl Db {
         let Some(app) = app_by_name(&c, process)? else {
             return Ok(false);
         };
+        let parts = self.cleared.lock().keep(Writes::App(app.id), start, seconds);
         let tx = c.transaction()?;
-        for (hour, secs) in split_hours(start, seconds) {
+        for (hour, secs) in parts.into_iter().flat_map(|(start, seconds)| split_hours(start, seconds)) {
             upsert_capped(&tx, "LinkLogModels", "DataTime", app.id, hour, secs, HOUR_CAP)?;
         }
         tx.commit()?;
@@ -348,8 +363,11 @@ impl Db {
     /// [`Db::app_usage`] with `include_ignored` = also the apps left out of statistics (the 明细 charts, which follow
     /// the list's own switches like `co_use` / `lifelines` / `hour_profiles`, not the statistics rule).
     pub fn app_usage_with(&self, start: NaiveDate, end: NaiveDate, take: Option<usize>, skip: usize, include_ignored: bool) -> Result<Vec<AppUsage>> {
-        let c = self.conn();
-        let excl = if include_ignored { String::new() } else { self.stats_excl(&c, "AppModelID")? };
+        self.app_usage_in(&self.conn(), start, end, take, skip, include_ignored)
+    }
+
+    pub(crate) fn app_usage_in(&self, c: &Connection, start: NaiveDate, end: NaiveDate, take: Option<usize>, skip: usize, include_ignored: bool) -> Result<Vec<AppUsage>> {
+        let excl = if include_ignored { String::new() } else { self.stats_excl(c, "AppModelID")? };
         let limit = take.map(|t| t as i64).unwrap_or(-1);
         let mut s = c.prepare(&format!(
             "SELECT {cols}, t.secs FROM (
@@ -387,11 +405,14 @@ impl Db {
     }
 
     pub fn app_count(&self, start: NaiveDate, end: NaiveDate) -> Result<i64> {
-        let c = self.conn();
+        self.app_count_in(&self.conn(), start, end)
+    }
+
+    pub(crate) fn app_count_in(&self, c: &Connection, start: NaiveDate, end: NaiveDate) -> Result<i64> {
         let v = c.query_row(
             &format!(
                 "SELECT COUNT(DISTINCT AppModelID) FROM DailyLogModels WHERE Date >= ?1 AND Date <= ?2 AND AppModelID <> 0 AND Time > 0{}",
-                self.stats_excl(&c, "AppModelID")?
+                self.stats_excl(c, "AppModelID")?
             ),
             params![date_start(start), date_end(end)],
             |r| r.get(0),
@@ -402,13 +423,38 @@ impl Db {
     /// Screen time of a range: per-app days capped at 24 h ([`merged_days`]), ignored apps left out when
     /// `HideIgnoredInStats` is on. Linked-app time (`LinkLogModels`) is never part of it.
     pub fn total_seconds(&self, start: NaiveDate, end: NaiveDate) -> Result<i64> {
-        let c = self.conn();
+        self.total_seconds_in(&self.conn(), start, end)
+    }
+
+    pub(crate) fn total_seconds_in(&self, c: &Connection, start: NaiveDate, end: NaiveDate) -> Result<i64> {
         let v: Option<i64> = c.query_row(
-            &format!("SELECT SUM(Time) FROM ({})", merged_days(&format!("AND AppModelID <> 0{}", self.stats_excl(&c, "AppModelID")?))),
+            &format!("SELECT SUM(Time) FROM ({})", merged_days(&format!("AND AppModelID <> 0{}", self.stats_excl(c, "AppModelID")?))),
             params![date_start(start), date_end(end)],
             |r| r.get(0),
         )?;
         Ok(v.unwrap_or(0))
+    }
+
+    /// One app's seconds on one day, capped at 24 h; 0 when it is left out of statistics.
+    pub fn app_day_seconds(&self, app_id: i64, day: NaiveDate) -> Result<i64> {
+        self.app_day_seconds_in(&self.conn(), app_id, day)
+    }
+
+    fn app_day_seconds_in(&self, c: &Connection, app_id: i64, day: NaiveDate) -> Result<i64> {
+        let days = merged_days(&format!("AND AppModelID = ?3{}", self.stats_excl(c, "AppModelID")?));
+        let v: Option<i64> =
+            c.query_row(&format!("SELECT SUM(Time) FROM ({days})"), params![date_start(day), date_end(day), app_id], |r| r.get(0))?;
+        Ok(v.unwrap_or(0))
+    }
+
+    /// Seconds recorded on `day`: of the app with this process name, and of all apps. None when the database is busy:
+    /// the taskbar timer asks every second and must not wait for a long query.
+    pub fn live_totals(&self, process: &str, day: NaiveDate) -> Result<Option<(i64, i64)>> {
+        let Some(c) = self.conn_within(std::time::Duration::from_millis(50)) else {
+            return Ok(None);
+        };
+        let app = find_app(&c, process)?.map_or(Ok(0), |id| self.app_day_seconds_in(&c, id, day))?;
+        Ok(Some((app, self.total_seconds_in(&c, day, day)?)))
     }
 
     /// 24 hourly buckets for `date`, optionally for a single app.
@@ -503,12 +549,15 @@ impl Db {
 
     /// Per-category seconds for each hour of `date` (stacked day chart).
     pub fn category_hourly(&self, date: NaiveDate) -> Result<Vec<CategoryBucket>> {
-        let c = self.conn();
+        self.category_hourly_in(&self.conn(), date)
+    }
+
+    pub(crate) fn category_hourly_in(&self, c: &Connection, date: NaiveDate) -> Result<Vec<CategoryBucket>> {
         let mut s = c.prepare(&format!(
             "SELECT h.DataTime, COALESCE(a.CategoryID,0), SUM(h.Time) FROM ({}) h
              JOIN AppModels a ON a.ID = h.AppModelID
              GROUP BY h.DataTime, a.CategoryID",
-            merged_hours(&format!("AND AppModelID <> 0{}", self.stats_excl(&c, "AppModelID")?))
+            merged_hours(&format!("AND AppModelID <> 0{}", self.stats_excl(c, "AppModelID")?))
         ))?;
         let mut map: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
         let mut rows = s.query(params![date_start(date), date_end(date)])?;
@@ -518,10 +567,13 @@ impl Db {
                 map.entry(fmt_dt(crate::timeutil::hour_floor(dt))).or_default().push((r.get(1)?, r.get(2)?));
             }
         }
+        let at = |h: u32| date.and_hms_opt(h, 0, 0).expect("hour");
+        let moves = self.hour_moves(c, at(0), at(23))?;
         Ok((0..24)
             .map(|h| {
-                let key = fmt_dt(date.and_hms_opt(h, 0, 0).expect("hour"));
-                CategoryBucket { values: map.remove(&key).unwrap_or_default(), time: key }
+                let key = fmt_dt(at(h));
+                let own = moves.iter().filter(|m| m.hour == at(h)).map(|m| (m.from, m.to, m.secs));
+                CategoryBucket { values: moved(map.remove(&key).unwrap_or_default(), own), time: key }
             })
             .collect())
     }
@@ -543,11 +595,15 @@ impl Db {
                 map.entry(fmt_dt(day_floor(dt))).or_default().push((r.get(1)?, r.get(2)?));
             }
         }
+        let mut moves: HashMap<NaiveDate, Vec<(i64, i64, i64)>> = HashMap::new();
+        for m in self.day_moves(&c, start, end)? {
+            moves.entry(m.day).or_default().push((m.from, m.to, m.secs));
+        }
         let mut out = Vec::new();
         let mut d = start;
         while d <= end {
             let key = date_start(d);
-            out.push(CategoryBucket { values: map.remove(&key).unwrap_or_default(), time: key });
+            out.push(CategoryBucket { values: moved(map.remove(&key).unwrap_or_default(), moves.remove(&d).unwrap_or_default()), time: key });
             d += Duration::days(1);
         }
         Ok(out)
@@ -577,70 +633,75 @@ impl Db {
 
     /// Total seconds per category in a range (radar / pie).
     pub fn category_totals(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<CategoryTotal>> {
-        let c = self.conn();
+        self.category_totals_in(&self.conn(), start, end)
+    }
+
+    pub(crate) fn category_totals_in(&self, c: &Connection, start: NaiveDate, end: NaiveDate) -> Result<Vec<CategoryTotal>> {
         let mut s = c.prepare(&format!(
             "SELECT COALESCE(a.CategoryID,0), SUM(d.Time) FROM ({}) d
              JOIN AppModels a ON a.ID = d.AppModelID
              GROUP BY a.CategoryID ORDER BY 2 DESC, 1",
-            merged_days(&self.stats_excl(&c, "AppModelID")?)
+            merged_days(&self.stats_excl(c, "AppModelID")?)
         ))?;
         let v = s
-            .query_map(params![date_start(start), date_end(end)], |r| {
-                Ok(CategoryTotal { category_id: r.get(0)?, seconds: r.get(1)? })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_map(params![date_start(start), date_end(end)], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+        let moves = self.day_moves(c, start, end)?;
+        let any = !moves.is_empty();
+        let mut v: Vec<CategoryTotal> =
+            moved(v, moves.iter().map(|m| (m.from, m.to, m.secs))).into_iter().map(|(category_id, seconds)| CategoryTotal { category_id, seconds }).collect();
+        if any {
+            v.sort_by(|a, b| b.seconds.cmp(&a.seconds).then(a.category_id.cmp(&b.category_id)));
+        }
         Ok(v)
     }
 
     // ---------------------------------------------------------- clearing
 
-    /// Delete all statistics of one app (optionally only one month) and fix its total.
-    pub fn clear_app(&self, app_id: i64, month: Option<(i32, u32)>) -> Result<()> {
+    /// What [`Db::clear_app`] would remove.
+    pub fn app_clear_preview(&self, app_id: i64, r: DateRange) -> Result<AppClear> {
+        app_clear_counts(&self.conn(), app_id, r)
+    }
+
+    /// Delete the time of one app in `r` and fix its total. Returns what was removed.
+    pub fn clear_app(&self, app_id: i64, r: DateRange) -> Result<AppClear> {
+        self.clear_app_at(app_id, r, chrono::Local::now().naive_local())
+    }
+
+    pub(crate) fn clear_app_at(&self, app_id: i64, r: DateRange, now: NaiveDateTime) -> Result<AppClear> {
         let mut c = self.conn();
         let tx = c.transaction()?;
         let name: String = tx.query_row("SELECT Name FROM AppModels WHERE ID=?1", [app_id], |r| r.get(0)).unwrap_or_default();
-        let (days, hours, links) = match month {
-            Some((y, m)) => {
-                let (s, e) = crate::timeutil::month_range(y, m);
-                (
-                    tx.execute("DELETE FROM DailyLogModels WHERE AppModelID=?1 AND Date>=?2 AND Date<=?3", params![app_id, date_start(s), date_end(e)])?,
-                    tx.execute("DELETE FROM HoursLogModels WHERE AppModelID=?1 AND DataTime>=?2 AND DataTime<=?3", params![app_id, date_start(s), date_end(e)])?,
-                    tx.execute("DELETE FROM LinkLogModels WHERE AppModelID=?1 AND DataTime>=?2 AND DataTime<=?3", params![app_id, date_start(s), date_end(e)])?,
-                )
-            }
-            None => (
-                tx.execute("DELETE FROM DailyLogModels WHERE AppModelID=?1", [app_id])?,
-                tx.execute("DELETE FROM HoursLogModels WHERE AppModelID=?1", [app_id])?,
-                tx.execute("DELETE FROM LinkLogModels WHERE AppModelID=?1", [app_id])?,
-            ),
-        };
-        let scope = month.map(|(y, m)| format!("{y}-{m:02}")).unwrap_or_else(|| "all time".into());
-        log::info!("clear app {app_id} ({name}), {scope}: {days} day row(s), {hours} hour row(s), {links} linked row(s) deleted");
+        let out = app_clear_counts(&tx, app_id, r)?;
+        let rows = clear_slots(&tx, Items::Apps(&[app_id]), r)?;
         tx.execute(
             "UPDATE AppModels SET TotalTime=(SELECT COALESCE(SUM(Time),0) FROM DailyLogModels WHERE AppModelID=?1) WHERE ID=?1",
             [app_id],
         )?;
         tx.commit()?;
-        Ok(())
+        self.cleared.lock().add(Cleared::Apps([app_id].into()), r, now);
+        self.titles_changed();
+        log::info!("clear app {app_id} ({name}), {}: rows deleted: {}", range_text(r), rows_text(&rows));
+        Ok(out)
     }
 
     /// Delete all app and web statistics between two dates (inclusive).
     pub fn clear_range(&self, start: NaiveDate, end: NaiveDate) -> Result<()> {
+        self.clear_range_at(start, end, chrono::Local::now().naive_local())
+    }
+
+    pub(crate) fn clear_range_at(&self, start: NaiveDate, end: NaiveDate, now: NaiveDateTime) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
-        let (s, e) = (date_start(start), date_end(end));
-        let days = tx.execute("DELETE FROM DailyLogModels WHERE Date>=?1 AND Date<=?2", params![s, e])?;
-        let hours = tx.execute("DELETE FROM HoursLogModels WHERE DataTime>=?1 AND DataTime<=?2", params![s, e])?;
-        let links = tx.execute("DELETE FROM LinkLogModels WHERE DataTime>=?1 AND DataTime<=?2", params![s, e])?;
-        let web = tx.execute("DELETE FROM WebBrowseLogModels WHERE LogTime>=?1 AND LogTime<=?2", params![s, e])?;
-        log::info!("clear range {start}..{end}: {days} day, {hours} hour, {links} linked, {web} web row(s) deleted");
-        tx.execute_batch(
-            "UPDATE AppModels SET TotalTime=(SELECT COALESCE(SUM(Time),0) FROM DailyLogModels WHERE AppModelID=AppModels.ID);
-             UPDATE WebSiteModels SET Duration=(SELECT COALESCE(SUM(Duration),0) FROM WebBrowseLogModels WHERE SiteId=WebSiteModels.ID);",
-        )?;
+        let r = Some((start, end));
+        let rows = clear_slots(&tx, Items::All, r)?;
+        tx.execute_batch(RECOUNT_TOTALS)?;
         tx.commit()?;
+        self.cleared.lock().add(Cleared::All, r, now);
         drop(c);
-        self.web_changed();
+        log::info!("clear {}: rows deleted: {}", range_text(r), rows_text(&rows));
+        self.web_deleted();
+        self.titles_changed();
         Ok(())
     }
 
@@ -717,6 +778,10 @@ impl Db {
     /// their categories stay) and the browse rows of every URL matched by the user's URL ignore list (#383). Totals
     /// are recomputed. Returns what was removed (see [`Db::ignored_data`]).
     pub fn clear_ignored(&self, rule: &Filter) -> Result<IgnoredData> {
+        self.clear_ignored_at(rule, chrono::Local::now().naive_local())
+    }
+
+    pub(crate) fn clear_ignored_at(&self, rule: &Filter, now: NaiveDateTime) -> Result<IgnoredData> {
         // One connection lock for match, count and delete: the counts are those of the rows deleted, and the app /
         // URL scan runs once.
         let mut c = self.conn();
@@ -724,55 +789,71 @@ impl Db {
         let apps = Self::ignored_app_ids(&tx, rule)?;
         let urls = Self::ignored_url_ids(&tx, rule)?;
         let before = Self::ignored_counts(&tx, rule, &apps, &urls)?;
-        let (mut days, mut hours, mut links, mut web) = (0, 0, 0, 0);
+        let app_rows = clear_slots(&tx, Items::Apps(&apps), None)?;
+        let web_rows = clear_slots(&tx, Items::Urls(&urls), None)?;
         if !apps.is_empty() {
-            let list = id_csv(&apps);
-            days = tx.execute(&format!("DELETE FROM DailyLogModels WHERE AppModelID IN ({list})"), [])?;
-            hours = tx.execute(&format!("DELETE FROM HoursLogModels WHERE AppModelID IN ({list})"), [])?;
-            links = tx.execute(&format!("DELETE FROM LinkLogModels WHERE AppModelID IN ({list})"), [])?;
-            tx.execute(&format!("UPDATE AppModels SET TotalTime=0 WHERE ID IN ({list})"), [])?;
+            tx.execute(&format!("UPDATE AppModels SET TotalTime=0 WHERE ID IN ({})", id_csv(&apps)), [])?;
         }
         if !urls.is_empty() {
-            let list = id_csv(&urls);
-            web = tx.execute(&format!("DELETE FROM WebBrowseLogModels WHERE UrlId IN ({list})"), [])?;
             tx.execute(
                 "UPDATE WebSiteModels SET Duration=(SELECT COALESCE(SUM(Duration),0) FROM WebBrowseLogModels WHERE SiteId=WebSiteModels.ID)",
                 [],
             )?;
         }
         tx.commit()?;
+        {
+            let mut m = self.cleared.lock();
+            m.add(Cleared::Apps(apps.iter().copied().collect()), None, now);
+            m.add(Cleared::Urls(urls.iter().copied().collect()), None, now);
+        }
         drop(c);
         log::info!(
-            "clear ignored: {} app(s) matched ({} with time, {} s): {days} day, {hours} hour, {links} linked row(s) deleted; \
-             {} url(s) matched ({} site(s), {} s): {web} browse row(s) deleted",
+            "clear ignored: {} app(s) matched ({} with time, {} s), rows deleted: {}; {} url(s) matched ({} site(s), {} s), rows deleted: {}",
             apps.len(),
             before.apps,
             before.app_seconds,
+            rows_text(&app_rows),
             urls.len(),
             before.sites,
-            before.site_seconds
+            before.site_seconds,
+            rows_text(&web_rows)
         );
-        if web > 0 {
-            self.web_changed();
+        if !urls.is_empty() {
+            self.web_deleted();
         }
+        self.titles_changed();
         Ok(before)
     }
 
-    /// Raw daily and hourly rows for export.
+    /// Daily and hourly rows for export, capped like every read (#375).
     pub fn export_rows(&self, start: NaiveDate, end: NaiveDate) -> Result<(Vec<ExportRow>, Vec<ExportRow>)> {
         let c = self.conn();
         let cols = app_cols("a");
-        let q = |table: &str, col: &str| -> Result<Vec<ExportRow>> {
+        let q = |rows: String, col: &str| -> Result<Vec<ExportRow>> {
             let mut s = c.prepare(&format!(
-                "SELECT {cols}, l.{col}, l.Time FROM {table} l JOIN AppModels a ON a.ID=l.AppModelID
-                 WHERE l.{col}>=?1 AND l.{col}<=?2 AND l.Time>0 ORDER BY l.{col}, l.Time DESC"
+                "SELECT {cols}, l.{col}, l.Time FROM ({rows}) l JOIN AppModels a ON a.ID=l.AppModelID
+                 WHERE l.Time>0 ORDER BY l.{col}, l.Time DESC, a.ID"
             ))?;
             let v = s
                 .query_map(params![date_start(start), date_end(end)], |r| Ok((r.get(8)?, row_app(r)?, r.get(9)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(v)
         };
-        Ok((q("DailyLogModels", "Date")?, q("HoursLogModels", "DataTime")?))
+        Ok((q(merged_days(""), "Date")?, q(merged_hours(""), "DataTime")?))
+    }
+
+    /// `(yyyy-MM-dd, app id, seconds)` per app and day, each capped at one day like every read. Like the export, with
+    /// the apps left out of statistics.
+    pub(crate) fn app_day_rows(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<(String, i64, i64)>> {
+        let c = self.conn();
+        let mut s = c.prepare(&format!(
+            "SELECT substr(Date,1,10) d, AppModelID, Time FROM ({}) WHERE Time > 0 ORDER BY d, Time DESC, AppModelID",
+            merged_days("AND AppModelID <> 0")
+        ))?;
+        let v = s
+            .query_map(params![date_start(start), date_end(end)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
     }
 }
 
@@ -794,14 +875,41 @@ pub(crate) fn link_hour_rows(c: &Connection, app_id: i64, lo: &str, hi: &str) ->
     Ok(out)
 }
 
-/// `1,2,3` for an `IN (...)` clause (integers only, so no injection risk).
-fn id_csv(ids: &[i64]) -> String {
-    ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+/// The time of one app in `r` as its page counts it: every day and every linked hour capped.
+fn app_clear_counts(c: &Connection, app_id: i64, r: DateRange) -> Result<AppClear> {
+    let (lo, hi) = r.map_or_else(|| (ALL_LO.to_string(), ALL_HI.to_string()), |(a, b)| (date_start(a), date_end(b)));
+    let (seconds, days) = c.query_row(
+        &format!("SELECT COALESCE(SUM(Time),0), COUNT(*) FROM ({}) WHERE Time>0", merged_days("AND AppModelID=?3")),
+        params![lo, hi, app_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let link_seconds = c.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(x),0) FROM (SELECT MIN(SUM(COALESCE(Time,0)), {HOUR_CAP}) x FROM LinkLogModels
+             WHERE DataTime>=?1 AND DataTime<=?2 AND AppModelID=?3 GROUP BY DataTime)"
+        ),
+        params![lo, hi, app_id],
+        |r| r.get(0),
+    )?;
+    Ok(AppClear { seconds, link_seconds, days })
+}
+
+/// For the log.
+pub(crate) fn range_text(r: DateRange) -> String {
+    r.map_or_else(|| "all time".into(), |(a, b)| format!("{a}..{b}"))
+}
+
+/// Nothing belongs to the app category `id` any more. Returns the number of apps it had.
+pub(crate) fn forget_category(tx: &Connection, id: i64) -> Result<usize> {
+    let apps = tx.execute("UPDATE AppModels SET CategoryID=0 WHERE CategoryID=?1", [id])?;
+    tx.execute("DELETE FROM CategoryRuleModels WHERE Kind IN ('app','title') AND CategoryID=?1", [id])?;
+    tx.execute("DELETE FROM SiteAppCategoryModels WHERE CategoryID=?1", [id])?;
+    Ok(apps)
 }
 
 fn app_by_name(c: &Connection, name: &str) -> rusqlite::Result<Option<App>> {
-    c.query_row(&format!("SELECT {} FROM AppModels a WHERE a.Name=?1 ORDER BY a.ID LIMIT 1", app_cols("a")), [name], row_app)
-        .optional()
+    let Some(id) = find_app(c, name)? else { return Ok(None) };
+    c.query_row(&format!("SELECT {} FROM AppModels a WHERE a.ID=?1", app_cols("a")), [id], row_app).optional()
 }
 
 /// Add `secs` to the row for `(app, bucket)`, creating it if needed, capped at `cap`.
@@ -1110,7 +1218,7 @@ mod tests {
         let db = db_with_app();
         db.record_app_duration("testproc", 100, dt("2026-01-05 08:00:00")).unwrap();
         db.record_app_duration("testproc", 50, dt("2026-02-05 08:00:00")).unwrap();
-        db.clear_app(1, Some((2026, 1))).unwrap();
+        db.clear_app(1, Some(crate::timeutil::month_range(2026, 1))).unwrap();
         assert_eq!(db.app_by_id(1).unwrap().unwrap().total_time, 50);
     }
 

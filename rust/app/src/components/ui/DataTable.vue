@@ -1,5 +1,7 @@
 <script setup lang="ts" generic="T">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { t } from "../../i18n";
+import { compareNames } from "../../i18n/fmt";
 import Icon from "../Icon.vue";
 import EmptyState from "./EmptyState.vue";
 import Skeleton from "./Skeleton.vue";
@@ -42,7 +44,6 @@ const props = withDefaults(
     stickyHeader: false,
     stickyTop: 0,
     rowClass: undefined,
-    emptyText: "暂无数据",
     loading: false,
     defaultSort: null,
     clickable: false,
@@ -87,7 +88,7 @@ function cmp(col: Column<T>) {
     if (x == null && y == null) return 0;
     if (x == null) return -1;
     if (y == null) return 1;
-    return String(x).localeCompare(String(y), "zh-CN");
+    return compareNames(String(x), String(y));
   };
 }
 const shown = computed(() => {
@@ -323,17 +324,17 @@ function onCtx(row: T, e: MouseEvent) {
         <span class="pg-info">{{ pageFrom }}–{{ pageTo }} / {{ shown.length }}</span>
       </slot>
       <span class="spacer" />
-      <button type="button" class="pg-btn" :disabled="page === 0" title="第一页" @click="setPage(0)">
+      <button type="button" class="pg-btn" :disabled="page === 0" :title="t('ui.page.first')" @click="setPage(0)">
         <Icon name="chevrons-left" :size="12" />
       </button>
-      <button type="button" class="pg-btn" :disabled="page === 0" title="上一页" @click="setPage(page - 1)">
+      <button type="button" class="pg-btn" :disabled="page === 0" :title="t('ui.page.prev')" @click="setPage(page - 1)">
         <Icon name="left" :size="12" />
       </button>
       <span class="pg-num">{{ page + 1 }} / {{ pageCount }}</span>
-      <button type="button" class="pg-btn" :disabled="page >= pageCount - 1" title="下一页" @click="setPage(page + 1)">
+      <button type="button" class="pg-btn" :disabled="page >= pageCount - 1" :title="t('ui.page.next')" @click="setPage(page + 1)">
         <Icon name="right" :size="12" />
       </button>
-      <button type="button" class="pg-btn" :disabled="page >= pageCount - 1" title="最后一页" @click="setPage(pageCount - 1)">
+      <button type="button" class="pg-btn" :disabled="page >= pageCount - 1" :title="t('ui.page.last')" @click="setPage(pageCount - 1)">
         <Icon name="chevrons-right" :size="12" />
       </button>
     </div>

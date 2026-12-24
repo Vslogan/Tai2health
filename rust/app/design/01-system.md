@@ -391,7 +391,7 @@ Layout
 - `.stack` → flex column, gap 12. `.stack-8` → gap 8. `.row` → `display:flex; align-items:center; gap:8px; min-width:0;`
   `.row-6`, `.row-4` → gap 6 / 4. `.cluster` → row + `flex-wrap: wrap`. `.spacer` → `flex: 1;` `.ml-auto` → `margin-left:auto;`
 - `.hairline` → `border-top: 1px solid var(--border-soft);`
-- Route transition `.fade-*`: opacity 0 + `translateY(3px)`, `var(--dur-2) var(--ease-out)`.
+- Page change `.page-in`: the new page fades in from opacity 0, `var(--dur-2) var(--ease-out)`; the old one goes at once.
 
 Legacy classes `.card .card-title .btn .input .seg .switch .tag .dot .empty .grid .page-head` stay in a
 `/* LEGACY */` block re-tuned to the new tokens/sizes (btn h26, input h26, card radius 8 + border) so not-yet
@@ -839,7 +839,7 @@ Change defaults to `size = 14`, `stroke = 1.75`. Keep all existing names. Add (2
 <div class="shell">            display:flex; flex-direction:column; height:100%;
   <TopBar />                   flex:none; height 44
   <main class="content">       flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; scrollbar-gutter: stable;
-    <router-view v-slot> <Transition name="fade" mode="out-in"> <component :key="route.fullPath"/>
+    <router-view v-slot> <component :key="route.path" class="page-in"/>
   </main>
   <Overlay />
 </div>

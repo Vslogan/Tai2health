@@ -1,10 +1,12 @@
 // 全部记录 rows of the site identity card (mock vA ident(), site branch). Values are small HTML strings
 // (<b> = strong, <span class="m"> = muted); every name that comes from data is escaped.
+import { t, th, tn } from "../../i18n";
+import { dateRange, num } from "../../i18n/fmt";
 import type { SiteDetail } from "../../lib/api";
 import { displayName } from "../../lib/actions";
+import { esc } from "../../lib/charts";
 import { dur, md, relHour, splitHour, ymdShort } from "../../lib/detail";
 import { today, ymd } from "../../lib/time";
-import { escHtml } from "./draw";
 
 export interface FactRow {
   k: string;
@@ -14,46 +16,52 @@ export interface FactRow {
   tip?: string;
 }
 
-const m = (s: string) => `<span class="m">${s}</span>`;
+const muted = (s: string) => `<span class="m">${esc(s)}</span>`;
+/** 6 天 · 10/5–10/10, the part behind the dot muted. */
+const withNote = (v: string, note: string) => esc(v) + muted(` · ${note}`);
 
 /** `short` (narrow window): bracketed notes and "按小时估算" move into the row's hover text. */
 export function siteFactRows(d: SiteDetail, short = false): FactRow[] {
   const f = d.facts;
-  if (!f.first) return [{ k: "第一次看", v: m("还没有浏览记录") }];
   const rows: FactRow[] = [];
+  const add = (k: string, v: string, tip?: string) => rows.push({ k, v, tip });
+  if (!f.first) {
+    add(t("detail.fact.first.site"), muted(t("detail.never.site")));
+    return rows;
+  }
   const first = splitHour(f.first);
-  rows.push({ k: "第一次看", v: `${ymdShort(first.day)}${m(` ${first.hour} 点`)}` });
+  add(t("detail.fact.first.site"), th("detail.fact.dateHour", { date: ymdShort(first.day), h: first.hour }));
   const last = splitHour(f.last);
   const webEnd = d.dataEnd ? d.dataEnd.slice(0, 10) : "";
-  if (webEnd && webEnd < ymd(today()))
-    rows.push(
-      short
-        ? { k: "最近一次", v: `${md(last.day)} ${last.hour} 点`, tip: `网页记录停在 ${md(webEnd)}` }
-        : { k: "最近一次", v: `${md(last.day)} ${last.hour} 点${m(`（网页记录停在 ${md(webEnd)}）`)}` },
-    );
-  else rows.push({ k: "最近一次", v: relHour(f.last) });
-  rows.push({ k: "一共", v: `<b>${dur(f.total)}</b>` });
-  rows.push({ k: "看过", v: `<b>${f.days}</b> 天${m(` / ${f.span} 天里`)}` });
+  if (webEnd && webEnd < ymd(today())) {
+    const at = { date: md(last.day), h: last.hour };
+    if (short) add(t("detail.fact.last.site"), esc(t("clock.dateHour", at)), t("detail.webEnd", { date: md(webEnd) }));
+    else add(t("detail.fact.last.site"), th("detail.fact.lastEnd", { ...at, end: md(webEnd) }));
+  } else add(t("detail.fact.last.site"), esc(relHour(f.last)));
+  add(t("apps.col.ever"), `<b>${esc(dur(f.total))}</b>`);
+  add(t("detail.fact.days.site"), th("detail.fact.daysOf.site", { n: f.days, m: f.span }));
   const subs = d.grouped ? d.members.length - 1 : 0;
-  rows.push({ k: "看过的网页", v: `${d.urlCountAll.toLocaleString("en-US")} 个${subs > 0 ? m(` · 含 ${subs} 个子域名`) : ""}` });
-  rows.push({ k: "看的那天平均", v: dur(f.avg) });
-  if (f.peakShare > 0) rows.push({ k: "全部记录里多在", v: `${f.peakHour}–${(f.peakHour + 3) % 24 || 24} 点${m(` · 占 ${Math.round(f.peakShare * 100)}%`)}` });
-  if (f.bestDay) rows.push({ k: "最多的一天", v: `${ymdShort(f.bestDay)}${m(" · ")}${dur(f.bestSecs)}` });
+  const pages = t("detail.count", { n: num(d.urlCountAll) });
+  add(t("detail.fact.pages"), subs > 0 ? withNote(pages, tn("detail.fact.subdomains", subs)) : esc(pages));
+  add(t("detail.fact.avg.site"), esc(dur(f.avg)));
+  if (f.peakShare > 0) add(t("detail.fact.usual"), th("detail.fact.usualAt", { a: f.peakHour, b: (f.peakHour + 3) % 24 || 24, p: Math.round(f.peakShare * 100) }));
+  if (f.bestDay) add(t("detail.fact.best"), esc(ymdShort(f.bestDay)) + muted(" · ") + esc(dur(f.bestSecs)));
   const lr = f.longestRun;
-  rows.push({ k: "最长连着看", v: lr && lr.days > 1 ? `${lr.days} 天${m(` · ${md(lr.from)}–${md(lr.to)}`)}` : "没连着过" });
-  if (f.currentRun && f.currentRun.days > 1) rows.push({ k: "现在连着", v: `${f.currentRun.days} 天` });
+  add(t("detail.fact.longest.site"), lr && lr.days > 1 ? withNote(tn("common.nDays", lr.days), dateRange(lr.from, lr.to, "days")) : esc(t("detail.fact.noStreak")));
+  if (f.currentRun && f.currentRun.days > 1) add(t("detail.fact.current"), esc(tn("common.nDays", f.currentRun.days)));
   const g = f.longestGap;
-  if (g && g.days > 0) rows.push({ k: "最长没看", v: `${g.days} 天${m(` · ${ymdShort(g.from)}–${md(g.to)} 之间`)}` });
-  if (f.rank) rows.push({ k: `${f.rankYear} 年排`, v: `第 <b>${f.rank}</b>${m(short ? ` / ${f.ranked}` : ` / ${f.ranked} 个看过 1 分钟以上的`)}` });
-  const w30 = (v: number) => (v <= 0 ? "没看" : v < 60 ? "几乎没看" : dur(v));
-  rows.push({ k: "近 30 天", v: f.last30 || f.prev30 ? `${w30(f.last30)}${m(` · 再前 30 天 ${w30(f.prev30)}`)}` : m("没看过") });
+  if (g && g.days > 0) add(t("detail.fact.gap.site"), withNote(tn("common.nDays", g.days), t("detail.fact.gapIn", { range: dateRange(g.from, g.to, "week") })));
+  if (f.rank) add(t("detail.fact.rank", { y: f.rankYear }), th(short ? "detail.fact.rankShort" : "detail.fact.rankOf.site", { n: f.rank, total: f.ranked }));
+  const w30 = (v: number) => (v <= 0 ? t("detail.notUsed.site") : v < 60 ? t("detail.fact.hardly.site") : dur(v));
+  add(tn("period.lastDays", 30), f.last30 || f.prev30 ? withNote(w30(f.last30), t("detail.fact.before30", { dur: w30(f.prev30) })) : muted(t("detail.fact.none30.site")));
   const bt = d.browsers.reduce((s, b) => s + b.secs, 0);
   const b0 = d.browsers.find((b) => b.appId >= 0);
   if (b0 && bt > 0) {
     const app = b0.appId > 0 ? d.apps.find((a) => a.id === b0.appId) : undefined;
-    const name = app ? `${escHtml(displayName(app))} 里` : "几个浏览器一起开着";
-    const pc = `${Math.round((100 * b0.secs) / bt)}%`;
-    rows.push(short ? { k: "多在", v: `${name}${m(` · ${pc}`)}`, tip: "按小时估算" } : { k: "多在", v: `${name}${m(` · ${pc}，按小时估算`)}` });
+    const name = app ? t("detail.fact.browserIn", { name: displayName(app) }) : t("detail.fact.browserMany");
+    const p = Math.round((100 * b0.secs) / bt);
+    if (short) add(t("detail.fact.browser"), withNote(name, `${p}%`), t("detail.fact.byHour"));
+    else add(t("detail.fact.browser"), withNote(name, t("detail.fact.byHourNote", { p })));
   }
   return rows;
 }

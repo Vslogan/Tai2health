@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { t } from "../../i18n";
+import { openDialogs } from "./dialogs";
 import IconButton from "./IconButton.vue";
 
 const props = withDefaults(
@@ -18,6 +20,14 @@ const open = defineModel<boolean>("open", { default: false });
 const emit = defineEmits<{ close: [] }>();
 const panel = ref<HTMLElement>();
 let restore: HTMLElement | null = null;
+const me = Symbol();
+const level = ref(0);
+const onTop = () => openDialogs[openDialogs.length - 1] === me;
+defineExpose({ onTop });
+function unlist() {
+  const i = openDialogs.indexOf(me);
+  if (i >= 0) openDialogs.splice(i, 1);
+}
 
 function close() {
   if (!open.value) return;
@@ -27,8 +37,9 @@ function onMask() {
   if (props.closeOnMask && !props.busy) close();
 }
 function onKey(e: KeyboardEvent) {
-  if (e.key === "Escape" && props.closeOnEsc && !props.busy) {
-    e.stopPropagation();
+  if (e.key === "Escape" && props.closeOnEsc && !props.busy && onTop()) {
+    // Not for the dialog below this one, which listens at the same place.
+    e.stopImmediatePropagation();
     close();
   }
 }
@@ -36,6 +47,8 @@ watch(
   open,
   async (v, old) => {
     if (v) {
+      level.value = openDialogs.length;
+      openDialogs.push(me);
       restore = document.activeElement as HTMLElement | null;
       window.addEventListener("keydown", onKey);
       await nextTick();
@@ -44,6 +57,7 @@ watch(
       );
       (f ?? panel.value)?.focus();
     } else {
+      unlist();
       window.removeEventListener("keydown", onKey);
       if (old) {
         restore?.focus?.();
@@ -54,13 +68,16 @@ watch(
   },
   { immediate: true },
 );
-onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
+onBeforeUnmount(() => {
+  unlist();
+  window.removeEventListener("keydown", onKey);
+});
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="ui-dlg">
-      <div v-if="open" class="ui-dlg-mask" @mousedown.self="onMask">
+      <div v-if="open" class="ui-dlg-mask" :style="{ zIndex: `calc(var(--z-dialog) + ${level})` }" @mousedown.self="onMask">
         <div
           ref="panel"
           class="ui-dlg"
@@ -73,7 +90,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
             <h2 class="t"><slot name="title">{{ title }}</slot></h2>
             <p v-if="description" class="d">{{ description }}</p>
           </div>
-          <IconButton v-if="showClose" class="x" icon="close" size="sm" title="关闭" :disabled="busy" @click="close" />
+          <IconButton v-if="showClose" class="x" icon="close" size="sm" :title="t('common.close')" :disabled="busy" @click="close" />
           <div v-if="$slots.default" class="bd"><slot /></div>
           <div v-if="$slots.footer" class="ft"><slot name="footer" /></div>
         </div>
@@ -86,7 +103,6 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
 .ui-dlg-mask {
   position: fixed;
   inset: 0;
-  z-index: var(--z-dialog);
   display: grid;
   place-items: center;
   background: rgba(0, 0, 0, 0.4);

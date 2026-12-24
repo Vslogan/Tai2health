@@ -84,16 +84,22 @@ withDefaults(
   flex-direction: column;
   gap: 1px;
 }
+/* what has no room next to the title wraps below and is hidden */
 .bc-tl {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  max-height: 18px;
+  overflow: hidden;
   white-space: nowrap;
 }
 h3 {
-  flex: none;
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 13px;
   font-weight: 600;
   line-height: 17px;

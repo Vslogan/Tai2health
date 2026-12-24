@@ -14,9 +14,22 @@ export function ruleKind(v: string, regex = true): RuleKind {
   }
 }
 
-export function ruleCounts(list: string[], regex = true): { plain: number; regex: number; bad: number; total: number } {
+/** What makes an entry of a website list a regular expression (tai-core filter.rs): a domain or address is none. */
+const URL_META = /[*$!(){\\[^|]/;
+/** `*.example.com`: the domain and everything below it. */
+const WILD = /^\*\.[^*$!(){\\[^|/]+$/;
+
+export const urlRuleKind = (v: string): RuleKind => (WILD.test(v) || !URL_META.test(v) ? "plain" : ruleKind(v));
+
+/** An entry typed or pasted into a website list: an address becomes its domain, expressions stay as they are. */
+export function urlEntry(v: string): string {
+  const address = /^https?:\/\/[^\\^$*|[\]{}]+$/i.test(v) || !URL_META.test(v);
+  return address ? v.toLowerCase().replace(/^(https?|ftp|rtsp|mms)?:\/\//, "").split(/[/?#]/)[0] : v;
+}
+
+export function ruleCounts(list: string[], kind: (v: string) => RuleKind = ruleKind): { plain: number; regex: number; bad: number; total: number } {
   const c = { plain: 0, regex: 0, bad: 0, total: list.length };
-  for (const v of list) c[ruleKind(v, regex)]++;
+  for (const v of list) c[kind(v)]++;
   return c;
 }
 
@@ -26,4 +39,3 @@ export const RULE_COLORS: Record<RuleKind, string> = {
   regex: "var(--chart-3)",
   bad: "var(--destructive)",
 };
-export const RULE_LABELS: Record<RuleKind, string> = { plain: "普通", regex: "正则", bad: "无效" };

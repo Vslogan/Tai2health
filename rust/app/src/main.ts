@@ -1,9 +1,11 @@
 import { createApp } from "vue";
 import { createRouter, createWebHashHistory } from "vue-router";
 import "./style.css";
+import "./skins.css";
 import App from "./App.vue";
 import { boot, state } from "./lib/store";
 import { initPalette } from "./lib/palette";
+import { initPixelGrid } from "./lib/dpr";
 import { hideTip } from "./lib/charts";
 import { logError } from "./lib/errlog";
 
@@ -23,6 +25,9 @@ try {
   console.error("palette init failed", e);
   logError("palette init failed", e);
 }
+
+// Publish --dpx before the first paint.
+initPixelGrid();
 
 const router = createRouter({
   history: createWebHashHistory(),

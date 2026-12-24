@@ -9,6 +9,7 @@ import { computed, ref, watch } from "vue";
 import { iconUrl } from "../lib/api";
 import { iconLook } from "../lib/charts";
 import { letterHue } from "../lib/iconColor";
+import { cornerCss } from "../lib/corners";
 import { state } from "../lib/store";
 
 const props = withDefaults(defineProps<{ file?: string; name: string; size?: number; radius?: number; outline?: boolean }>(), {
@@ -21,7 +22,8 @@ watch(src, () => (broken.value = false));
 const hue = computed(() => letterHue(props.name));
 const letter = computed(() => (props.name.trim()[0] ?? "?").toUpperCase());
 const r = computed(() => props.radius ?? Math.round(props.size * 0.22));
-const box = computed(() => ({ width: props.size + "px", height: props.size + "px", borderRadius: r.value + "px" }));
+const circle = computed(() => r.value >= props.size * 0.4);
+const box = computed(() => ({ width: props.size + "px", height: props.size + "px", borderRadius: circle.value ? "50%" : cornerCss(r.value, true) }));
 const look = computed(() => (state.dark && !broken.value && src.value ? iconLook(src.value) : undefined));
 const shown = computed(() => look.value?.cut ?? src.value);
 const fx = computed(() => look.value?.fx ?? "");
@@ -32,7 +34,7 @@ function onLoad(e: Event) {
 </script>
 
 <template>
-  <span class="ai" :class="[fx && `fx-${fx}`, { edge: look?.edge }]" :style="box">
+  <span class="ai" :class="[fx && `fx-${fx}`, { edge: look?.edge, circle }]" :style="box">
     <img v-if="src && !broken" :src="shown" alt="" loading="lazy" decoding="async" @load="onLoad" @error="broken = true" />
     <span v-else class="ai-fallback" :class="{ ol: outline }" :style="{ '--ai-h': hue, fontSize: Math.max(8, Math.round(size * 0.5)) + 'px' }">{{ letter }}</span>
   </span>

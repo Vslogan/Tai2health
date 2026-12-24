@@ -8,13 +8,14 @@ import { useRouter } from "vue-router";
 import AppIcon from "../AppIcon.vue";
 import Segmented from "../ui/Segmented.vue";
 import ChartShell from "./ChartShell.vue";
+import { t as tx, tn } from "../../i18n";
 import { api, type CatalogKind } from "../../lib/api";
 import { chartWindow, durShort } from "../../lib/catalog";
 import { hideTip, showTip, tip, tipIconTitle, tipRow, tipSub } from "../../lib/charts";
 import { itemColor } from "../../lib/iconColor";
 import { state } from "../../lib/store";
 import type { Sel } from "../../lib/time";
-import { fitText, ITEM_WORD, openItem, periodFacts, usageOf, useChartData, windowWord, type Item } from "./chartData";
+import { fitText, openItem, periodFacts, usageOf, useChartData, windowIn, windowWord, type Item } from "./chartData";
 
 const props = withDefaults(
   defineProps<{
@@ -65,17 +66,19 @@ const { data, loading } = useChartData<Data>(
 );
 
 const winWord = computed(() => windowWord(pf.value, days.value));
+const winIn = computed(() => windowIn(pf.value, days.value));
 const curHead = computed(() => {
   const p = props.sel.period;
   if (p === "day") return pf.value.word;
-  if (p === "week") return pf.value.live ? "本周/天" : "那周/天";
-  return pf.value.days > 1 ? "这段/天" : "这天";
+  if (p === "week") return tx(pf.value.live ? "apps.ridge.head.thisWeek" : "apps.ridge.head.thatWeek");
+  return tx(pf.value.days > 1 ? "apps.ridge.head.span" : "period.name.thatDay");
 });
-const desc = computed(() => `${winWord.value}平均每小时用几分钟 · 点 = 最常用的钟点`);
+const desc = computed(() => tx("apps.ridge.desc", { period: winIn.value }));
 
 const GL = 92;
 const AXH = 16;
-const part = (pk: number) => (pk >= 6 && pk < 12 ? "上午" : pk >= 12 && pk < 18 ? "下午" : pk >= 18 && pk < 23 ? "晚上" : "深夜");
+type Part = "morning" | "afternoon" | "evening" | "night";
+const part = (pk: number): Part => (pk >= 6 && pk < 12 ? "morning" : pk >= 12 && pk < 18 ? "afternoon" : pk >= 18 && pk < 23 ? "evening" : "night");
 
 function layout(pw: number, ph: number) {
   const rows = data.value?.rows ?? [];
@@ -124,13 +127,13 @@ function layout(pw: number, ph: number) {
       anchor: lx > px ? "start" : "end",
       name: fitText(r.item.short, GL - 24, 11),
       avg: durShort(r.avg),
-      // same words as the list: 没用 only when there is nothing at all, `<1m` for a few seconds
-      cur: r.cur > 0 ? durShort(r.cur) : "没用",
+      // like in the list: 没用 only when there is nothing at all, `<1m` for a few seconds
+      cur: r.cur > 0 ? durShort(r.cur) : tx("apps.notUsed"),
       curOn: r.cur >= 60,
     };
   });
   const ticks: { x: number; t: string; end: boolean }[] = [];
-  for (let h = 0; h <= 24; h += plotW > 300 ? 3 : 6) ticks.push({ x: xh(h), t: h < 24 ? String(h) : "24 点", end: h === 24 });
+  for (let h = 0; h <= 24; h += plotW > 300 ? 3 : 6) ticks.push({ x: xh(h), t: h < 24 ? String(h) : tx("clock.h", { h }), end: h === 24 });
   return { ridges, ticks, plotW, xh, RH, spc, GR };
 }
 
@@ -138,7 +141,7 @@ const foot = computed(() => {
   const rows = data.value?.rows ?? [];
   if (!rows.length) return "";
   // footer speaks about the rows drawn at the default height (6–7); the peaks are computed like the ridges
-  const groups = new Map<string, string[]>();
+  const groups = new Map<Part, string[]>();
   for (const r of rows.slice(0, drawn.value)) {
     const sm = r.hours.map((_, k) => (r.hours[(k + 23) % 24] + 2 * r.hours[k] + r.hours[(k + 1) % 24]) / 4);
     let pk = 0;
@@ -149,11 +152,11 @@ const foot = computed(() => {
   return [...groups.entries()]
     .sort((a, b) => b[1].length - a[1].length)
     .slice(0, 3)
-    .map(([k, v]) => `${v.slice(0, 2).join("、")}多在${k}用`)
-    .join("；");
+    .map(([k, v]) => tx(`apps.ridge.part.${k}`, { names: v.slice(0, 2).join(tx("common.listSep")) }))
+    .join(tx("common.semiSep"));
 });
 
-const emptyText = computed(() => `${winWord.value}还没有${ITEM_WORD[props.kind]}记录`);
+const emptyText = computed(() => tx(`apps.chart.none.${props.kind}`, { period: winIn.value }));
 
 function rowAt(y: number, RH: number, spc: number, n: number): number {
   if (n <= 1) return 0;
@@ -171,9 +174,9 @@ function onMove(ev: MouseEvent, L: ReturnType<typeof layout>) {
     ev,
     tip(
       tipIconTitle(g.r.item.name, g.r.item.iconFile, props.kind),
-      tipRow(g.c, `${h} 点平均`, durShort(g.r.hours[h]), { strong: true }),
-      tipRow(null, "平均每天", durShort(g.r.avg), { muted: true }),
-      tipSub(`（${winWord.value}）`),
+      tipRow(g.c, tx("apps.ridge.tip.hour", { h }), durShort(g.r.hours[h]), { strong: true }),
+      tipRow(null, tx("apps.ridge.tip.day"), durShort(g.r.avg), { muted: true }),
+      tipSub(tx("apps.ridge.tip.window", { period: winWord.value })),
     ),
   );
 }
@@ -187,9 +190,9 @@ function onClick(ev: MouseEvent, L: ReturnType<typeof layout>) {
 </script>
 
 <template>
-  <ChartShell title="一天里几点用" :desc="desc" :foot="foot" :busy="loading">
+  <ChartShell :title="tx('apps.ridge.title')" :desc="desc" :foot="foot" :busy="loading">
     <template v-if="!pf.long" #right>
-      <Segmented v-model="days" size="sm" :options="[{ value: 30, label: '30 天' }, { value: 90, label: '90 天' }]" />
+      <Segmented v-model="days" size="sm" :options="[30, 90].map((n) => ({ value: n, label: tn('common.nDays', n) }))" />
     </template>
     <template #default="{ w, h }">
       <div v-if="data && !data.rows.length" class="empty">{{ emptyText }}</div>
@@ -201,9 +204,9 @@ function onClick(ev: MouseEvent, L: ReturnType<typeof layout>) {
               <line :x1="t.x" :x2="t.x" y1="0" :y2="h - AXH" class="vgrid" />
               <text class="ax" :x="t.x" :y="h - 4" :text-anchor="t.end ? 'end' : 'middle'">{{ t.t }}</text>
             </template>
-            <text class="ax" :x="L.xh(3)" y="10" text-anchor="middle">夜里</text>
+            <text class="ax" :x="L.xh(3)" y="10" text-anchor="middle">{{ tx("apps.ridge.night") }}</text>
             <template v-if="showCur">
-              <text class="ax" :x="w - 52" y="2" text-anchor="end">平均/天</text>
+              <text class="ax" :x="w - 52" y="2" text-anchor="end">{{ tx("apps.ridge.avg") }}</text>
               <text class="ax" :x="w" y="2" text-anchor="end">{{ curHead }}</text>
             </template>
             <g v-for="g in L.ridges" :key="g.r.item.id">
@@ -214,9 +217,9 @@ function onClick(ev: MouseEvent, L: ReturnType<typeof layout>) {
                 <text class="rv b" :x="w - 52" :y="g.base - 4" text-anchor="end">{{ g.avg }}</text>
                 <text class="rv" :class="g.curOn ? 'n' : 'm'" :x="w" :y="g.base - 4" text-anchor="end">{{ g.cur }}</text>
               </template>
-              <text v-else class="rv" :x="w" :y="g.base - 4" text-anchor="end"><tspan class="b">{{ g.avg }}</tspan><tspan class="m">/天</tspan></text>
+              <text v-else class="rv" :x="w" :y="g.base - 4" text-anchor="end"><tspan class="b">{{ g.avg }}</tspan><tspan class="m">{{ tx("apps.ridge.perDay") }}</tspan></text>
             </g>
-            <text v-for="g in L.ridges" :key="'p' + g.r.item.id" class="pk halo" :x="g.lx" :y="g.py - 3" :text-anchor="g.anchor">{{ g.pk }} 点</text>
+            <text v-for="g in L.ridges" :key="'p' + g.r.item.id" class="pk halo" :x="g.lx" :y="g.py - 3" :text-anchor="g.anchor">{{ tx("clock.h", { h: g.pk }) }}</text>
           </svg>
           <button
             v-for="g in L.ridges"

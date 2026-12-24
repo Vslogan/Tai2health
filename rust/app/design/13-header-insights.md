@@ -274,7 +274,7 @@ Shared rules:
 | N | 应用走势 · 近 8 周 (app trend, 8 weeks) | line (bump) | is my main app mix shifting |
 | M | 近 12 月 (last 12 months) | bar (the page's only bar) | is this month high or low against the year |
 
-**A · 屏幕时间 (area)**
+**A · 屏幕时间 (area)** — replaced 2026-12-24 by bars stacked by category (issue 441): the owner picked bars; see `ScreenChart.vue`.
 
 Header:
 - Title, then the range total (20px), then a Δ badge against the previous equal range.

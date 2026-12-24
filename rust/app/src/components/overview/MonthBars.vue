@@ -1,10 +1,11 @@
 <script setup lang="ts">
-// M 近 12 月 (design/13 §8.3 M): the page's only bar chart. 12 vertical bars = daily average per recorded day of each
+// M 近 12 月 (design/13 §8.3 M): 12 vertical bars = daily average per recorded day of each
 // month. Past months --chart-2 (navy), the month of the selected period --chart-1 (orange); a partial current month gets
 // a dashed outline. Quiet secondary: a short muted tick on each bar at the same month last year.
 import { computed } from "vue";
 import Chart from "../Chart.vue";
 import { ANIM, GRID_DASH, TICK_FS, alpha, cssColor, durAxis, tokens, type CalloutFn } from "../../lib/charts";
+import { corner } from "../../lib/corners";
 
 export interface MonthBar {
   key: string;
@@ -51,7 +52,7 @@ const option = computed(() => {
           value: b.avg,
           itemStyle: {
             color: b.hi ? c1 : alpha(c2, 0.85),
-            borderRadius: [3, 3, 0, 0],
+            borderRadius: [corner(3), corner(3), 0, 0],
             ...(b.partial ? { borderColor: t.avg, borderWidth: 1, borderType: [3, 2] } : {}),
           },
         })),

@@ -8,7 +8,8 @@
 // moveTo and show the undo toast (lib/store toastUndo) over the 未分类 card; everything reloads after a move.
 import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { api, type UncHint } from "../lib/api";
+import { t } from "../i18n";
+import { api, dataGen, type UncHint } from "../lib/api";
 import {
   catInfos,
   catOfId,
@@ -16,9 +17,9 @@ import {
   fallbackRange,
   groupCatalog,
   isLowData,
-  itemNoun,
+  itemLink,
   knownCats,
-  loadCatCatalog,
+  loadCatItems,
   loadCatPage,
   statsItems,
   loadShareMonths,
@@ -32,7 +33,7 @@ import { catalogRange } from "../lib/catalog";
 import { appMenu, siteMenu } from "../lib/actions";
 import { hideTip } from "../lib/charts";
 import { fail, loadCategories, state, toast, toastUndo } from "../lib/store";
-import { confirm } from "../lib/ui";
+import { confirmDeleteCategory } from "../lib/deleteCategory";
 import { sameSelQuery, selFromQuery, selToQuery, ymd, type Period, type Sel } from "../lib/time";
 import CategoryEditor from "../components/CategoryEditor.vue";
 import PeriodNav from "../components/PeriodNav.vue";
@@ -95,6 +96,8 @@ const busy = ref(false);
 const heatTick = ref(0);
 let seq = 0;
 let lastLoad = 0;
+/** The page was read while its period was still running. */
+let loadedLive = false;
 async function load(withHints = true) {
   const my = ++seq;
   lastLoad = Date.now();
@@ -109,6 +112,7 @@ async function load(withHints = true) {
     const p = await pP;
     if (my !== seq) return;
     page.value = p;
+    loadedLive = p.range.live;
     const [m, h] = await Promise.all([mP, hP]);
     if (my !== seq) return;
     months.value = m;
@@ -116,7 +120,7 @@ async function load(withHints = true) {
     // 数据太少 (§4): the last 30 days for the mekko's right side
     if (isLowData(s, p.period)) {
       const r = fallbackRange(p.range);
-      const items = statsItems(await loadCatCatalog(k, r));
+      const items = statsItems((await loadCatItems(k, r)).items);
       if (my !== seq) return;
       const rows = groupCatalog(k, items, p.timeline);
       const days = await recordedDays(k, r.start, r.end);
@@ -139,11 +143,12 @@ watch([kind, sel], () => {
   hints.value = null;
   void load(true);
 });
-// tracker minute: reload only a live period, at most once a minute (like AppDetail); the heat follows it
+// tracker minute: reload only a live period (once more after it has ended), at most once a minute (like AppDetail);
+// the heat follows it
 watch(
   () => state.tick,
   () => {
-    if (!catalogRange(sel.value).live || Date.now() - lastLoad < 60_000) return;
+    if (!(catalogRange(sel.value).live || loadedLive) || Date.now() - lastLoad < 60_000) return;
     heatTick.value++;
     void load(false);
   },
@@ -153,6 +158,15 @@ watch(
   () => JSON.stringify([state.config?.General.HideIgnoredInStats, state.config?.Behavior.IgnoreProcessList]),
   () => void load(false),
 );
+// Records deleted or moved by something that does not reload this page itself (撤销 clicked after coming back here)
+watch(dataGen, () => {
+  const n = seq;
+  setTimeout(() => {
+    if (n !== seq) return;
+    heatTick.value++;
+    void load(true);
+  }, 200);
+});
 onMounted(() => void load(true));
 
 // ------------------------------------------------------------------ layout
@@ -183,11 +197,11 @@ function openCat(id: number) {
 }
 function openItem(id: number) {
   hideTip();
-  router.push({ path: `/${kind.value === "app" ? "app" : "site"}/${id}`, query: periodQuery() });
+  router.push(itemLink(kind.value, id, periodQuery()));
 }
 function openItemMonth(p: { id: number; month: string }) {
   hideTip();
-  router.push({ path: `/${kind.value === "app" ? "app" : "site"}/${p.id}`, query: { p: "month", d: `${p.month}-01` } });
+  router.push(itemLink(kind.value, p.id, { p: "month", d: `${p.month}-01` }));
 }
 function openDay(day: string) {
   hideTip();
@@ -215,15 +229,15 @@ async function move(ids: number[], to: number, label: string) {
   const k = kind.value;
   const known = knownCats(k);
   const target = catOfId(to, known);
-  const name = target ? (catInfos(k).find((c) => c.id === target)?.name ?? "") : "未分类";
+  const name = target ? (catInfos(k).find((c) => c.id === target)?.name ?? "") : t("cat.uncategorized");
   try {
     const rec = await moveTo(k, ids, target, rawCat);
     const b = uncBox.value?.getBoundingClientRect();
     toastUndo(
-      `已把 ${label} 移到 ${name}`,
+      t("cats.moved", { name: label, cat: name }),
       async () => {
         await undoMove(k, rec);
-        toast("已撤销");
+        toast(t("common.undone"));
         heatTick.value++;
         await load(true);
       },
@@ -250,19 +264,21 @@ async function onEditorClose(saved: boolean) {
   editing.value = null;
   if (saved) {
     await loadCategories();
-    await load(false);
+    // 现在归类 may have moved some
+    heatTick.value++;
+    await load(true);
   }
 }
 async function removeCat(id: number) {
   const row = page.value?.rows.find((r) => r.id === id);
   if (!row) return;
-  const ok = await confirm(`删除「${row.info.name}」？`, `它的 ${row.members} 个${itemNoun(kind.value)}会回到未分类。`, { ok: "删除", danger: true });
-  if (!ok) return;
+  const name = row.info.name;
   try {
+    if (!(await confirmDeleteCategory(kind.value, id, name))) return;
     if (kind.value === "app") await api.deleteCategory(id);
     else await api.deleteWebCategory(id);
     await loadCategories();
-    toast(`已删除「${row.info.name}」`);
+    toast(t("cats.deleted", { name }));
     await load(true);
   } catch (e) {
     fail(e);
@@ -270,7 +286,7 @@ async function removeCat(id: number) {
 }
 
 // ------------------------------------------------------------------ top bar
-const tbTitle = computed(() => `分类 · ${W.value.tag}`);
+const tbTitle = computed(() => t("cats.title", { period: W.value.tag }));
 </script>
 
 <template>
@@ -407,6 +423,11 @@ const tbTitle = computed(() => `分类 · ${W.value.tag}`);
 }
 @media (max-width: 1199px) {
   .tb-t {
+    display: none;
+  }
+}
+@media (max-width: 1439px) {
+  html:not(:lang(zh)) .tb-t {
     display: none;
   }
 }

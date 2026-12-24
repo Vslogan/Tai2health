@@ -1,0 +1,30 @@
+name: Bug report / 反馈问题
+description: Something does not work / 有地方不对
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pictures and logs can show private things such as page titles. Please check them before you post.
+        截图和日志里可能有网页标题等私人内容，发之前请先看一遍。
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens? / 出了什么问题？
+      description: What did you do, what did you expect, what came instead? Pictures help. / 你做了什么、本来应该怎样、实际怎样？有截图更好。
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic info / 诊断信息
+      description: Settings → About → Copy diagnostic info. It contains app names, website domains and file paths: remove what you do not want to show. / 设置 → 关于 → 复制诊断信息。里面有应用名、网站域名和文件路径，不想公开的请先删掉。
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Version of Tai and Windows / Tai 和 Windows 的版本
+      description: Not needed with the diagnostic info. / 贴了诊断信息就不用填。
+      placeholder: Tai 2.2.0, Windows 11 24H2
+    validations:
+      required: false

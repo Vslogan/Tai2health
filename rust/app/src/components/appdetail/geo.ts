@@ -2,8 +2,11 @@
 // Every card lays its SVG out from the body size (DCard slot w/h) and hands a flat list of shapes to <Plot>;
 // colours that mix the item colour with the card go through `style` (color-mix + var() work there in both themes).
 import { computed, ref } from "vue";
+import { lang } from "../../i18n";
+import { parts } from "../../i18n/core";
+import { corner } from "../../lib/corners";
 import { state } from "../../lib/store";
-import { dur, periodShort } from "../../lib/detail";
+import { dur, periodWithin } from "../../lib/detail";
 import { addDays, parseYmd, ymd, type Sel } from "../../lib/time";
 
 // ------------------------------------------------------------------ environment
@@ -33,6 +36,8 @@ export type Sh =
 
 /** One footer sentence: plain text pieces and bold ones. */
 export type FootPart = string | { b: string };
+/** A text with `**bold**` marks as parts of a footer. */
+export const say = (text: string): FootPart[] => parts(text).map((p) => (p.c === "b" ? { b: p.t } : p.t));
 /** A chart asks the page to show another period. */
 export interface Drill { period: "day" | "week" | "month"; date: string }
 /** An icon drawn over the SVG (AppIcon keeps the dark-mode icon treatment). */
@@ -71,10 +76,10 @@ export function clip(s: string, width: number, size = 11): string {
   while (t.length > 1 && tw(t + "…", size) > width) t = t.slice(0, -1);
   return t + "…";
 }
-/** Period word before a verb: "12/13 " (space after a digit) · "本周" · "12 月". */
+/** The period inside a sentence; Chinese puts a space between a digit and the verb: "12/13 " · "本周" · "12 月". */
 export const psp = (sel: Sel) => {
-  const p = periodShort(sel);
-  return /\d$/.test(p) ? p + " " : p;
+  const p = periodWithin(sel);
+  return lang.value.startsWith("zh") && /\d$/.test(p) ? p + " " : p;
 };
 export const pct = (a: number, b: number) => (b > 0 ? Math.round((100 * a) / b) : 0);
 
@@ -205,7 +210,7 @@ export function mergedBlocks(grid: number[][], x0: number, y0: number, cw: numbe
           const d1 = dir(a, p);
           const d2 = dir(p, b);
           const convex = d1[0] * d2[1] - d1[1] * d2[0] > 0;
-          const rr = convex ? Math.min(r, Math.hypot(p[0] - a[0], p[1] - a[1]) / 2, Math.hypot(b[0] - p[0], b[1] - p[1]) / 2) : 0;
+          const rr = convex ? Math.min(corner(r), Math.hypot(p[0] - a[0], p[1] - a[1]) / 2, Math.hypot(b[0] - p[0], b[1] - p[1]) / 2) : 0;
           const s = [p[0] - d1[0] * rr, p[1] - d1[1] * rr];
           const e = [p[0] + d2[0] * rr, p[1] + d2[1] * rr];
           d += `${i ? "L" : "M"}${s[0].toFixed(1)},${s[1].toFixed(1)}`;

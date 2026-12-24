@@ -27,15 +27,6 @@ import { computed, markRaw, reactive } from "vue";
 
 export type SchemeId = "logo" | "analogous" | "split" | "triadic" | "tetradic" | "even";
 
-export const SCHEME_NAMES: Record<SchemeId, string> = {
-  logo: "Logo 默认",
-  analogous: "邻近色",
-  split: "分裂互补",
-  triadic: "三角配色",
-  tetradic: "矩形配色",
-  even: "均分色环",
-};
-
 export interface PaletteVariant {
   /** Primary (button fill / accent). */
   primary: string;
@@ -60,8 +51,6 @@ export interface Palette extends PaletteVariant {
   /** "#k3f9a2" */
   code: string;
   scheme: SchemeId;
-  /** Chinese scheme label, e.g. 邻近色. */
-  schemeName: string;
   /** Index into chart[] of the web colour. */
   webIndex: number;
   dark: PaletteVariant;
@@ -448,7 +437,7 @@ function assemble(seed: number, scheme: SchemeId, prim: ReturnType<typeof buildP
     webText: textOn(webDark, CARD_DARK, 1),
     heatWeb: heatRamp(webDark, HEAT0_DARK, true),
   };
-  return { ...light, seed, code: paletteCode(seed), scheme, schemeName: SCHEME_NAMES[scheme], webIndex, dark };
+  return { ...light, seed, code: paletteCode(seed), scheme, webIndex, dark };
 }
 
 /** Deterministic palette for `seed` (random seed when omitted). DEFAULT_SEED returns the curated logo palette
@@ -541,7 +530,6 @@ function shadcnDefault(): Palette {
     seed: DEFAULT_SEED,
     code: paletteCode(DEFAULT_SEED),
     scheme: "logo",
-    schemeName: SCHEME_NAMES.logo,
     webIndex: 1,
     dark: { ...d, chart: [...d.chart], heat: [...d.heat], heatWeb: [...d.heatWeb] },
   };

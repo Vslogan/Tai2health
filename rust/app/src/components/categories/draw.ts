@@ -1,7 +1,9 @@
 // Shared drawing helpers of the Categories page cards (design 16). Colours only from the category colour (catInfos) or
 // the item's icon; 未分类 = the hatch pattern (CatDefs.vue, `HATCH`), black/white categories = `--chart-ink`.
 import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";
-import { parseRgb, resolveColor } from "../../lib/charts";
+import type { Key, Params, PluralKey } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
+import { esc, parseRgb, resolveColor } from "../../lib/charts";
 import { state } from "../../lib/store";
 
 export { tw, clip } from "../appdetail/geo";
@@ -77,8 +79,17 @@ export function blockText(id: number, color: string): string {
   return toFg(color, dark.value ? 72 : 62);
 }
 
-/** `M/D` of "yyyy-MM-dd". */
-export const md = (s: string) => `${+s.slice(5, 7)}/${+s.slice(8, 10)}`;
+/** 12/6 of "yyyy-MM-dd". */
+export const md = (s: string) => dateText("date.mdNum", s);
+/** The line under a chart: a text for `<T>` and a gray part after it. */
+export interface FootText {
+  k: Key | PluralKey;
+  n?: number;
+  p: Params;
+  grey?: string;
+}
+/** A small line in a tooltip: what a click does, a note. */
+export const tipNote = (text: string, css = "") => `<div style="font-size:10.5px;color:var(--subtle-foreground);${css}">${esc(text)}</div>`;
 
 /** Drag payload between the 未分类 rows and the category rows (same MIME as the old member panes). */
 export const MEMBERS_MIME = "application/x-tai-members";

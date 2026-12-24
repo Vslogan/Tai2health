@@ -3,6 +3,7 @@
 // favicon colour (13 §3).
 import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { t, tn } from "../../i18n";
 import { api, type SiteUsage } from "../../lib/api";
 import { fail } from "../../lib/store";
 import { dur } from "../../lib/time";
@@ -10,6 +11,8 @@ import { siteMenu } from "../../lib/actions";
 import { Avatar, Meter, Popover, Skeleton } from "../ui";
 import { avatarName, hourSpan, siteLabel } from "./webUtil";
 import { useItemColors } from "./itemColors";
+import CatLabel from "../CatLabel.vue";
+import { useWindowWidth } from "../apps/useWindowWidth";
 
 const props = defineProps<{ hour: string; x: number; y: number }>();
 const open = defineModel<boolean>("open", { default: false });
@@ -43,6 +46,9 @@ const top = computed(() => rows.value.slice(0, 8));
 const total = computed(() => rows.value.reduce((a, r) => a + r.seconds, 0));
 const max = computed(() => Math.max(1, ...top.value.map((r) => r.seconds)));
 const colorOf = useItemColors();
+// narrow window: the category is only a dot
+const ww = useWindowWidth();
+const compact = computed(() => ww.value < 1000);
 
 function go(r: SiteUsage) {
   open.value = false;
@@ -55,24 +61,25 @@ function menu(e: MouseEvent, r: SiteUsage) {
 
 <template>
   <div class="anchor" :style="{ left: x + 'px', top: y + 'px' }">
-    <Popover v-model:open="open" :width="260" padding="none" placement="bottom" align="center" :offset="6">
+    <Popover v-model:open="open" :width="compact ? 276 : 340" padding="none" placement="bottom" align="center" :offset="6">
       <template #trigger><span class="pt" /></template>
       <div class="hp">
         <div class="hd">
           <span class="t tnum">{{ title }}</span>
-          <span v-if="total" class="s tnum">共 {{ dur(total) }}</span>
+          <span v-if="total" class="s tnum">{{ t("apps.swarm.sum", { dur: dur(total) }) }}</span>
         </div>
         <div v-if="loading" class="bd"><Skeleton :height="14" :count="4" /></div>
-        <div v-else-if="!top.length" class="none">这个小时没有网页记录</div>
+        <div v-else-if="!top.length" class="none">{{ t("web.hour.none") }}</div>
         <ul v-else class="bd">
           <li v-for="(r, i) in top" :key="r.site.id" @click="go(r)" @contextmenu.prevent="menu($event, r)">
             <Avatar kind="site" :file="r.site.iconFile" :name="avatarName(r.site.domain)" :size="16" />
             <span class="nm truncate" :title="r.site.domain">{{ siteLabel(r.site) }}</span>
+            <CatLabel kind="site" :id="r.site.categoryId" :compact="compact" />
             <Meter class="mt" :value="r.seconds" :max="max" :height="3" :color="colorOf(r.site.iconFile, null, i)" />
             <span class="tm tnum">{{ dur(r.seconds, true) }}</span>
           </li>
         </ul>
-        <div v-if="rows.length > 8" class="more">还有 {{ rows.length - 8 }} 个网站</div>
+        <div v-if="rows.length > 8" class="more">{{ tn("web.hour.more", rows.length - 8) }}</div>
       </div>
     </Popover>
   </div>

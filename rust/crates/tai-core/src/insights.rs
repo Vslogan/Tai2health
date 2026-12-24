@@ -651,13 +651,14 @@ impl Db {
     /// when empty); `end < start` gives no rows. A partial first / last bucket shorter than a
     /// stub (week < 3 days, month < 7, quarter < 30) joins its neighbour, as the front end's
     /// `bucketsOf` does; the joined row keeps the earlier key. App hours are merged and capped like
-    /// [`Db::app_usage_in_hour`], site hours summed like [`Db::site_usage_in_hour`]; ties go to
+    /// [`Db::app_usage_in_hour`], site hours summed and capped like [`Db::site_usage_in_hour`]; ties go to
     /// the lowest id, the same order those lists use. One range scan, folded here.
     pub fn hour_tops(&self, kind: &str, start: NaiveDate, end: NaiveDate, bucket: &str) -> Result<HourTops> {
         let sql = match kind {
             "app" => merged_hours(&format!("AND AppModelID <> 0{}", self.stats_excl(&self.conn(), "AppModelID")?)),
-            "site" => "SELECT LogTime, SiteId, Duration FROM WebBrowseLogModels \
-                       WHERE LogTime >= ?1 AND LogTime <= ?2 AND SiteId <> 0 AND Duration > 0"
+            "site" => "SELECT LogTime, SiteId, MIN(SUM(COALESCE(Duration,0)), 3600) FROM WebBrowseLogModels \
+                       WHERE LogTime >= ?1 AND LogTime <= ?2 AND SiteId <> 0 \
+                       GROUP BY LogTime, SiteId HAVING SUM(COALESCE(Duration,0)) > 0"
                 .to_string(),
             _ => return Err(anyhow!("bad kind: {kind}")),
         };

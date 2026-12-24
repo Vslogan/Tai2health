@@ -4,11 +4,12 @@
 // small icon inside (no borrowed colour); 本机网页 and 其他 N 个 stay quiet. Legend on the right: icon · name · % · time.
 // Estimated from the hours where only this browser was open (backend `inside`).
 import { computed } from "vue";
+import { t, tn } from "../../i18n";
 import { useRouter } from "vue-router";
 import type { DetailInside, WebSite } from "../../lib/api";
 import { siteName } from "../../lib/actions";
 import { showTip, tip, tipIconTitle, tipRow, tipSub } from "../../lib/charts";
-import { dur, md, periodShort, type DetailKind } from "../../lib/detail";
+import { dur, periodWithin } from "../../lib/detail";
 import { isMono, itemColor } from "../../lib/iconColor";
 import { selToQuery, type Sel } from "../../lib/time";
 import DCard from "./DCard.vue";
@@ -16,14 +17,11 @@ import Plot from "./Plot.vue";
 import { clip, dark, mix, narrow, psp, type FootPart, type IconAt, type Sh } from "./geo";
 
 const props = defineProps<{
-  kind: DetailKind;
   sel: Sel;
   color: string;
   name: string;
   inside: DetailInside;
   sites: WebSite[];
-  /** Last web hour "yyyy-MM-dd HH" when the extension stopped before the period end. */
-  webEnd?: string | null;
   busy?: boolean;
 }>();
 const router = useRouter();
@@ -49,10 +47,10 @@ const groups = computed<Grp[]>(() => {
     g.push({ key: "s" + r.id, name: s ? siteName(s) : `#${r.id}`, site: s, secs: r.secs, cells: 0, color: null });
   }
   const loc = I.sites.filter((r) => r.local).reduce((a, r) => a + r.secs, 0);
-  if (loc / tot >= 0.02) g.push({ key: "local", name: "本机网页", site: null, secs: loc, cells: 0, local: true, color: null });
+  if (loc / tot >= 0.02) g.push({ key: "local", name: t("detail.inside.local"), site: null, secs: loc, cells: 0, local: true, color: null });
   g.sort((a, b) => b.secs - a.secs);
   const rest = tot - g.reduce((a, x) => a + x.secs, 0);
-  if (rest > 0) g.push({ key: "rest", name: `其他 ${Math.max(0, I.count - g.length)} 个`, site: null, secs: rest, cells: 0, rest: true, color: null });
+  if (rest > 0) g.push({ key: "rest", name: tn("detail.inside.rest", Math.max(0, I.count - g.length)), site: null, secs: rest, cells: 0, rest: true, color: null });
   // largest-remainder rounding to 100 cells
   const raw = g.map((x) => (100 * x.secs) / tot);
   g.forEach((x, i) => (x.cells = Math.floor(raw[i])));
@@ -150,9 +148,9 @@ function onMove(L: L, x: number, y: number, ev: MouseEvent) {
     ev,
     tip(
       tipIconTitle(g.name, g.site ? g.site.iconFile : undefined, "site"),
-      tipRow(g.color, `${psp(props.sel)}在 ${props.name} 里`, dur(g.secs), { strong: true }),
-      tipRow(null, "占对得上的网页时间", `${Math.round((100 * g.secs) / tot)}%`, { muted: true }),
-      g.site && tipSub("点一下看这个网站"),
+      tipRow(g.color, t("detail.inside.tip", { period: psp(props.sel), name: props.name }), dur(g.secs), { strong: true }),
+      tipRow(null, t("detail.inside.share"), `${Math.round((100 * g.secs) / tot)}%`, { muted: true }),
+      g.site && tipSub(t("detail.click.site")),
     ),
   );
 }
@@ -162,19 +160,16 @@ function onTap(L: L, x: number, y: number) {
 }
 
 const foot = computed<FootPart[]>(() => {
-  const I = props.inside;
-  const out: FootPart[] = [];
-  if (props.webEnd) out.push(`网页记录到 ${md(props.webEnd.slice(0, 10))} · `);
-  out.push(`${psp(props.sel)}${props.name} ${dur(I.browserSecs)}，其中 ${dur(I.webSecs)} 对得上网站`);
-  return out;
+  const { browserSecs, webSecs } = props.inside;
+  return [t("detail.inside.foot", { period: psp(props.sel), name: props.name, dur: dur(browserSecs), web: dur(webSecs) })];
 });
 </script>
 
 <template>
-  <DCard :desc="narrow ? '一格 = 1% · 按小时估算' : '一格 = 1% · 按只开着它的那些小时估算 · 黑白图标的网站画成描边格'" :foot="foot" :busy="busy">
-    <template #title>在 {{ name }} 里看了什么</template>
+  <DCard :desc="t(narrow ? 'detail.inside.desc.short' : 'detail.inside.desc')" :foot="foot" :busy="busy">
+    <template #title><span>{{ t("detail.inside.title", { name }) }}</span></template>
     <template #default="{ w, h }">
-      <div v-if="!inside.webSecs" class="empty">{{ periodShort(sel) }}没有对得上的网页记录</div>
+      <div v-if="!inside.webSecs" class="empty">{{ t("detail.inside.none", { period: periodWithin(sel) }) }}</div>
       <template v-for="L in inside.webSecs ? [layout(w, h)] : []" :key="'l'">
         <Plot :w="w" :h="h" :shapes="L.shapes" :icons="L.icons" pointer @move="(x, y, ev) => onMove(L, x, y, ev)" @tap="(x, y) => onTap(L, x, y)" />
       </template>

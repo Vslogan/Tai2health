@@ -23,6 +23,7 @@ No component sets an outer margin; use the layout utilities in `style.css` (`.ro
 | Input | text/number/password | `v-model`, `type`, `placeholder`, `size`, `icon`, `maxlength`, `invalid`, `autofocus`, `selectOnFocus`; `@enter @escape @blur @focus`; slots `prefix`/`suffix`; exposes `focus()`/`select()` |
 | SearchInput | debounced search | `v-model`, `placeholder`, `width` (180), `size`, `debounce` (120), `hotkey` (Ctrl+F); `@enter`; exposes `focus()` |
 | Switch | toggle | `v-model`, `size`, `disabled`; default slot = label |
+| Slider | range slider | `v-model`, `min`, `max`, `step`, `mark` (tick at the default value), `width` (132), `label` (aria) |
 | Checkbox | checkbox | `v-model`, `indeterminate`, `disabled`, `label`; default slot = label |
 | Tooltip | hover tip as a small card (popover bg, border, radius 6, shadow; teleported) | `content`, `placement`, `delay` (350), `disabled`, `maxWidth`; slots default (trigger), `content` |
 | Kbd | key caps | default slot text, spaces split keys: `<Kbd>Ctrl F</Kbd>` |
@@ -87,7 +88,7 @@ filter drag grip plus minus plus-circle minus-circle check check-circle x x-circ
 copy edit trash eye eyeoff pin bookmark user users bell palette code terminal message briefcase book gamepad music video image mouse keyboard
 cpu monitor database shield lock power settings sliders menu more loader refresh download upload calendar coffee compass wand rocket app home file inbox dot.
 
-Internal: `useIndicator(container, active)` — sliding indicator used by TopBar / Segmented / Tabs.
+Internal: `useIndicator(container, active, { vertical })` — sliding indicator for TopBar / Segmented / Tabs and SkinPicker (`vertical` = 2-D grid).
 
 Types (`./types`): `Size`, `ButtonVariant`, `BadgeVariant`, `SegOption`, `TabOption`, `SelectOption`, `Column`, `SortState`, `MeterSegment`.
 

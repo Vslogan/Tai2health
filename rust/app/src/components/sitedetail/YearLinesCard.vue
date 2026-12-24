@@ -5,13 +5,15 @@
 // 「12/13 +2h 15m」; long stops in the current year read 「停了 N 天」. Chip = vs the same date last year.
 // Hover = every year's total up to that day.
 import { computed } from "vue";
+import { t } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
 import type { DetailFacts, DetailStop } from "../../lib/api";
-import { hideTip, showTip, tip, tipRow, tipTitle } from "../../lib/charts";
+import { hideTip, monthStep, showTip, tip, tipRow, tipTitle } from "../../lib/charts";
 import { dur, md, periodShort, ymdShort, yearlyCumulative } from "../../lib/detail";
 import { state } from "../../lib/store";
 import { addDays, parseYmd, rangeOf, ymd, type Sel } from "../../lib/time";
 import DCard from "./DCard.vue";
-import { durTicks } from "./draw";
+import { durTicks, tw } from "./draw";
 
 const props = defineProps<{ day0: string; daily: number[]; stops: DetailStop[]; facts: DetailFacts; sel: Sel; color: string; busy?: boolean }>();
 
@@ -41,16 +43,21 @@ const nowDoy = computed(() => {
   return e.getFullYear() === Y.value ? doyOf(e) : 366;
 });
 const nowv = computed(() => at(curves.value.get(Y.value), nowDoy.value));
-const toWord = computed(() => (endd.value && parseYmd(endd.value).getFullYear() === Y.value ? `到 ${md(endd.value)} ` : ""));
+const title = computed(() => {
+  const p = { y: Y.value, dur: dur(nowv.value) };
+  if (!endd.value || parseYmd(endd.value).getFullYear() !== Y.value) return t("detail.year.title.past.site", p);
+  return t("detail.year.title.site", { ...p, date: md(endd.value) });
+});
 const chip = computed(() => {
+  const ref = t("period.prev.lastYearNow");
   const py = curves.value.get(Y.value - 1);
   if (py && py[py.length - 1][0] >= nowDoy.value - 1 && at(py, nowDoy.value) > 0) {
     const pv = at(py, nowDoy.value);
     const d = nowv.value - pv;
-    if (Math.abs(d) <= 0.08 * Math.max(pv, 1)) return { text: "和去年同期差不多", up: false };
-    return { text: d > 0 ? `比去年同期多 ${dur(d)}` : `比去年同期少 ${dur(-d)}`, up: d > 0 };
+    if (Math.abs(d) <= 0.08 * Math.max(pv, 1)) return { text: t("cmp.same", { ref }), up: false };
+    return { text: t(d > 0 ? "cmp.more" : "cmp.less", { ref, dur: dur(Math.abs(d)) }), up: d > 0 };
   }
-  return { text: py ? "去年这时还没看" : "今年才开始看", up: false };
+  return { text: t(py ? "detail.year.notYet.site" : "detail.year.new.site"), up: false };
 });
 
 function geo(pw: number, ph: number) {
@@ -69,9 +76,11 @@ function geo(pw: number, ph: number) {
   const xd = (doy: number) => GL + (plotW * doy) / 366;
   const yv = (v: number) => bot - ((bot - top) * v) / ymax;
   const dark = state.dark;
-  const months = Array.from({ length: 12 }, (_, i) => {
+  const names = Array.from({ length: 12 }, (_, i) => dateText("date.m", new Date(2025, i, 1)));
+  const every = monthStep(names, plotW, pw > 520 ? 1 : 2);
+  const months = names.map((lab, i) => {
     const doy = Math.round((new Date(2025, i, 1).getTime() - new Date(2025, 0, 1).getTime()) / 86400000);
-    return { x: xd(doy), lab: `${i + 1}月`, show: pw > 520 || i % 2 === 0, mid: xd(doy) + plotW / 24 };
+    return { x: xd(doy), lab, show: i % every === 0, mid: xd(doy) + plotW / 24 };
   });
   const first = props.day0 ? parseYmd(props.day0) : null;
   const lines = years.value.map((y) => {
@@ -112,13 +121,15 @@ function geo(pw: number, ph: number) {
     const pts = yc.filter(([a]) => a >= da && a <= db);
     const x = xd(db);
     const y = yv(at(yc, db));
-    const add = at(yc, db) - at(yc, da);
+    const add = `+${dur(at(yc, db) - at(yc, da))}`;
+    const right = x > GL + plotW * 0.7;
+    const full = `${PS.value} ${add}`;
     seg = {
       d: pts.length >= 2 ? "M" + pts.map(([a, v]) => `${xd(a).toFixed(1)},${yv(v).toFixed(1)}`).join(" L") : "",
       x,
       y,
-      label: props.sel.period !== "year" ? `${PS.value} +${dur(add)}` : "",
-      right: x > GL + plotW * 0.7,
+      label: props.sel.period === "year" ? "" : tw(full, 10.5) <= (right ? x - GL : GL + plotW - x) - 9 ? full : add,
+      right,
     };
   }
   // stops inside the current year
@@ -136,24 +147,23 @@ function geo(pw: number, ph: number) {
       if (xb - xa < 30) continue;
       const v = at(yc, doyOf(ga));
       const yy = yv(v);
-      stops.push({ x: (xa + xb) / 2, y: bot - yy < 26 ? yy - 7 : yy + 15, text: `停了 ${s.days - 1} 天${s.ongoing ? "，到现在" : ""}` });
+      stops.push({ x: (xa + xb) / 2, y: bot - yy < 26 ? yy - 7 : yy + 15, text: t(s.ongoing ? "detail.gapNow" : "apps.life.gap", { n: s.days - 1 }) });
     }
   }
   return { GL, RT, plotW, top, bot, xd, yv, ticks, months, lines, labels, seg, stops, fillOp: dark ? 0.13 : 0.08 };
 }
 
-const desc = computed(() => `每年从 1 月 1 日起累计 · 粗线 = ${Y.value} 年，灰线 = 往年 · 平的一段 = 没看`);
 const foot = computed(() => {
   const f = props.facts;
   if (!f.first) return "";
-  const out = [`${ymdShort(f.first.slice(0, 10))} 第一次看`];
-  if (years.value.length > 1) out.push(`${years.value.length} 年一共 ${dur(f.total)}`);
+  const out = [t("detail.year.first.site", { date: ymdShort(f.first.slice(0, 10)) })];
+  if (years.value.length > 1) out.push(t("detail.year.total", { n: years.value.length, dur: dur(f.total) }));
   if (props.stops.length) {
     const g = props.stops.reduce((a, b) => (b.days > a.days ? b : a));
-    out.push(`${ymdShort(g.from)} 起停了 ${g.days - 1} 天${g.ongoing ? "，到现在" : ""}`);
+    out.push(t(g.ongoing ? "detail.year.gapNow" : "detail.year.gap", { date: ymdShort(g.from), n: g.days - 1 }));
   }
-  if ((f.last30 || f.prev30) && f.last30 < 60 && f.prev30 < 60) out.push("最近 60 天几乎没看");
-  return out.join("，");
+  if ((f.last30 || f.prev30) && f.last30 < 60 && f.prev30 < 60) out.push(t("detail.year.hardly.site"));
+  return out.join(t("common.factSep"));
 });
 
 function hover(e: MouseEvent, G: ReturnType<typeof geo>) {
@@ -166,25 +176,25 @@ function hover(e: MouseEvent, G: ReturnType<typeof geo>) {
   const rows = [...years.value].reverse().map((y) => {
     const pts = curves.value.get(y)!;
     const last = pts[pts.length - 1][0];
-    return tipRow(y === Y.value ? props.color : "var(--subtle-foreground)", `${y} 年`, doy > last && y === Y.value ? "—" : dur(at(pts, doy)), { strong: y === Y.value });
+    return tipRow(y === Y.value ? props.color : "var(--subtle-foreground)", t("date.ySp", { y }), doy > last && y === Y.value ? "—" : dur(at(pts, doy)), { strong: y === Y.value });
   });
-  showTip(e, tip(tipTitle(`到 ${day.getMonth() + 1}/${day.getDate()} 累计`), ...rows));
+  showTip(e, tip(tipTitle(t("detail.year.tip.site", { date: md(day) })), ...rows));
 }
 </script>
 
 <template>
-  <DCard :desc="desc" :foot="foot" :busy="busy">
+  <DCard :desc="t('detail.year.desc.site', { y: Y })" :foot="foot" :busy="busy">
     <template #title>
-      <span>{{ Y }} 年{{ toWord }}一共看了 {{ dur(nowv) }}</span>
+      <span>{{ title }}</span>
       <span class="chip" :class="{ up: chip.up }">{{ chip.text }}</span>
     </template>
     <template #default="{ w, h }">
-      <div v-if="!years.length" class="dc-empty">还没有浏览记录</div>
+      <div v-if="!years.length" class="dc-empty">{{ t("detail.never.site") }}</div>
       <svg v-else :width="w" :height="h">
         <template v-for="G in [geo(w, h)]" :key="'g'">
-          <template v-for="t in G.ticks" :key="t.v">
-            <line :x1="G.GL" :x2="G.GL + G.plotW" :y1="G.yv(t.v)" :y2="G.yv(t.v)" :class="t.v === 0 ? 'axl' : 'hgrid'" />
-            <text class="ax" :x="G.GL - 5" :y="G.yv(t.v) + 3.5" text-anchor="end">{{ t.label }}</text>
+          <template v-for="k in G.ticks" :key="k.v">
+            <line :x1="G.GL" :x2="G.GL + G.plotW" :y1="G.yv(k.v)" :y2="G.yv(k.v)" :class="k.v === 0 ? 'axl' : 'hgrid'" />
+            <text class="ax" :x="G.GL - 5" :y="G.yv(k.v) + 3.5" text-anchor="end">{{ k.label }}</text>
           </template>
           <template v-for="(m, i) in G.months" :key="m.lab">
             <line v-if="i > 0" :x1="m.x" :x2="m.x" :y1="G.top" :y2="G.bot" class="vgrid2" />

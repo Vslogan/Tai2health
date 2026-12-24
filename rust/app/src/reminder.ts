@@ -69,7 +69,7 @@ function act(kind: "ack" | "later") {
     invoke("alarm_close", { ids, hush: kind === "later", card }).catch(() => undefined);
     return;
   }
-  invoke(kind === "ack" ? "reminder_ack" : "reminder_snooze", kind === "ack" ? { id: p.id } : { id: p.id, mins: LATER_MINS }).catch(
+  invoke(kind === "ack" ? "health_ack" : "health_snooze", kind === "ack" ? { id: p.id } : { id: p.id, mins: LATER_MINS }).catch(
     () => undefined,
   );
 }
@@ -176,7 +176,7 @@ listen<Payload>("reminder:show", (e) => render(e.payload)).catch(() => undefined
 listen("reminder:hide", () => clear()).catch(() => undefined);
 
 // 窗口是在有东西要看之后才建的，可能比监听注册更早：主动要一次当前内容，免得漏掉第一条。
-invoke("reminder_current")
+invoke("health_current")
   .then((v) => {
     if (v) render(v as Payload);
   })

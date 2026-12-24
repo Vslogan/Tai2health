@@ -4,21 +4,23 @@
 // so "few long pages take most of the time" reads at a glance. A thin row above = the same split of the reference
 // URLs (前 90 天 / 以前). Shade = bin (light → full colour). Hover a block = that bin's numbers.
 import { computed } from "vue";
+import { t, tn } from "../../i18n";
+import { html } from "../../i18n/core";
 import type { UrlBins } from "../../lib/api";
 import { hideTip, showTip, tip, tipRow, tipTitle } from "../../lib/charts";
-import { dur, URL_BINS } from "../../lib/detail";
+import { corner } from "../../lib/corners";
+import { dur, rollingDays, urlBins } from "../../lib/detail";
 import { state } from "../../lib/store";
-import { parseYmd } from "../../lib/time";
 import DCard from "./DCard.vue";
-import { lead, leadNum, mix, tw } from "./draw";
+import { lead, mix, tw } from "./draw";
 
-const props = defineProps<{ u: UrlBins; ps: string; color: string; busy?: boolean }>();
+const props = defineProps<{ u: UrlBins; /** the period inside a sentence */ ps: string; color: string; busy?: boolean }>();
 
-const refw = computed(() => {
-  if (!props.u.refFrom || !props.u.refTo) return "以前";
-  const n = Math.round((parseYmd(props.u.refTo).getTime() - parseYmd(props.u.refFrom).getTime()) / 86400000) + 1;
-  return n === 90 ? "前 90 天" : "以前";
-});
+/** what the thin row shows: the 90 days before, or everything before when that is too little */
+const before = computed(() => (props.u.refFrom && props.u.refTo && rollingDays(props.u.refFrom, props.u.refTo) === 90 ? "90" : "all"));
+const refw = computed(() => t(`detail.urls.ref.${before.value}`));
+const count = (n: number) => t("detail.count", { n });
+const binNames = computed(urlBins);
 const cp = computed(() => props.u.bins.map((b) => b.count));
 const tp = computed(() => props.u.bins.map((b) => b.secs));
 const cr = computed(() => props.u.bins.map((b) => b.refCount));
@@ -29,7 +31,7 @@ const fillOf = (i: number) => (SHADE[i] >= 100 ? props.color : mix(props.color, 
 
 function geo(pw: number, ph: number) {
   const n = 4;
-  const LBL = 44;
+  const LBL = Math.max(44, tw(refw.value, 10) + 5, tw(t("detail.urls.row"), 11.5) + 5);
   const plotW = pw - LBL;
   const LEG = 18;
   const thinY = 2;
@@ -79,7 +81,7 @@ function geo(pw: number, ph: number) {
       const txt = vals[i] ? labs(i).find((t) => x1 - x0 >= tw(t, 10.5) + 8) ?? "" : "";
       return { i, x0, w: Math.max(1.2, x1 - x0), y, show: vals[i] > 0, fill: fillOf(i), txt, dk: SHADE[i] >= 70 && !dark };
     });
-  const top = block(XT, y1, (i) => [`${cp.value[i]} 个 · ${Math.round((100 * cp.value[i]) / nc)}%`, `${cp.value[i]} 个`, `${cp.value[i]}`], cp.value);
+  const top = block(XT, y1, (i) => [`${count(cp.value[i])} · ${Math.round((100 * cp.value[i]) / nc)}%`, count(cp.value[i]), `${cp.value[i]}`], cp.value);
   const bot = block(XB, y2, (i) => [`${Math.round((100 * tp.value[i]) / nt)}% · ${dur(tp.value[i])}`, `${Math.round((100 * tp.value[i]) / nt)}%`], tp.value);
   const thin = XR.map((x, i) => ({ i, x0: x[0] + G / 2, w: Math.max(1, x[1] - x[0] - G), show: cr.value[i] > 0, fill: fillOf(i) }));
   // note in the ribbon area: the long bins that take most of the time
@@ -87,31 +89,30 @@ function geo(pw: number, ph: number) {
   const mt = Math.max(...tp.value);
   if (mt > 0 && (mt === tp.value[2] || mt === tp.value[3])) {
     const i = tp.value[3] >= mt ? 3 : 2;
-    let lines = [`${URL_BINS[i]}的 ${cp.value[i]} 个网址`, `占了 ${Math.round((100 * mt) / nt)}% 的时间`];
+    let lines = [tn("detail.urls.note", cp.value[i], { bin: binNames.value[i] }), t("detail.urls.noteTime", { p: Math.round((100 * mt) / nt) })];
     if (RB < 46) lines = RB >= 26 ? lines.slice(0, 1) : [];
     let xm = ((XT[i][0] + XT[i][1]) / 2 + (XB[i][0] + XB[i][1]) / 2) / 2;
     xm = Math.min(Math.max(xm, LBL + 70), LBL + plotW - 70);
     if (lines.length) note = { x: xm, y: (y1 + RH + y2) / 2, lines };
   }
   const step = plotW / n;
-  const legend = URL_BINS.map((nm, i) => ({ x: LBL + step * i, nm, fill: fillOf(i) }));
+  const lw = binNames.value.map((nm) => 13 + tw(nm, 10.5));
+  const pack = lw.some((v) => v + 4 > step);
+  const gap = Math.min(12, Math.max(4, (pw - sum(lw)) / (n - 1)));
+  const legend = binNames.value.map((nm, i) => ({ x: pack ? sum(lw.slice(0, i)) + gap * i : LBL + step * i, nm, fill: fillOf(i) }));
   return { LBL, RH, y1, y2, thinY, ribbons, top, bot, thin, note, legend, ph };
 }
 
-const desc = computed(() => `${lead(props.ps)}每个网址加起来看了多久，按档分 · 细条 = ${refw.value}的网址数比例`);
+const desc = computed(() => t(`detail.urls.desc.${before.value}`, { period: lead(props.ps) }));
 const foot = computed(() => {
   const c = cp.value;
-  const t = tp.value;
+  const s = tp.value;
   const n = sum(c);
-  if (!n) return `${props.ps}没有看过网页`;
-  const nt = sum(t) || 1;
-  const big = c[2] + c[3];
-  const nr = sum(cr.value) || 1;
-  return (
-    `${leadNum(props.ps)}${n} 个网址` +
-    (big ? `，5 分钟以上的 ${big} 个占了 <b>${Math.round((100 * (t[2] + t[3])) / nt)}%</b> 的时间` : "") +
-    ` · 不到 1 分钟的占 ${Math.round((100 * c[0]) / n)}%，${refw.value} ${Math.round((100 * cr.value[0]) / nr)}%`
-  );
+  if (!n) return t("detail.pages.none", { period: props.ps });
+  const long = c[2] + c[3];
+  const all = long ? tn("detail.urls.footLong", n, { period: props.ps, m: long, p: Math.round((100 * (s[2] + s[3])) / (sum(s) || 1)) }) : tn("detail.urls.foot", n, { period: props.ps });
+  const short = t(`detail.urls.short.${before.value}`, { p: Math.round((100 * c[0]) / n), q: Math.round((100 * cr.value[0]) / (sum(cr.value) || 1)) });
+  return html(`${all} · ${short}`);
 });
 
 function hover(e: MouseEvent, i: number) {
@@ -122,19 +123,19 @@ function hover(e: MouseEvent, i: number) {
   showTip(
     e,
     tip(
-      tipTitle(URL_BINS[i]),
-      tipRow(fillOf(i), "网址", `${b.count} 个 · ${Math.round((100 * b.count) / nc)}%`, { strong: true }),
-      tipRow(null, "时间", `${dur(b.secs)} · ${Math.round((100 * b.secs) / nt)}%`),
-      tipRow(null, refw.value, `${b.refCount} 个 · ${Math.round((100 * b.refCount) / nr)}%`, { muted: true }),
+      tipTitle(binNames.value[i]),
+      tipRow(fillOf(i), t("detail.urls.urls"), `${count(b.count)} · ${Math.round((100 * b.count) / nc)}%`, { strong: true }),
+      tipRow(null, t("detail.runs.time"), `${dur(b.secs)} · ${Math.round((100 * b.secs) / nt)}%`),
+      tipRow(null, refw.value, `${count(b.refCount)} · ${Math.round((100 * b.refCount) / nr)}%`, { muted: true }),
     ),
   );
 }
 </script>
 
 <template>
-  <DCard title="每个网页一共看了多久" :desc="desc" :foot="foot" :busy="busy">
+  <DCard :title="t('detail.urls.title')" :desc="desc" :foot="foot" :busy="busy">
     <template #default="{ w, h }">
-      <div v-if="!sum(cp)" class="dc-empty">{{ ps }}没有看过网页</div>
+      <div v-if="!sum(cp)" class="dc-empty">{{ t("detail.pages.none", { period: ps }) }}</div>
       <svg v-else :width="w" :height="h">
         <template v-for="G in [geo(w, h)]" :key="'g'">
           <path v-for="r in G.ribbons" :key="r.d" :d="r.d" :fill="color" :opacity="r.op" />
@@ -149,21 +150,21 @@ function hover(e: MouseEvent, i: number) {
             >{{ ln }}</text>
           </template>
           <text class="ph" x="0" :y="G.thinY + 8">{{ refw }}</text>
-          <template v-for="t in G.thin" :key="'t' + t.i">
-            <rect v-if="t.show" :x="t.x0" :y="G.thinY + 2" :width="t.w" height="6" rx="2" :fill="t.fill" opacity=".55" />
+          <template v-for="b in G.thin" :key="'t' + b.i">
+            <rect v-if="b.show" :x="b.x0" :y="G.thinY + 2" :width="b.w" height="6" :rx="corner(2)" :fill="b.fill" opacity=".55" />
           </template>
-          <text class="nm b" x="0" :y="G.y1 + G.RH / 2 + 4">网址数</text>
-          <text class="nm b" x="0" :y="G.y2 + G.RH / 2 + 4">时间</text>
+          <text class="nm b" x="0" :y="G.y1 + G.RH / 2 + 4">{{ t("detail.urls.row") }}</text>
+          <text class="nm b" x="0" :y="G.y2 + G.RH / 2 + 4">{{ t("detail.runs.time") }}</text>
           <template v-for="row in [G.top, G.bot]" :key="row[0].y">
             <g v-for="b in row" :key="b.i">
               <template v-if="b.show">
-                <rect :x="b.x0" :y="b.y" :width="b.w" :height="G.RH" rx="3" :fill="b.fill" @mousemove="hover($event, b.i)" @mouseleave="hideTip" />
+                <rect :x="b.x0" :y="b.y" :width="b.w" :height="G.RH" :rx="corner(3)" :fill="b.fill" @mousemove="hover($event, b.i)" @mouseleave="hideTip" />
                 <text v-if="b.txt" :class="['inl', { dk: b.dk }]" :x="b.x0 + b.w / 2" :y="b.y + G.RH / 2 + 4" text-anchor="middle">{{ b.txt }}</text>
               </template>
             </g>
           </template>
           <g v-for="l in G.legend" :key="l.nm">
-            <rect :x="l.x" :y="h - 13" width="9" height="9" rx="2" :fill="l.fill" />
+            <rect :x="l.x" :y="h - 13" width="9" height="9" :rx="corner(2)" :fill="l.fill" />
             <text class="ax b" :x="l.x + 13" :y="h - 4">{{ l.nm }}</text>
           </g>
         </template>

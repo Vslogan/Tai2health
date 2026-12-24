@@ -4,13 +4,17 @@
 // custom, after a dashed divider). Height = time that month; dark part = URLs first opened inside the column, light =
 // URLs seen before; the number above = the new share. Hover = details; click a month = open that month.
 import { computed } from "vue";
+import { t, tn } from "../../i18n";
+import T from "../../i18n/T";
+import { dateParams, dateRange, dateText } from "../../i18n/fmt";
 import type { NewOldCol, SiteDetail } from "../../lib/api";
 import { hideTip, showTip, tip, tipRow, tipSub, tipTitle } from "../../lib/charts";
-import { compareText, dur, md, periodShort, rankText } from "../../lib/detail";
+import { corner } from "../../lib/corners";
+import { compareText, dur, md, periodShort, periodWithin, rankText } from "../../lib/detail";
 import { state } from "../../lib/store";
-import type { Sel } from "../../lib/time";
+import { isLiveRange, rangeOf, type Sel } from "../../lib/time";
 import DCard from "./DCard.vue";
-import { durTicks, lead, leadNum, mix } from "./draw";
+import { durTicks, lead, mix } from "./draw";
 
 const props = defineProps<{
   d: SiteDetail;
@@ -22,22 +26,22 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ month: [ym: string]; back: [] }>();
 
-const PS = computed(() => periodShort(props.sel));
-const cmp = computed(() => {
-  const c = compareText(props.d.period, props.sel, "site");
-  // "是2 月的" → "是 2 月的" (mock: a space between a Chinese word and a number)
-  return { ...c, text: c.text.replace(/^(比|是|和)(\d)/, "$1 $2") };
-});
+const cmp = computed(() => compareText(props.d.period, props.sel, "site"));
 const rank = computed(() => rankText(props.d.period, "site"));
 const cols = computed(() => props.d.newOld);
 const tots = computed(() => cols.value.map((c) => c.newSecs + c.oldSecs));
 const isYear = computed(() => props.sel.period === "year");
 
+/** Name under a column; the period's own is short enough for one. */
 const label = (c: NewOldCol) => {
-  if (c.key === "period") return props.sel.period === "day" ? md(props.d.period.pend) : PS.value;
-  const m = Number(c.key.slice(5, 7));
-  return m === 1 && !isYear.value ? `${c.key.slice(2, 4)}/1` : `${m}月`;
+  if (c.key !== "period") return dateText(c.key.endsWith("-01") && !isYear.value ? "date.ymTiny" : "date.m", c.key);
+  const { period, anchor, end } = props.sel;
+  if (period === "day") return md(props.d.period.pend);
+  const r = rangeOf(period, anchor, end);
+  return period === "week" && !isLiveRange(r) ? dateText("date.weekCol", r.start) : periodShort(props.sel);
 };
+/** The period inside a sentence; a day by its date, also today. */
+const within = computed(() => (props.sel.period === "day" ? t("period.in.day", dateParams(props.d.period.pend)) : periodWithin(props.sel)));
 
 function geo(pw: number, ph: number) {
   const n = Math.max(1, cols.value.length);
@@ -85,46 +89,41 @@ function geo(pw: number, ph: number) {
   return { GLy, bot, top, pw, ax, yv, bars, bw, divX };
 }
 
-const desc = "深色 = 新网页，浅色 = 看过的 · 柱上 = 新网页占几成";
 const foot = computed(() => {
   const cs = cols.value;
   if (!cs.length) return "";
   const out: string[] = [];
-  const pc = cs[cs.length - 1].key === "period" ? cs[cs.length - 1] : null;
-  if (pc && pc.newSecs + pc.oldSecs > 0) {
-    out.push(`${leadNum(label(pc))}${Math.round((100 * pc.newSecs) / (pc.newSecs + pc.oldSecs))}% 的时间在新网页上（新 ${pc.newUrls} 个，看过的 ${pc.oldUrls} 个）`);
-  } else {
-    const nw = cs.reduce((s, c) => s + c.newSecs, 0);
-    const od = cs.reduce((s, c) => s + c.oldSecs, 0);
-    if (nw + od > 0) {
-      const nn = cs.reduce((s, c) => s + c.newUrls, 0);
-      const no = cs.reduce((s, c) => s + c.oldUrls, 0);
-      const span = isYear.value ? `${cs[0].key.slice(0, 4)} 年` : `近 ${cs.length} 个月`;
-      out.push(`${span} ${Math.round((100 * nw) / (nw + od))}% 的时间在新网页上（新 ${nn} 个，看过的 ${no} 个）`);
-    }
-  }
+  const share = (period: string, list: NewOldCol[]) => {
+    const sum = (f: (c: NewOldCol) => number) => list.reduce((s, c) => s + f(c), 0);
+    const nw = sum((c) => c.newSecs);
+    const all = nw + sum((c) => c.oldSecs);
+    if (all > 0) out.push(t("detail.new.foot", { period, p: Math.round((100 * nw) / all), n: sum((c) => c.newUrls), m: sum((c) => c.oldUrls) }));
+  };
+  const pc = cs[cs.length - 1];
+  if (pc.key === "period" && pc.newSecs + pc.oldSecs > 0) share(within.value, [pc]);
+  else share(isYear.value ? t("period.in.year", dateParams(cs[0].key)) : tn("detail.new.lastMonths", cs.length), cs);
   if (!isYear.value) {
-    const t = tots.value;
-    const bm = t.indexOf(Math.max(...t));
-    if (t[bm] > 0) out.push(`${label(cs[bm])}看得最多，${dur(t[bm])}`);
+    const most = Math.max(...tots.value);
+    const c = cs[tots.value.indexOf(most)];
+    if (most > 0) out.push(c.key === "period" ? t("detail.new.most.period", { period: within.value, dur: dur(most) }) : t("detail.new.most.month", { month: label(c), dur: dur(most) }));
   }
   return out.join(" · ");
 });
 
 function hover(e: MouseEvent, b: ReturnType<typeof geo>["bars"][number]) {
   const c = b.c;
-  const range = c.from === c.to ? md(c.from) : `${md(c.from)}–${md(c.to)}`;
+  const range = c.from === c.to ? md(c.from) : dateRange(c.from, c.to, "days");
   showTip(
     e,
     tip(
-      tipTitle(c.key === "period" ? `${b.lab}（${range}）` : `${c.key.slice(0, 4)} 年 ${Number(c.key.slice(5, 7))} 月`),
+      tipTitle(c.key === "period" ? t("detail.new.tip.period", { name: b.lab, range }) : dateText("date.ymSp", c.key)),
       c.future
-        ? tipSub("还没到")
+        ? tipSub(t("cat.dash.fut"))
         : tip(
-            tipRow(null, "一共", dur(b.tot), { strong: true }),
-            tipRow(props.color, `新网页 ${c.newUrls} 个`, dur(c.newSecs)),
-            tipRow(mix(props.color, 35), `以前看过的 ${c.oldUrls} 个`, dur(c.oldSecs)),
-            c.key !== "period" && !c.isPeriod ? tipSub("点一下看这个月") : null,
+            tipRow(null, t("apps.col.ever"), dur(b.tot), { strong: true }),
+            tipRow(props.color, tn("detail.new.tip.new", c.newUrls), dur(c.newSecs)),
+            tipRow(mix(props.color, 35), t("detail.new.tip.old", { n: c.oldUrls }), dur(c.oldSecs)),
+            c.key !== "period" && !c.isPeriod ? tipSub(t("detail.click.month")) : null,
           ),
     ),
   );
@@ -137,20 +136,20 @@ function click(b: ReturnType<typeof geo>["bars"][number]) {
 </script>
 
 <template>
-  <DCard :desc="desc" :foot="foot" :busy="busy">
+  <DCard :desc="t('detail.new.desc')" :foot="foot" :busy="busy">
     <template #title>
-      <span class="tt">{{ lead(PS) }}看了</span><span class="hero">{{ dur(d.period.total) }}</span>
+      <span class="tt">{{ t("detail.trend.title.site", { period: lead(periodWithin(sel)) }) }}</span><span class="hero">{{ dur(d.period.total) }}</span>
       <span v-if="cmp.text" class="chip" :class="{ up: cmp.tone === 'up' }">{{ cmp.text }}</span>
     </template>
     <template v-if="rank" #right>
-      <div class="rk"><b>{{ rank.rank.split(" / ")[0] }}</b> / {{ rank.rank.split(" / ")[1] }}<br /><span>{{ rank.share }}</span></div>
+      <div class="rk"><T k="detail.trend.rank.site" :p="{ n: d.period.rank ?? 0, total: d.period.ranked }" /><br /><span>{{ rank.share }}</span></div>
     </template>
     <template #default="{ w, h }">
       <svg :width="w" :height="h">
         <template v-for="g in [geo(w, h)]" :key="'g'">
-          <template v-for="t in g.ax.list" :key="t.v">
-            <line :x1="g.GLy" :x2="w" :y1="g.yv(t.v)" :y2="g.yv(t.v)" :class="t.v === 0 ? 'axl' : 'hgrid'" />
-            <text class="ax" :x="g.GLy - 5" :y="g.yv(t.v) + 3.5" text-anchor="end">{{ t.label }}</text>
+          <template v-for="k in g.ax.list" :key="k.v">
+            <line :x1="g.GLy" :x2="w" :y1="g.yv(k.v)" :y2="g.yv(k.v)" :class="k.v === 0 ? 'axl' : 'hgrid'" />
+            <text class="ax" :x="g.GLy - 5" :y="g.yv(k.v) + 3.5" text-anchor="end">{{ k.label }}</text>
           </template>
           <line v-if="g.divX != null" :x1="g.divX" :x2="g.divX" :y1="g.top" :y2="g.bot + 26" class="axl" stroke-dasharray="2 3" />
           <g v-for="b in g.bars" :key="b.c.key">
@@ -161,14 +160,14 @@ function click(b: ReturnType<typeof geo>["bars"][number]) {
               :y="0"
               :width="b.hit.w"
               :height="h"
-              rx="4"
+              :rx="corner(4)"
               @mousemove="hover($event, b)"
               @mouseleave="hideTip"
               @click="click(b)"
             />
             <template v-if="b.tot > 0">
-              <rect v-if="b.hn > 0" :x="b.x" :y="g.bot - b.hn" :width="g.bw" :height="Math.max(1.5, b.hn)" rx="2" :fill="b.newFill" :opacity="b.newOp" pointer-events="none" />
-              <rect v-if="b.ho > 0.6" :x="b.x" :y="g.bot - b.hn - b.ho" :width="g.bw" :height="Math.max(1, b.ho - 1)" rx="2" :fill="b.oldFill" pointer-events="none" />
+              <rect v-if="b.hn > 0" :x="b.x" :y="g.bot - b.hn" :width="g.bw" :height="Math.max(1.5, b.hn)" :rx="corner(2)" :fill="b.newFill" :opacity="b.newOp" pointer-events="none" />
+              <rect v-if="b.ho > 0.6" :x="b.x" :y="g.bot - b.hn - b.ho" :width="g.bw" :height="Math.max(1, b.ho - 1)" :rx="corner(2)" :fill="b.oldFill" pointer-events="none" />
               <text :class="b.c.isPeriod ? 'val' : 'ph'" :x="b.cx" :y="g.bot - b.hh - 4" text-anchor="middle">{{ b.pct }}</text>
             </template>
             <text v-else-if="!b.c.future" class="ax" :x="b.cx" :y="g.bot - 4" text-anchor="middle">—</text>

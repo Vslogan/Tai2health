@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { t } from "../../i18n";
 import Icon from "../Icon.vue";
 import Input from "./Input.vue";
 import Kbd from "./Kbd.vue";
 
 const props = withDefaults(
   defineProps<{ placeholder?: string; width?: number | string; size?: "sm" | "md"; debounce?: number; hotkey?: boolean }>(),
-  { placeholder: "搜索…", width: 180, size: "md", debounce: 120, hotkey: false },
+  { width: 180, size: "md", debounce: 120, hotkey: false },
 );
 const model = defineModel<string>({ default: "" });
 const emit = defineEmits<{ enter: [value: string] }>();
@@ -65,7 +66,7 @@ defineExpose({ focus: () => inp.value?.focus() });
     ref="inp"
     class="ui-search"
     :model-value="local"
-    :placeholder="placeholder"
+    :placeholder="placeholder ?? t('common.search')"
     :size="size"
     icon="search"
     :style="{ width: typeof width === 'number' ? width + 'px' : width }"
@@ -76,7 +77,7 @@ defineExpose({ focus: () => inp.value?.focus() });
     @blur="(focused = false), flush()"
   >
     <template #suffix>
-      <button v-if="local" type="button" class="clr" title="清除" aria-label="清除" @mousedown.prevent @click="clear">
+      <button v-if="local" type="button" class="clr" :title="t('ui.clearText')" :aria-label="t('ui.clearText')" @mousedown.prevent @click="clear">
         <Icon name="x" :size="12" />
       </button>
       <Kbd v-else-if="hotkey && !focused">Ctrl F</Kbd>

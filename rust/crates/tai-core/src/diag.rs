@@ -27,6 +27,27 @@ pub fn log_dir(root: &Path) -> PathBuf {
     root.join("Log")
 }
 
+// ------------------------------------------------------------------ running marker
+
+/// `Data/running.flag`: there while Tai runs, removed on a clean exit.
+fn running_flag(root: &Path) -> PathBuf {
+    root.join("Data").join("running.flag")
+}
+
+/// Leave the marker for this run. Returns the start time written by the previous run when that one never removed it
+/// (crash, killed, power loss).
+pub fn mark_running(root: &Path, now: &str) -> std::io::Result<Option<String>> {
+    let p = running_flag(root);
+    let left = std::fs::read(&p).ok().map(|b| clip(String::from_utf8_lossy(&b).trim(), 40));
+    std::fs::write(&p, now)?;
+    Ok(left)
+}
+
+/// Clean exit: remove the marker.
+pub fn mark_stopped(root: &Path) {
+    let _ = std::fs::remove_file(running_flag(root));
+}
+
 // ------------------------------------------------------------------ level
 
 /// `debug` / `info` / `warn` / `error` / `trace` (any case) -> the level; anything else (empty included) -> None.
@@ -510,6 +531,19 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["2026-11-21.log", "2026-12-15.log", "notes.txt"]);
+    }
+
+    #[test]
+    fn running_marker_reports_an_unclean_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(mark_running(dir.path(), "t0").is_err(), "no Data folder");
+        std::fs::create_dir(dir.path().join("Data")).unwrap();
+        assert_eq!(mark_running(dir.path(), "2026-12-20 09:00:00").unwrap(), None);
+        mark_stopped(dir.path());
+        assert_eq!(mark_running(dir.path(), "2026-12-21 09:00:00").unwrap(), None, "clean exit");
+        assert_eq!(mark_running(dir.path(), "2026-12-22 09:00:00").unwrap().as_deref(), Some("2026-12-21 09:00:00"));
+        mark_stopped(dir.path());
+        mark_stopped(dir.path());
     }
 
     #[test]

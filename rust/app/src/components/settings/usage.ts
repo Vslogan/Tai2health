@@ -2,7 +2,7 @@
 // One pair of IPC calls (daily app + web buckets, 2020-01-01 → today), cached for a minute across mounts; `reloadUsage()` after
 // destructive edits (清空数据). Pure data, no colours.
 import { computed, shallowRef } from "vue";
-import { api, type Bucket } from "../../lib/api";
+import { api, dataGen, type Bucket } from "../../lib/api";
 import { addDays, today, ymd } from "../../lib/time";
 
 export interface DayRow {
@@ -25,6 +25,7 @@ const days = shallowRef<DayRow[] | null>(null);
 const failed = shallowRef(false);
 let inflight: Promise<void> | null = null;
 let loadedAt = 0;
+let loadedGen = 0;
 /** Re-fetch when the cached history is older than this (new tracking since the last visit). */
 const STALE_MS = 60_000;
 
@@ -53,6 +54,7 @@ async function load(): Promise<void> {
 
 export function reloadUsage(): Promise<void> {
   loadedAt = Date.now();
+  loadedGen = dataGen.value;
   inflight = load();
   return inflight;
 }
@@ -80,7 +82,7 @@ export function chunkDays(rows: DayRow[], max: number): DayRow[] {
 }
 
 export function useUsage() {
-  if (!inflight || Date.now() - loadedAt > STALE_MS) reloadUsage();
+  if (!inflight || loadedGen !== dataGen.value || Date.now() - loadedAt > STALE_MS) reloadUsage();
   const first = computed(() => days.value?.find((r) => r.app > 0 || r.web > 0)?.date ?? null);
   const recorded = computed(() => days.value?.filter((r) => r.app > 0 || r.web > 0).length ?? 0);
   const totals = computed(() => {

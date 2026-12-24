@@ -4,17 +4,19 @@
 // slot ("6–12 点 没开 · 平时 8m") and puts the top other app (or site, for browsers) of each hour under its bar.
 // Title = period total + the 平时 / previous-period chip; rank top-right.
 import { computed } from "vue";
+import { t as tx, tn } from "../../i18n";
+import T from "../../i18n/T";
+import { dateText } from "../../i18n/fmt";
 import { type App, type DetailPeriod, type DetailTrend, type LaneCell, type WebSite } from "../../lib/api";
 import { displayName, siteName } from "../../lib/actions";
 import { showTip, tip, tipIconTitle, tipRow, tipSub, tipTitle } from "../../lib/charts";
-import { compareText, dur, md, splitHour, trendDesc, verb, weekday, type DetailKind } from "../../lib/detail";
+import { compareText, dur, md, rankText, splitHour, trendDesc } from "../../lib/detail";
 import { parseYmd, today, ymd, type Sel } from "../../lib/time";
 import DCard from "./DCard.vue";
 import Plot from "./Plot.vue";
-import { dark, mix, narrow, psp, step, tlab, tw, type Drill, type FootPart, type IconAt, type Sh } from "./geo";
+import { dark, mix, psp, say, step, tlab, tw, type Drill, type FootPart, type IconAt, type Sh } from "./geo";
 
 const props = defineProps<{
-  kind: DetailKind;
   sel: Sel;
   color: string;
   trend: DetailTrend;
@@ -30,11 +32,9 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ drill: [d: Drill]; back: [] }>();
 
-const V = computed(() => verb(props.kind));
 const HOUR = computed(() => props.trend.unit === "hour");
 const appBy = computed(() => new Map(props.apps.map((a) => [a.id, a])));
 const siteBy = computed(() => new Map(props.sites.map((s) => [s.id, s])));
-const word = computed(() => (props.kind === "site" ? "网站" : "应用"));
 
 function laneItem(c: LaneCell | null | undefined): { name: string; file: string; round: boolean } | null {
   if (!c) return null;
@@ -46,25 +46,9 @@ function laneItem(c: LaneCell | null | undefined): { name: string; file: string;
   return a ? { name: displayName(a), file: a.iconFile, round: false } : null;
 }
 
-const cmp = computed(() => {
-  const c = compareText(props.period, props.sel, props.kind);
-  // a space between a CJK word and a number ("比 11 月同期少")
-  return { ...c, text: c.text.replace(/^(比|是|和)(\d)/, "$1 $2") };
-});
-const rank = computed(() => {
-  const p = props.period;
-  if (!p.rank) return null;
-  const sh = p.all ? p.total / p.all : 0;
-  return { r: p.rank, n: p.ranked, share: sh >= 0.01 ? `占全部${word.value} ${Math.round(sh * 100)}%` : `不到全部${word.value}的 1%` };
-});
-const desc = computed(() => {
-  const t = props.trend;
-  if (t.unit === "day" && narrow.value) return `每天${V.value}多久 · 灰带 = 平时一天 · 深色 = 比平时多`;
-  if (t.unit !== "hour") return trendDesc(t, props.kind);
-  const icw =
-    props.laneKind === "site" && props.kind === "app" ? "图标 = 这小时主要在看的网站" : props.kind === "site" ? "图标 = 同一小时还在看的" : "图标 = 这小时还开着的应用";
-  return `每小时${V.value}了几分钟 · 灰带 = 平时这个钟点 · 深色 = 比平时多 · ${icw}`;
-});
+const cmp = computed(() => compareText(props.period, props.sel, "app"));
+const rank = computed(() => rankText(props.period, "app"));
+const desc = computed(() => trendDesc(props.trend, "app") + (HOUR.value ? ` · ${tx(`detail.trend.icons.${props.laneKind}`)}` : ""));
 
 type Slot = { k: "b" | "z" | "f"; a: number; b: number; x: number; w: number };
 interface L {
@@ -162,8 +146,8 @@ function layout(w: number, h: number): L {
       const hb = (splitHour(t.keys[sl.b]).hour + 1) % 24;
       let um = 0;
       for (let j = sl.a; j <= sl.b; j++) um += band[j]?.mid ?? 0;
-      const lines = [`${ha}–${hb || 24} 点`, fut ? "还没到" : "没" + (props.kind === "site" ? "看" : "开")];
-      if (um >= 300 && !fut) lines.push(`平时 ${dur(um)}`);
+      const lines = [tx("detail.hoursShort", { a: ha, b: hb || 24 }), tx(fut ? "cat.dash.fut" : "detail.unused")];
+      if (um >= 300 && !fut) lines.push(tx("detail.usualDur", { dur: dur(um) }));
       if (ww >= 30)
         lines.forEach((ln, li) =>
           S.push({ t: "x", x: x0 + ww / 2, y: bot - 8 - (lines.length - 1 - li) * 13, s: ln, a: "middle", cls: li === 0 ? "ax b" : "ax" }),
@@ -174,7 +158,7 @@ function layout(w: number, h: number): L {
       S.push({ t: "r", x: x0 + ww * 0.2, y: bot - 2, w: ww * 0.6, h: 2, rx: 1, cls: "futk" });
       if (!futDone) {
         const nf = slots.slice(si).filter((q) => q.k === "f").length;
-        if (ww * nf >= 34 && !hour) S.push({ t: "x", x: x0 + (ww * nf) / 2, y: bot + 12, s: "还没到", a: "middle", cls: "ax" });
+        if (ww * nf >= 34 && !hour) S.push({ t: "x", x: x0 + (ww * nf) / 2, y: bot + 12, s: tx("cat.dash.fut"), a: "middle", cls: "ax" });
         futDone = true;
       }
       return;
@@ -200,7 +184,7 @@ function layout(w: number, h: number): L {
     }
   });
   if (clipX >= 0) {
-    const lbl = `平时 ${dur(stats.value.bandMax)} ↑`;
+    const lbl = `${tx("detail.usualDur", { dur: dur(stats.value.bandMax) })} ↑`;
     S.push({ t: "x", x: GLY + plotW, y: top - 5, s: lbl, a: "end", cls: "ph halo" });
   }
   // icon strip (hour view): who else was on in each hour; equal neighbours joined by a faint line
@@ -227,62 +211,57 @@ function layout(w: number, h: number): L {
   }
   // x labels
   const td = ymd(today());
+  const soFar = tx("detail.trend.soFar", { h: new Date().getHours() });
   for (const sl of slots) {
     if (sl.k !== "b") continue;
     const cx = sl.x + sl.w / 2;
     if (hour) {
       const { day, hour: hh } = splitHour(t.keys[sl.a]);
       if (bw >= 22 || hh % 3 === 0)
-        S.push({ t: "x", x: cx, y: bot + 12, s: hh === 0 && day !== t.keys[0].slice(0, 10) ? "次日0" : String(hh), a: "middle", cls: "ax" });
+        S.push({ t: "x", x: cx, y: bot + 12, s: hh === 0 && day !== t.keys[0].slice(0, 10) ? tx("clock.axisNext") : String(hh), a: "middle", cls: "ax" });
     } else if (t.unit === "day") {
       const k = t.keys[sl.a];
       const d = parseYmd(k);
+      const forms = (["date.wdMd", "date.rowDay", "date.rowDayTiny"] as const).map((f) => dateText(f, d));
       if (n <= 7)
         S.push({
           t: "x",
           x: cx,
           y: bot + 12,
-          s: k === td ? `今天 到 ${new Date().getHours()} 点` : `${weekday(d)} ${md(d)}`,
+          s: k !== td ? (forms.find((f) => tw(f, 10) <= bw) ?? forms[2]) : tw(soFar, 10) > bw * 1.3 ? tx("date.today") : soFar,
           a: "middle",
           cls: k === td ? "ax b" : "ax",
         });
-      else if (k === td) S.push({ t: "x", x: cx, y: bot + 12, s: "今天", a: "middle", cls: "ax b" });
+      else if (k === td) S.push({ t: "x", x: cx, y: bot + 12, s: tx("date.today"), a: "middle", cls: "ax b" });
       else if ([1, 5, 10, 15, 20, 25, 30].includes(d.getDate()) && Math.abs(d.getTime() - today().getTime()) > 2.5 * 86400000)
         S.push({ t: "x", x: cx, y: bot + 12, s: n > 31 ? md(d) : String(d.getDate()), a: "middle", cls: "ax" });
-    } else S.push({ t: "x", x: cx, y: bot + 12, s: `${Number(t.keys[sl.a].slice(5, 7))}月`, a: "middle", cls: "ax" });
+    } else S.push({ t: "x", x: cx, y: bot + 12, s: dateText("date.m", t.keys[sl.a]), a: "middle", cls: "ax" });
   }
-  // the future-days label when bars are too thin for "今天 到 13 点"
-  for (const s of S) if (s.t === "x" && s.s.startsWith("今天 到") && tw(s.s, 10) > bw * 1.3) s.s = "今天";
   return { shapes: S, icons, slots };
 }
 
 // ------------------------------------------------------------------ text
-const unitWord = computed(() => (HOUR.value ? "个钟点" : props.trend.unit === "day" ? "天" : "个月"));
 const foot = computed<FootPart[]>(() => {
-  const t = props.trend;
-  const L = stats.value;
+  const { unit, keys, values } = props.trend;
+  const { used, above, below, anyBand } = stats.value;
   const out: FootPart[] = [];
-  const u1 = unitWord.value.replace("个钟点", "个");
-  if (L.used) {
-    out.push(`${V.value}到的 ${L.used} ${unitWord.value}`);
-    if (L.anyBand) {
-      out.push("里", { b: String(L.above) }, ` ${u1}高过平时`);
-      if (L.below) out.push(`，${L.below} ${u1}低于平时`);
-    }
-  }
+  if (used && anyBand) {
+    out.push(...say(tn(`detail.trend.above.${unit}.app`, used, { m: above })));
+    if (below) out.push(tx("common.clauseSep") + tx(`detail.trend.below.${unit}`, { n: below }));
+  } else if (used) out.push(tn(`detail.trend.used.${unit}.app`, used));
   let bi = -1;
-  t.values.forEach((v, i) => {
-    if ((v ?? 0) > 0 && (bi < 0 || (v ?? 0) > (t.values[bi] ?? 0))) bi = i;
+  values.forEach((v, i) => {
+    if ((v ?? 0) > 0 && (bi < 0 || (v ?? 0) > (values[bi] ?? 0))) bi = i;
   });
   if (bi >= 0) {
-    const v = t.values[bi] ?? 0;
-    const k = t.keys[bi];
+    const k = keys[bi];
+    const most = dur(values[bi] ?? 0);
     if (out.length) out.push(" · ");
-    if (HOUR.value) out.push(`${splitHour(k).hour} 点最多 ${dur(v)}`);
-    else if (t.unit === "day") out.push(`最多是 ${md(k)} ${weekday(k)}，${dur(v)}`);
-    else out.push(`最多是 ${Number(k.slice(5, 7))} 月，${dur(v)}`);
+    if (unit === "hour") out.push(tx("detail.trend.most.hour", { h: splitHour(k).hour, dur: most }));
+    else if (unit === "day") out.push(tx("detail.trend.most.day", { date: dateText("date.mdNumW", k), dur: most }));
+    else out.push(tx("detail.trend.most.month", { month: dateText("date.mSp", k), dur: most }));
   }
-  if (!out.length) out.push(`${psp(props.sel)}没${V.value}过`);
+  if (!out.length) out.push(tx("detail.notUsedIn.app", { period: psp(props.sel) }));
   return out;
 });
 
@@ -295,10 +274,9 @@ function keyTitle(i: number): string {
   const k = t.keys[i];
   if (t.unit === "hour") {
     const { day, hour } = splitHour(k);
-    return `${md(day)} ${hour}:00–${hour + 1}:00`;
+    return tx("detail.tip.hours", { date: md(day), a: hour, b: hour + 1 });
   }
-  if (t.unit === "day") return `${md(k)} ${weekday(k)}`;
-  return `${k.slice(0, 4)} 年 ${Number(k.slice(5, 7))} 月`;
+  return dateText(t.unit === "day" ? "date.mdNumW" : "date.ymSp", k);
 }
 function onMove(L: L, x: number, _y: number, ev: MouseEvent) {
   const s = slotAt(L, x);
@@ -309,9 +287,9 @@ function onMove(L: L, x: number, _y: number, ev: MouseEvent) {
     const hb = (splitHour(t.keys[s.b]).hour + 1) % 24;
     let um = 0;
     for (let j = s.a; j <= s.b; j++) um += t.band[j]?.mid ?? 0;
-    return showTip(ev, tip(tipTitle(`${ha}–${hb || 24} 点`), tipRow(null, `没${V.value}`, ""), um > 0 && tipRow(null, "平时", dur(um), { muted: true })));
+    return showTip(ev, tip(tipTitle(tx("clock.hours", { a: ha, b: hb || 24 })), tipRow(null, tx("detail.notUsed.app"), ""), um > 0 && tipRow(null, tx("detail.usual"), dur(um), { muted: true })));
   }
-  if (s.k === "f") return showTip(ev, tip(tipTitle(keyTitle(s.a)), tipSub("还没到")));
+  if (s.k === "f") return showTip(ev, tip(tipTitle(keyTitle(s.a)), tipSub(tx("cat.dash.fut"))));
   const v = t.values[s.a] ?? 0;
   const b = t.band[s.a];
   const it = laneItem(props.lanes[s.a]);
@@ -319,11 +297,10 @@ function onMove(L: L, x: number, _y: number, ev: MouseEvent) {
     ev,
     tip(
       tipTitle(keyTitle(s.a)),
-      tipRow(props.color, `${V.value}了`, v > 0 ? dur(v) : "0", { strong: true }),
-      b ? tipRow(null, "平时", `${dur(b.mid)}（${dur(b.lo)}–${dur(b.hi)}）`, { muted: true }) : tipRow(null, "平时", "不到 3 天，不比", { muted: true }),
-      !!it &&
-        (props.laneKind === "site" ? tipIconTitle(`主要在看 ${it.name}`, it.file, "site") : tipIconTitle(`还开着 ${it.name}`, it.file, "app")),
-      t.unit !== "hour" && tipSub("点一下看这" + (t.unit === "day" ? "天" : "个月")),
+      tipRow(props.color, tx("detail.used.app"), v > 0 ? dur(v) : "0", { strong: true }),
+      tipRow(null, tx("detail.usual"), b ? tx("detail.usualRange", { dur: dur(b.mid), a: dur(b.lo), b: dur(b.hi) }) : tx("detail.tooFew"), { muted: true }),
+      !!it && tipIconTitle(tx(`detail.trend.lane.${props.laneKind}`, { name: it.name }), it.file, props.laneKind),
+      t.unit !== "hour" && tipSub(tx(`detail.click.${t.unit}`)),
     ),
   );
 }
@@ -340,15 +317,15 @@ function onTap(L: L, x: number) {
     <DCard :desc="desc" :foot="foot" :busy="busy">
       <template #title>
         <template v-if="period.total > 0">
-          <span>{{ psp(sel) }}{{ V }}了</span>
+          <span>{{ tx("detail.trend.title.app", { period: psp(sel) }) }}</span>
           <span class="hero">{{ dur(period.total) }}</span>
         </template>
-        <span v-else>{{ psp(sel) }}没{{ V }}过</span>
+        <span v-else>{{ tx("detail.notUsedIn.app", { period: psp(sel) }) }}</span>
         <span v-if="cmp.text" class="chip" :class="{ up: cmp.tone === 'up' }">{{ cmp.text }}</span>
       </template>
       <template v-if="rank" #tools>
         <div class="rk">
-          <b>第 {{ rank.r }}</b> / {{ rank.n }} 个{{ word }}<br /><span>{{ rank.share }}</span>
+          <T k="detail.trend.rank.app" :p="{ n: period.rank ?? 0, total: period.ranked }" /><br /><span>{{ rank.share }}</span>
         </div>
       </template>
       <template #default="{ w, h }">
@@ -378,7 +355,7 @@ function onTap(L: L, x: number) {
   white-space: nowrap;
   color: var(--muted-foreground);
 }
-.rk b {
+.rk :deep(b) {
   color: var(--foreground);
   font-weight: 600;
   font-size: 12px;

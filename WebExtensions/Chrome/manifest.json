@@ -1,7 +1,8 @@
 {
     "name": "Tai Sentry",
-    "description": "Tai网页浏览数据统计拓展",
-    "version": "0.1.1",
+    "description": "__MSG_extDescription__",
+    "default_locale": "en",
+    "version": "0.1.3",
     "icons": {
         "48": "icon48.png",
         "128": "icon128.png"

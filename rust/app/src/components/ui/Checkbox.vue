@@ -52,7 +52,7 @@ function toggle() {
   flex: none;
   width: 14px;
   height: 14px;
-  border-radius: var(--radius-sm);
+  border-radius: min(var(--radius-sm), 35%); /* never as round as a radio button */
   border: 1px solid var(--subtle-foreground);
   background: var(--input-bg);
   color: var(--btn-primary-foreground);

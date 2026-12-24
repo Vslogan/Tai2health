@@ -6,8 +6,9 @@
 // as many rows as the card has room for. Selection turns the footer into 已选 N 个 · 移出 · 移到… · 取消.
 // The whole card is a drop target for rows dragged from 从未分类里加.
 import { computed, ref, watch } from "vue";
+import { lang, t as tx } from "../../i18n";
 import type { CatalogKind } from "../../lib/api";
-import { recentText, type CatWords } from "../../lib/categories";
+import { codeSite, codeTitle, itemNoun, nItems, nRows, recentText, takenText, type CatWords } from "../../lib/categories";
 import { durShort, normText } from "../../lib/catalog";
 import { itemColor } from "../../lib/iconColor";
 import AppIcon from "../AppIcon.vue";
@@ -16,7 +17,7 @@ import { Button, Checkbox, SearchInput } from "../ui";
 import { narrow } from "../appdetail/geo";
 import { useSize } from "../overview/useSize";
 import MCard from "./MCard.vue";
-import { DRAG_MIME, prevHeader, type DragLoad, type MRow, type NearRow } from "./members";
+import { DRAG_MIME, nowHeader, prevHeader, type DragLoad, type MRow, type NearRow } from "./members";
 
 const props = defineProps<{
   kind: CatalogKind;
@@ -41,7 +42,6 @@ const emit = defineEmits<{
   drop: [load: DragLoad];
 }>();
 
-const noun = computed(() => (props.kind === "app" ? "应用" : "网站"));
 const q = ref("");
 const shown = computed(() => {
   const t = normText(q.value);
@@ -67,12 +67,15 @@ function toggle(key: string, on: boolean) {
 }
 const picked = computed(() => props.rows.filter((r) => sel.value.has(r.key)));
 const pickedIds = computed(() => picked.value.flatMap((r) => r.ids));
-const pickedLabel = computed(() => (picked.value.length === 1 ? picked.value[0].short : `${picked.value.length} 个${noun.value}`));
+const pickedLabel = computed(() => (picked.value.length === 1 ? picked.value[0].short : nRows(props.kind, picked.value)));
 const pickedSecs = computed(() => picked.value.reduce((s, r) => s + r.period, 0));
-const allOn = computed(() => shown.value.length > 0 && shown.value.every((r) => sel.value.has(r.key)));
-const someOn = computed(() => !allOn.value && shown.value.some((r) => sel.value.has(r.key)));
+/** Windows of an app are here by their title: they are changed in its window list, not moved. */
+const fixed = (r: MRow) => codeTitle(r.ids[0]) !== null;
+const free = computed(() => shown.value.filter((r) => !fixed(r)));
+const allOn = computed(() => free.value.length > 0 && free.value.every((r) => sel.value.has(r.key)));
+const someOn = computed(() => !allOn.value && free.value.some((r) => sel.value.has(r.key)));
 function toggleAll() {
-  sel.value = allOn.value ? new Set() : new Set(shown.value.map((r) => r.key));
+  sel.value = allOn.value ? new Set() : new Set(free.value.map((r) => r.key));
 }
 function clearSel() {
   sel.value = new Set();
@@ -103,11 +106,15 @@ const sparkMax = computed(() => {
   return m;
 });
 const sparkOf = sparkSum;
+/** Everything a merged row stands for, and what of it is counted elsewhere. */
+const rowTitle = (r: MRow) =>
+  [r.ids.length > 1 ? r.items.map((x) => x.name + (x.sub ? " · " + x.sub : "")).join("\n") : r.name, takenText(r.items)].filter(Boolean).join("\n");
+const removeTip = (r: MRow) => tx(codeSite(r.ids[0]) !== null ? "members.remove.tipSite" : "members.remove.tip");
 const colorOf = (r: { iconFile: string; name: string }, i: number) => itemColor(r.iconFile, null, i, r.name);
 
 // ------------------------------------------------------------------ near rows: as many as fit
 const body = ref<HTMLElement>();
-const { h: bodyH } = useSize(body);
+const { w: bodyW, h: bodyH } = useSize(body);
 const ROW = 32;
 const nearRoom = computed(() => {
   if (props.isUnc || !props.near.length || q.value) return 0;
@@ -134,13 +141,11 @@ watch(q, () => {
   top.value = 0;
   if (body.value) body.value.scrollTop = 0;
 });
-const nearTitle = computed(() =>
-  props.kind === "app" ? `和成员在同一个程序目录里，可能也是${props.catName}` : `和成员在同一个域名下，可能也是${props.catName}`,
-);
+const nearTitle = computed(() => tx(`members.near.${props.kind}`, { cat: props.catName }));
 function addAll() {
   const xs = nearFree.value;
   if (!xs.length) return;
-  emit("add", xs.flatMap((n) => n.ids), xs.length === 1 ? xs[0].short : `${xs.length} 个${noun.value}`);
+  emit("add", xs.flatMap((n) => n.ids), xs.length === 1 ? xs[0].short : nItems(props.kind, xs.length));
 }
 
 // ------------------------------------------------------------------ drop target
@@ -174,29 +179,41 @@ function onDrop(e: DragEvent) {
   }
 }
 
-const colTpl = computed(() =>
-  narrow.value ? "18px minmax(96px,1fr) 46px 46px 50px 42px 40px 20px" : "18px minmax(160px,1fr) 56px 64px 80px 56px 56px 24px",
-);
+/** 最近用: "Yesterday" and "Aug 2025" are longer than the Chinese words. */
+const lastW = computed(() => (lang.value.startsWith("zh") ? 0 : 16) + (narrow.value ? 40 : 56));
+/** Columns; a card without room for all of them leaves out the bars, then 上期, 一共 and 最近用. */
+const cols = computed(() => {
+  const n = narrow.value;
+  const name = n ? 96 : 120;
+  const w = { box: 18, now: n ? 46 : 56, prev: n ? 46 : 64, bars: n ? 50 : 80, ever: n ? 42 : 56, last: lastW.value, x: n ? 20 : 24 };
+  const out = new Set<string>();
+  const need = () => Object.entries(w).reduce((s, [k, v]) => s + (out.has(k) ? 0 : v + 8), name);
+  for (const k of ["bars", "prev", "ever", "last"]) if (bodyW.value > 0 && need() > bodyW.value - 24) out.add(k);
+  const px = (k: keyof typeof w) => (out.has(k) ? "" : `${w[k]}px`);
+  return { out, tpl: [px("box"), `minmax(${name}px,1fr)`, px("now"), px("prev"), px("bars"), px("ever"), px("last"), px("x")].join(" ") };
+});
+const colTpl = computed(() => cols.value.tpl);
+const has = (k: "prev" | "bars" | "ever" | "last") => !cols.value.out.has(k);
 </script>
 
 <template>
   <div class="dz" @dragenter="onEnter" @dragover="onOver" @dragleave="onLeave" @drop="onDrop">
-    <MCard :desc="`同名的合成一行 · ${words.pw}用过的在前，没用的也都列着`" :drop="over > 0" :foot-bar="picked.length > 0">
+    <MCard :desc="tx('members.desc', { period: words.within })" :drop="over > 0" :foot-bar="picked.length > 0">
       <template #title>
-        <span>成员</span><span class="cnt">{{ records }}</span>
+        <span>{{ tx("members.title") }}</span><span class="cnt">{{ records }}</span>
       </template>
       <template #tools>
-        <SearchInput v-model="q" size="sm" :width="narrow ? 120 : 150" placeholder="搜成员" />
+        <SearchInput v-model="q" size="sm" :width="narrow ? (lang.startsWith('zh') ? 120 : 96) : 150" :placeholder="tx('members.search')" />
       </template>
 
       <div class="th" :style="{ gridTemplateColumns: colTpl }">
         <div class="c"><Checkbox :model-value="allOn" :indeterminate="someOn" @change="toggleAll" /></div>
-        <div class="c">{{ noun }}</div>
-        <div class="c r">{{ words.pw }}</div>
-        <div class="c r">{{ prevHeader(words.prev) }}</div>
-        <div class="c">近 30 天</div>
-        <div class="c r">一共</div>
-        <div class="c">最近用</div>
+        <div class="c">{{ itemNoun(kind) }}</div>
+        <div class="c r">{{ nowHeader(words) }}</div>
+        <div v-if="has('prev')" class="c r">{{ prevHeader(words) }}</div>
+        <div v-if="has('bars')" class="c">{{ tx("members.col.days", { n: 30 }) }}</div>
+        <div v-if="has('ever')" class="c r">{{ tx("apps.col.ever") }}</div>
+        <div v-if="has('last')" class="c">{{ tx("members.col.last") }}</div>
         <div class="c" />
       </div>
       <div ref="body" class="rows" :class="{ busy }" @scroll.passive="onScroll">
@@ -207,20 +224,20 @@ const colTpl = computed(() =>
           class="tr"
           :class="{ on: sel.has(r.key), idle: r.period <= 0, new: added.has(r.key) }"
           :style="{ gridTemplateColumns: colTpl }"
-          :title="r.ids.length > 1 ? r.items.map((x) => x.name + (x.sub ? ' · ' + x.sub : '')).join('\n') : r.name"
+          :title="rowTitle(r)"
           @click="emit('open', r.ids[0])"
           @contextmenu.prevent="emit('menu', $event, r.ids[0])"
         >
-          <div class="c" @click.stop><Checkbox :model-value="sel.has(r.key)" @change="(v: boolean) => toggle(r.key, v)" /></div>
+          <div class="c" @click.stop><Checkbox v-if="!fixed(r)" :model-value="sel.has(r.key)" @change="(v: boolean) => toggle(r.key, v)" /></div>
           <div class="c nmc">
             <AppIcon :file="r.iconFile" :name="r.name" :size="16" :radius="4" outline />
             <span class="nm">{{ r.short }}</span>
-            <span v-if="r.sub" class="sub">{{ r.sub }}</span>
-            <span v-if="added.has(r.key)" class="tagn">刚加入</span>
+            <span v-if="r.sub && !added.has(r.key)" class="sub">{{ r.sub }}</span>
+            <span v-if="added.has(r.key)" class="tagn">{{ tx("members.added") }}</span>
           </div>
           <div class="c r"><b v-if="r.period > 0">{{ durShort(r.period) }}</b><span v-else class="mu">—</span></div>
-          <div class="c r mu">{{ r.prev > 0 ? durShort(r.prev) : "—" }}</div>
-          <div class="c">
+          <div v-if="has('prev')" class="c r mu">{{ r.prev > 0 ? durShort(r.prev) : "—" }}</div>
+          <div v-if="has('bars')" class="c">
             <svg :width="SPW" height="16" class="spk">
               <template v-for="(v, k) in sparkOf(r)" :key="k">
                 <rect
@@ -234,22 +251,22 @@ const colTpl = computed(() =>
               </template>
             </svg>
           </div>
-          <div class="c r">{{ r.total > 0 ? durShort(r.total) : "—" }}</div>
-          <div class="c mu">{{ recentText(r.lastDay) }}</div>
+          <div v-if="has('ever')" class="c r">{{ r.total > 0 ? durShort(r.total) : "—" }}</div>
+          <div v-if="has('last')" class="c mu">{{ recentText(r.lastDay) }}</div>
           <div class="c">
-            <button v-if="!isUnc" type="button" class="ib x" title="移出（回到未分类）" @click.stop="emit('remove', r.ids, r.short)">
+            <button v-if="!isUnc && !fixed(r)" type="button" class="ib x" :title="removeTip(r)" @click.stop="emit('remove', r.ids, r.short)">
               <Icon name="x" :size="12" />
             </button>
           </div>
         </div>
         <div v-if="win.after" :style="{ height: win.after + 'px' }" />
-        <div v-if="!shown.length" class="empty">{{ q ? "没有匹配的成员" : `这个分类还没有${noun}` }}</div>
+        <div v-if="!shown.length" class="empty">{{ q ? tx("members.noMatch") : tx(`members.none.${kind}`) }}</div>
 
         <template v-if="nearShown.length">
           <div class="div">
             <span class="truncate">{{ nearTitle }}</span>
             <span class="sp" />
-            <button v-if="nearFree.length" type="button" class="lnk" @click="addAll">全部加入</button>
+            <button v-if="nearFree.length" type="button" class="lnk" @click="addAll">{{ tx("members.near.all") }}</button>
           </div>
           <div
             v-for="n in nearShown"
@@ -267,12 +284,12 @@ const colTpl = computed(() =>
               <span class="sub">{{ n.sub }}</span>
             </div>
             <div class="c r mu">{{ n.period > 0 ? durShort(n.period) : "—" }}</div>
-            <div class="c r mu">{{ n.prev > 0 ? durShort(n.prev) : "—" }}</div>
-            <div class="c" />
-            <div class="c r mu">{{ n.total > 0 ? durShort(n.total) : "—" }}</div>
-            <div class="c mu">{{ recentText(n.lastDay) }}</div>
+            <div v-if="has('prev')" class="c r mu">{{ n.prev > 0 ? durShort(n.prev) : "—" }}</div>
+            <div v-if="has('bars')" class="c" />
+            <div v-if="has('ever')" class="c r mu">{{ n.total > 0 ? durShort(n.total) : "—" }}</div>
+            <div v-if="has('last')" class="c mu">{{ recentText(n.lastDay) }}</div>
             <div class="c">
-              <button type="button" class="ib add" :title="`加入${catName}`" @click.stop="emit('add', n.ids, n.short)"><Icon name="plus" :size="12" /></button>
+              <button type="button" class="ib add" :title="tx('members.near.add', { cat: catName })" @click.stop="emit('add', n.ids, n.short)"><Icon name="plus" :size="12" /></button>
             </div>
           </div>
         </template>
@@ -280,15 +297,15 @@ const colTpl = computed(() =>
 
       <template #foot>
         <template v-if="picked.length">
-          <b>已选 {{ picked.length }} 个</b>
+          <b>{{ tx("common.nSelected", { n: picked.length }) }}</b>
           <span class="mu">{{ pickedSecs > 0 ? durShort(pickedSecs) : "" }}</span>
           <span class="sp" />
-          <Button v-if="!isUnc" size="sm" @click="removePicked">移出</Button>
-          <Button size="sm" icon-right="chevron-down" @click="movePicked">移到…</Button>
-          <Button size="sm" variant="ghost" @click="clearSel">取消</Button>
+          <Button v-if="!isUnc" size="sm" @click="removePicked">{{ tx("members.remove") }}</Button>
+          <Button size="sm" icon-right="chevron-down" @click="movePicked">{{ tx("menu.moveTo") }}</Button>
+          <Button size="sm" variant="ghost" @click="clearSel">{{ tx("common.cancel") }}</Button>
         </template>
         <span v-else class="truncate">
-          点一行看详情 · 勾选后可以{{ isUnc ? "" : "移出或" }}移到别的分类<template v-if="!isUnc"> · 把右边的{{ noun }}拖进来就加入</template>
+          {{ tx(isUnc ? "members.hint.unc" : "members.hint") }}<template v-if="!isUnc"> · {{ tx(`members.hint.drag.${kind}`) }}</template>
         </span>
       </template>
     </MCard>
@@ -373,6 +390,12 @@ const colTpl = computed(() =>
   text-overflow: ellipsis;
   flex: none;
   max-width: 60%;
+}
+/* the tag stays whole, the name gives way */
+.tr.new .nm {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
 }
 .tr.idle .nm,
 .tr.cand .nm {

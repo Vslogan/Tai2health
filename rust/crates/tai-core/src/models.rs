@@ -4,9 +4,16 @@ use serde::{Deserialize, Serialize, Serializer};
 
 /// Description shown instead of the stored one for processes whose own file description misleads. #408: WSLg windows
 /// (Linux GUI apps under WSL) run inside `msrdc`, the Remote Desktop client, so they showed up as "远程桌面" for people
-/// who never used Remote Desktop. Display only: never written to the database (1.x keeps reading the real one).
+/// who never used Remote Desktop. #161: WeChat runs its mini programs in `WeChatAppEx`, which says nothing to anybody.
+/// Display only: never written to the database (1.x keeps reading the real one).
 pub fn description_hint(process: &str) -> Option<&'static str> {
-    process.eq_ignore_ascii_case("msrdc").then_some("WSL 或远程桌面窗口")
+    if process.eq_ignore_ascii_case("msrdc") {
+        Some(crate::i18n::tr("rs.hint.wsl"))
+    } else if process.eq_ignore_ascii_case("WeChatAppEx") {
+        Some(crate::i18n::tr("rs.hint.miniPrograms"))
+    } else {
+        None
+    }
 }
 
 /// Serialized with [`description_hint`] applied to `description` (see the manual `Serialize` impl below).
@@ -132,6 +139,49 @@ pub struct IgnoredData {
     pub url_rules: bool,
 }
 
+/// First and last day, both included; None = all time.
+pub type DateRange = Option<(chrono::NaiveDate, chrono::NaiveDate)>;
+
+/// What to clear. The range must be complete: a forgotten argument never means "everything".
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ClearScope {
+    All,
+    Range { start: chrono::NaiveDate, end: chrono::NaiveDate },
+}
+
+impl ClearScope {
+    pub fn range(&self) -> anyhow::Result<DateRange> {
+        match *self {
+            ClearScope::All => Ok(None),
+            ClearScope::Range { start, end } if start <= end => Ok(Some((start, end))),
+            ClearScope::Range { .. } => anyhow::bail!("the range ends before it starts"),
+        }
+    }
+}
+
+/// What [`crate::Db::clear_app`] removed, counted like on the app's page.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppClear {
+    pub seconds: i64,
+    /// Time credited through a 关联 group.
+    pub link_seconds: i64,
+    /// Days with time.
+    pub days: i64,
+}
+
+/// What [`crate::Db::clear_site`] removed, counted like on the website's page.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteClear {
+    pub seconds: i64,
+    /// The website first, then its sub-domains.
+    pub site_ids: Vec<i64>,
+    /// Sub-domains with time.
+    pub subdomains: i64,
+}
+
 /// A website with its total seconds in some range.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,6 +254,7 @@ mod tests {
         let other = App { name: "mstsc".into(), description: "远程桌面连接".into(), ..Default::default() };
         assert_eq!(serde_json::to_value(&other).unwrap()["description"], "远程桌面连接");
         assert_eq!(description_hint("MSRDC"), Some("WSL 或远程桌面窗口"));
+        assert_eq!(description_hint("WeChatAppEx"), Some("微信小程序"));
         // round trip through the frontend shape
         let back: App = serde_json::from_value(v).unwrap();
         assert_eq!(back.name, "msrdc");

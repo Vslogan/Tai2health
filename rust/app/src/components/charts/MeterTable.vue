@@ -27,6 +27,7 @@
  * Emits: select(id)   hover(id | null)   menu({ id, event })
  */
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { t } from "../../i18n";
 import AppIcon from "../AppIcon.vue";
 import Sparkline from "./Sparkline.vue";
 import MeterBar from "./MeterBar.vue";
@@ -74,7 +75,6 @@ const props = withDefaults(
     spark: undefined,
     meterWidth: "30%",
     selected: null,
-    emptyText: "这段时间没有记录",
   },
 );
 const emit = defineEmits<{ select: [id: string | number]; hover: [id: string | number | null]; menu: [p: { id: string | number; event: MouseEvent }] }>();
@@ -105,7 +105,7 @@ const sum = computed(() => props.total ?? props.rows.reduce((a, r) => a + Math.m
 const hasDelta = computed(() => props.delta ?? props.rows.some((r) => r.delta !== undefined));
 const hasSpark = computed(() => props.spark ?? props.rows.some((r) => r.spark?.length));
 const deltaText = (d: number | null | undefined) =>
-  d === undefined ? "" : d === null ? "新" : d === 0 ? "0%" : `${d > 0 ? "+" : "−"}${Math.abs(d) >= 1000 ? Math.round(Math.abs(d) / 100) / 10 + "k" : Math.round(Math.abs(d))}%`;
+  d === undefined ? "" : d === null ? t("cmp.cell.new") : d === 0 ? "0%" : `${d > 0 ? "+" : "−"}${Math.abs(d) >= 1000 ? Math.round(Math.abs(d) / 100) / 10 + "k" : Math.round(Math.abs(d))}%`;
 const deltaCls = (d: number | null | undefined) => (d == null ? "nw" : d > 0 ? "up" : d < 0 ? "dn" : "");
 const hov = ref<string | number | null>(null);
 function enter(id: string | number) {
@@ -132,7 +132,7 @@ const cols = computed(() =>
 
 <template>
   <div ref="box" class="mtb" :style="{ '--rh': rowHeight + 'px', '--cols': cols }">
-    <div v-if="!shown.length" class="mtb-empty">{{ emptyText }}</div>
+    <div v-if="!shown.length" class="mtb-empty">{{ emptyText ?? t('common.noRecords') }}</div>
     <template v-else>
       <div v-if="header?.length" class="mtb-r mtb-h">
         <span v-for="(h, i) in header" :key="i" :class="{ r: i >= 2 }">{{ h }}</span>

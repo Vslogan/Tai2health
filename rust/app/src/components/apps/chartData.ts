@@ -2,9 +2,12 @@
 // Everything is in seconds unless a name says minutes. Windows per period follow §7.4 (lib/catalog chartWindow).
 import { onBeforeUnmount, ref, shallowRef, watch, type Ref } from "vue";
 import type { Router } from "vue-router";
-import { api, type App, type CatalogKind, type WebSite } from "../../lib/api";
+import { tn } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
+import { api, dataGen, type App, type CatalogKind, type WebSite } from "../../lib/api";
 import { displayName, siteName } from "../../lib/actions";
-import { periodWord } from "../../lib/catalog";
+import { logError } from "../../lib/errlog";
+import { periodIn, periodName, periodRef } from "../../lib/period";
 import { categoryOf, state, webCategoryOf } from "../../lib/store";
 import { isLiveRange, parseYmd, rangeOf, selToQuery, spanDays, today, ymd, type Sel } from "../../lib/time";
 
@@ -68,6 +71,8 @@ export interface PeriodFacts {
   days: number;
   /** 今天 / 这天 / 本周 / 12/7 那周 / 这个月 / 11 月 / 今年 / 2025 年 / 这段时间. */
   word: string;
+  /** The same inside a sentence. */
+  within: string;
   /** 月 / 年 / 自定义 > 31 天: the charts use the period itself as their window (§7.4). */
   long: boolean;
 }
@@ -82,18 +87,19 @@ export function periodFacts(sel: Sel): PeriodFacts {
     end: ymd(end),
     live: isLiveRange(r),
     days: future ? 0 : spanDays({ start: r.start, end }),
-    word: periodWord(sel),
+    word: periodName(periodRef(sel, "word")),
+    within: periodIn(periodRef(sel, "word")),
     long: sel.period === "month" || sel.period === "year" || (sel.period === "custom" && spanDays(r) > 31),
   };
 }
 
-/** Window word for legends: `近 30 天` or, when the window is the period, the period word (`11 月`). */
-export const windowWord = (pf: PeriodFacts, days: number) => (pf.long ? pf.word : `近 ${days} 天`);
-
-export const ITEM_WORD: Record<CatalogKind, string> = { app: "应用", site: "网站" };
+/** Name of the window: `近 30 天` or, when the window is the period, the period word (`11 月`). */
+export const windowWord = (pf: PeriodFacts, days: number) => (pf.long ? pf.word : tn("period.lastDays", days));
+/** The same inside a sentence. */
+export const windowIn = (pf: PeriodFacts, days: number) => (pf.long ? pf.within : tn("period.in.lastDays", days));
 
 export const dayDiff = (a: string, b: string) => Math.round((parseYmd(b).getTime() - parseYmd(a).getTime()) / 86400000);
-export const mdText = (s: string) => `${Number(s.slice(5, 7))}/${Number(s.slice(8, 10))}`;
+export const mdText = (s: string) => dateText("date.mdNum", s);
 
 // ------------------------------------------------------------------ navigation
 
@@ -123,26 +129,31 @@ export const uid = (p = "tc") => `${p}${++uidN}`;
 
 // ------------------------------------------------------------------ loader
 
-/** Loads when `key()` changes and on the tracker tick while `live()`. Keeps the previous data while reloading. */
+/** Loads when `key()` changes, when records were deleted or merged, and on the tracker tick while `live()` (once more
+ *  after that has ended). Keeps the previous data while reloading. */
 export function useChartData<T>(key: () => string, load: () => Promise<T>, live: () => boolean) {
   const data = shallowRef<T | null>(null) as Ref<T | null>;
   const loading = ref(false);
   const failed = ref(false);
   let ticket = 0;
   let dead = false;
+  let loadedLive = false;
   async function run() {
     const s = ++ticket;
+    const isLive = live();
     loading.value = true;
     try {
       const v = await load();
       if (s === ticket && !dead) {
         data.value = v;
+        loadedLive = isLive;
         failed.value = false;
       }
     } catch (e) {
       if (s === ticket && !dead) {
         failed.value = true;
         console.warn("[apps chart]", e);
+        logError("apps chart", e, "", "warn");
       }
     } finally {
       if (s === ticket && !dead) loading.value = false;
@@ -152,9 +163,13 @@ export function useChartData<T>(key: () => string, load: () => Promise<T>, live:
   watch(
     () => state.tick,
     () => {
-      if (live()) void run();
+      if (live() || loadedLive) void run();
     },
   );
+  watch(dataGen, () => {
+    const n = ticket;
+    setTimeout(() => n === ticket && !dead && void run(), 200);
+  });
   onBeforeUnmount(() => (dead = true));
   return { data, loading, failed, reload: run };
 }

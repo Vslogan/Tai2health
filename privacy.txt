@@ -1,13 +1,44 @@
+Privacy policy
+
+#  What Tai records
+
+Apps: name, file path, icon, when and how long they were in front.
+Window titles, such as document or chat names. You can turn this off in Settings or exclude single apps. Browsers and password managers are left out by default.
+Websites, only with the browser extension: page title, address, time and duration of the visit, website icon.
+
+#  Why
+
+Tai shows you how long you use apps and websites on Windows. That is all the data is used for.
+
+#  Where the data is
+
+Only on your PC, in the folder of Tai. Tai does not send it to anyone and shares nothing with third parties.
+Automatic backups contain no window titles. Exported CSV and category files may.
+
+#  When Tai goes online
+
+To download the icons of the websites you visit, when website tracking is on.
+To ask GitHub for the latest version and its release notes, when you check for updates or turned on the check on start.
+
+
 隐私权政策
 
-#  Tai所收集的数据：
+#  Tai所记录的数据
 
-网络浏览记录（网页标题、网址、访问时间和时长、网页图标）。
+软件：名称、文件路径、图标、使用的时间和时长。
+窗口标题：如文档名、聊天窗口名。可在设置里关闭，也可以排除单个应用。浏览器和密码管理器默认不记录。
+网站（只在装了浏览器扩展时）：网页标题、网址、访问时间和时长、网站图标。
 
-#  为什么要收集数据
+#  为什么要记录
 
-Tai是一款在Windows上统计用户使用软件和网页浏览数据的软件，以提供数据统计服务。
+Tai是一款在Windows上统计软件和网页使用时长的软件，这些数据只用来给你看统计。
 
-#  分享您的信息
+#  数据在哪里
 
-Tai不会与任何第三方服务分享您的信息。
+只在你自己的电脑上，在Tai的文件夹里。Tai不会把它发给任何人，也不会与任何第三方分享。
+自动备份不含窗口标题；导出的CSV和分类文件可能含有。
+
+#  什么时候联网
+
+打开网站统计后，下载你访问的网站的图标。
+你点「检查更新」或打开「启动时检查更新」时，向GitHub查询最新版本和更新内容。

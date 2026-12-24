@@ -28,7 +28,12 @@ function toggle() {
 </template>
 
 <style scoped>
+/* Knob + equal inset on all sides: concentric by construction. -r vars hold the effective (pixel-snapped) sizes. */
 .ui-switch {
+  --sw-knob: 12px;
+  --sw-inset: 2px;
+  --sw-knob-r: var(--sw-knob);
+  --sw-inset-r: var(--sw-inset);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -36,11 +41,14 @@ function toggle() {
   cursor: pointer;
   min-width: 0;
 }
+.s-sm {
+  --sw-knob: 10px;
+}
 .track {
   position: relative;
   flex: none;
-  width: 28px;
-  height: 16px;
+  width: calc(var(--sw-knob-r) * 2 + var(--sw-inset-r) * 2);
+  height: calc(var(--sw-knob-r) + var(--sw-inset-r) * 2);
   border-radius: var(--radius-full);
   background: var(--input-strong);
   transition: background var(--dur-3) var(--ease-out);
@@ -52,10 +60,10 @@ function toggle() {
 }
 .thumb {
   position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 12px;
-  height: 12px;
+  top: var(--sw-inset-r);
+  left: var(--sw-inset-r);
+  width: var(--sw-knob-r);
+  height: var(--sw-knob-r);
   border-radius: 50%;
   background: var(--card);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
@@ -65,18 +73,14 @@ function toggle() {
   background: var(--switch-on);
 }
 .on .thumb {
-  transform: translateX(12px);
+  transform: translateX(var(--sw-knob-r));
 }
-.s-sm .track {
-  width: 24px;
-  height: 14px;
-}
-.s-sm .thumb {
-  width: 10px;
-  height: 10px;
-}
-.s-sm.on .thumb {
-  transform: translateX(10px);
+/* Snap to whole real pixels at any zoom (see lib/dpr.ts); the plain sizes above are the fallback. */
+@supports (width: round(nearest, 1px, 1px)) {
+  .ui-switch {
+    --sw-knob-r: round(nearest, var(--sw-knob), var(--dpx, 1px));
+    --sw-inset-r: round(nearest, var(--sw-inset), var(--dpx, 1px));
+  }
 }
 .disabled {
   opacity: 0.5;

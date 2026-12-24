@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 概览 · design/13-header-insights.md §8 (chosen layout, authoritative) over 12-dense-varied.md / 11-shadcn-bento.md.
-// 8 cards, 8 forms, 8 questions; 12 columns × 3 equal rows, gap 8, padding 12, no header row (the period title goes to
+// 8 cards, 8 questions; 12 columns × 3 equal rows, gap 8, padding 12, no header row (the period title goes to
 // #tb-title and PeriodNav to #tb-period in the top bar):
 //
 //   base 1360–1599            narrow < 1360               wide ≥ 1600
@@ -8,18 +8,21 @@
 //   E E E E E F F F F D D D   E E E E E E F F F D D D     F F F F F E E E E D D D
 //   N N N N N M M M M D D D   N N N N N N M M M D D D     N N N N N M M M M D D D
 //
-// A 屏幕时间 = area (range 今天|7天|30天|90天), I 洞察 = ranked text lines (components/overview/insights.ts),
+// A 屏幕时间 = bars stacked by category (#441; range 今天|7天|30天|90天), I 洞察 = ranked text lines (components/overview/insights.ts),
 // B 分类 = 今天/平时 100% strip + category rows (CategoryStrip, §9.4), E 时段热力 = square grid (cell size from the card, never stretched: "热力图太宽"), F 网站 = treemap,
-// D 应用排行 = meter list (a short list shrinks to its rows and 什么时候用的 = app lanes fills the column, §9.6), N 应用走势 · 近 8 周 = bump line, M 近 12 月 = bars (the only bar chart).
-// Item colours = icon colours (lib/iconColor), category colours only in B. No focus, rings, goals or productivity.
+// D 应用排行 = meter list (a short list shrinks to its rows and 什么时候用的 = app lanes fills the column, §9.6), N 应用走势 · 近 8 周 = bump line, M 近 12 月 = bars.
+// Item colours = icon colours (lib/iconColor), category colours only in A and B. No focus, rings, goals or productivity.
 // URL state: ?r=week, ?d=yyyy-MM-dd.
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { api, type App, type WebSite } from "../lib/api";
+import { t as tx, tn } from "../i18n";
+import { cap } from "../i18n/core";
+import { clockWord, dateRange, dateText } from "../i18n/fmt";
+import { api, dataGen, type App, type CategoryBucket, type WebSite } from "../lib/api";
 import { state, fail } from "../lib/store";
 import { appMenu, displayName, siteMenu } from "../lib/actions";
 import { parseYmd, rangeOf, selFromQuery, selToQuery, sameSelQuery, today, ymd, type Period } from "../lib/time";
-import { hourRange, tip, tipAppRow, tipTitle, type CalloutFn, type CalloutRow } from "../lib/charts";
+import { cssColor, hourRange, parseRgb, tip, tipAppRow, tipTitle, type CalloutContent, type CalloutFn } from "../lib/charts";
 import { iconColor, itemColor } from "../lib/iconColor";
 import PeriodNav from "../components/PeriodNav.vue";
 import Icon from "../components/Icon.vue";
@@ -27,14 +30,17 @@ import { Skeleton } from "../components/ui";
 import { TreemapChart, type TreemapItem } from "../components/charts";
 import { REST_ID } from "../components/charts/TreemapChart.vue";
 import HourPopover from "../components/overview/HourPopover.vue";
-import { catInfos } from "../lib/categories";
-import { daysBetween, rangeFor, sd, sum, type Mode } from "../components/overview/data";
-import { dayTitle, deltaOf, durShort, md, pctOf, rangeTitle, signedDur, siteLabel, weekTitle, weekdayOf, wordsOf, MIN_HOUR_SEC } from "../components/overview/fmt";
-import { clearCaches, loadBento, loadInsightExtra, monthsBack, topAppsAt, type BData, type InsightExtra } from "../components/overview/load";
+import { catInfos, knownCats } from "../lib/categories";
+import { INK, isAchromatic, mix } from "../components/categories/draw";
+import { daysBetween, rangeFor, sd, sum, type CRange, type Mode } from "../components/overview/data";
+import { dayId, dayTitle, deltaOf, durShort, md, pctOf, rangeTitle, signedDur, siteLabel, weekId, weekTitle, weekdayOf, wordsOf, MIN_HOUR_SEC } from "../components/overview/fmt";
+import { clearCaches, loadBento, loadInsightExtra, monthsBack, type BData, type InsightExtra } from "../components/overview/load";
 import { buildInsights, markShown, type Insight, type InsightResult } from "../components/overview/insights";
 import BCard from "../components/overview/BCard.vue";
+import { REST, foldSlots, layerAt, layersOf, unitFor, type CatUnit } from "../components/overview/catBars";
 import CategoryStrip, { type CatDef } from "../components/overview/CategoryStrip.vue";
 import { loadCatNorm, type CatNorm } from "../components/overview/catNorm";
+import type { Ref } from "../components/overview/words";
 import DeltaBadge from "../components/overview/DeltaBadge.vue";
 import Fill from "../components/overview/Fill.vue";
 import ScreenChart, { type StripApp } from "../components/overview/ScreenChart.vue";
@@ -42,7 +48,6 @@ import AppRank, { rankNeed, rankNeedMax, type RankRow } from "../components/over
 import AppLanes, { lanesNeed, type Lane } from "../components/overview/AppLanes.vue";
 import ShrinkStack from "../components/overview/ShrinkStack.vue";
 import { useSize } from "../components/overview/useSize";
-import { clockWord } from "../components/overview/insights";
 import HeatCard from "../components/overview/HeatCard.vue";
 import CardRange from "../components/overview/CardRange.vue";
 import SiteHourPopover from "../components/web/HourPopover.vue";
@@ -102,7 +107,8 @@ const onResize = () => {
 onMounted(() => window.addEventListener("resize", onResize, { passive: true }));
 onBeforeUnmount(() => window.removeEventListener("resize", onResize));
 const layout = computed(() => (vw.value >= 1600 ? "wide" : vw.value >= 1360 ? "base" : "narrow"));
-/** row height < 225px or window < 1200px: descriptions go, legends / Δ shrink (13 §8.2) */
+/** row height < 225px or window < 1200px: descriptions go, legends / Δ shrink (13 §8.2). A keeps its description: the comparison
+ *  and what a bar stands for are only there */
 /** 时段热力 shows many rows (年 / long 自定义): the card reports the height its rows need (px, 0 = none) and the middle
  *  grid row gets it, as far as the top / bottom rows keep the height they need to read normally (owner: "年度时间就太小了，
  *  看看如何动态调解", §9.8.8): mid = clamp(even third, need, inner − 2 gaps − TOP_MIN − BOT_MIN) */
@@ -146,6 +152,10 @@ const aRange = ref<ARange>("p");
 const aCustom = ref<{ s: string; e: string } | null>(null);
 /** daily totals fetched for an A custom range outside b.daily */
 const aExtra = ref<Map<string, number>>(new Map());
+/** what the bars of A stand for, and their data */
+interface ASpan { unit: CatUnit; s: string; e: string; key: string }
+const aCats = shallowRef<(ASpan & { buckets: CategoryBucket[] }) | null>(null);
+const catsOf = async (q: ASpan) => ({ ...q, buckets: await api.categorySeries(q.unit === "hour" ? "hour" : "day", q.s, q.e) });
 let ticket = 0;
 async function load(silent = false) {
   const s = ++ticket;
@@ -153,7 +163,10 @@ async function load(silent = false) {
   let t: ReturnType<typeof setTimeout> | undefined;
   if (!silent) t = setTimeout(() => s === ticket && (dim.value = true), 150);
   try {
-    const d = await loadBento(rr, webEnabled.value);
+    const [d, bars] = await Promise.all([
+      loadBento(rr, webEnabled.value),
+      catsOf(aSpanOf(rr)).catch((e) => (s === ticket && fail(e), null)),
+    ]);
     if (s !== ticket) return;
     if (rr.mode !== r.value.mode || rr.anchor !== r.value.anchor) {
       extra.value = null;
@@ -161,6 +174,8 @@ async function load(silent = false) {
     }
     r.value = rr;
     data.value = d;
+    if (bars?.key === aSpan.value.key) aCats.value = bars;
+    else syncBars();
     loaded.value = true;
     resolveIcons(d);
     loadCatNorm(rr, d).then((n) => s === ticket && (catNorm.value = n), () => s === ticket && (catNorm.value = { cut: new Map(), full: new Map(), n: 0 }));
@@ -207,6 +222,11 @@ function reload() {
   clearCaches();
   load(true);
 }
+// Records deleted or moved by something that does not reload this page itself (撤销 clicked after coming here)
+watch(dataGen, () => {
+  const n = ticket;
+  setTimeout(() => n === ticket && load(true), 200);
+});
 // 「统计里不算已忽略的应用」 or the ignore list changed: every total / ranking / chart changes (tai-core recomputes)
 watch(
   () => JSON.stringify([state.config?.General.HideIgnoredInStats, state.config?.Behavior.IgnoreProcessList]),
@@ -226,16 +246,18 @@ const prevTotal = computed(() => d.value?.prevSoFar ?? summary.value?.prevTotalS
 const web = computed(() => d.value?.web ?? null);
 const webTotal = computed(() => web.value?.summary?.totalSeconds ?? 0);
 const appCount = computed(() => summary.value?.appCount ?? 0);
-/** the previous period in words for legends ("前天" / "上周") */
-const prevWord = computed(() => words.value.prev.replace(/同时|同期/, ""));
+/** the previous period for legends (前天 / 上周): inside a sentence, and as a label */
+const prevWord = computed(() => words.value.prevName);
+const prevLabel = computed(() => cap(prevWord.value));
+const noneText = computed(() => tx("cats.noRecords", { period: words.value.nounIn }));
 
 const cats = computed(() => catInfos("app"));
 const catById = computed(() => new Map(cats.value.map((c) => [c.id, c])));
 const isKnownCat = (id: number) => id > 0 && catById.value.has(id);
-const catName = (id: number) => (id < 0 ? "其他" : isKnownCat(id) ? catById.value.get(id)!.name : "未分类");
+const catName = (id: number) => (id < 0 ? tx("common.other") : isKnownCat(id) ? catById.value.get(id)!.name : tx("cat.uncategorized"));
 const catColor = (id: number) => (id < 0 ? "var(--chart-other)" : isKnownCat(id) ? catById.value.get(id)!.color : "var(--chart-uncategorized)");
-const webCatName = (id: number) => state.webCategories.find((c) => c.id === id)?.name ?? "未分类";
-const shortDay = (day: string) => `${Number(day.slice(5, 7))}/${Number(day.slice(8, 10))}`;
+const webCatName = (id: number) => state.webCategories.find((c) => c.id === id)?.name ?? tx("cat.uncategorized");
+const shortDay = (day: string) => dateText("date.mdNum", day);
 /** ≤ 7 days that do not repeat a weekday: label them 一 … 日 */
 const isWeekLike = (days: string[]) => new Set(days.map(weekdayOf)).size === days.length;
 const isWeekend = (day: string) => [0, 6].includes(parseYmd(day).getDay());
@@ -249,21 +271,26 @@ function appColor(id: number, iconFile: string | null | undefined, categoryId: n
 const colorOfApp = (a: App) => appColor(a.id, a.iconFile, a.categoryId);
 
 // ------------------------------------------------------------------ top bar title
-const topTitle = computed(() =>
-  isRange.value
-    ? `${rangeTitle(r.value)} · ${rlen.value} 天`
-    : isWeek.value ? `${weekTitle(r.value)} · ${md(r.value.start)} – ${md(r.value.end)}` : `${dayTitle(r.value.anchor, r.value.today)} · ${md(r.value.anchor)} ${weekdayOf(r.value.anchor)}`,
-);
+const topTitle = computed(() => {
+  const x = r.value;
+  if (isRange.value) return tn("period.rangeDays", rlen.value, { range: rangeTitle(x) });
+  // 今天 / 上周 … need their date behind them; for other days and weeks the name is the date
+  if (isWeek.value) return weekId(x) === "week" ? weekTitle(x) : `${weekTitle(x)} · ${dateRange(x.start, x.end, "plain")}`;
+  const isDate = dayId(x.anchor, x.today) === "day";
+  const date = dateText(isDate && x.anchor.slice(0, 4) !== x.today.slice(0, 4) ? "date.ymdw" : "date.mdw", x.anchor);
+  return isDate ? date : `${dayTitle(x.anchor, x.today)} · ${date}`;
+});
 const emptyLive = computed(() => loaded.value && r.value.live && !isWeek.value && total.value < 60);
 const goYesterday = () => (anchor.value = parseYmd(sd(ymd(today()), -1)));
 
-// ------------------------------------------------------------------ A · 屏幕时间 (area, range control)
+// ------------------------------------------------------------------ A · 屏幕时间 (bars, range control)
+const lastDays = (...ns: number[]) => ns.map((n) => ({ v: String(n), l: tx("ov.screen.days", { n }) }));
 const aOptions = computed<{ v: string; l: string }[]>(() =>
   isRange.value
-    ? [{ v: "p", l: `这 ${rlen.value} 天` }, ...([30, 90] as const).filter((n) => n !== rlen.value).map((n) => ({ v: String(n), l: `${n}天` }))]
+    ? [{ v: "p", l: words.value.noun }, ...lastDays(30, 90).filter((o) => o.v !== String(rlen.value))]
     : isWeek.value
-      ? [{ v: "p", l: "本周" }, { v: "30", l: "30天" }, { v: "90", l: "90天" }]
-      : [{ v: "p", l: r.value.anchor === r.value.today ? "今天" : "当天" }, { v: "7", l: "7天" }, { v: "30", l: "30天" }, { v: "90", l: "90天" }],
+      ? [{ v: "p", l: tx("period.name.thisWeek") }, ...lastDays(30, 90)]
+      : [{ v: "p", l: tx(r.value.anchor === r.value.today ? "date.today" : "ov.screen.thatDay") }, ...lastDays(7, 30, 90)],
 );
 const aKey = computed(() => String(aRange.value));
 /** narrow windows: the period itself + one rolling window (+ the active one) + 自定义 — never folded into a single
@@ -278,7 +305,7 @@ async function pickACustom(c: { s: string; e: string }) {
   const len = daysBetween(c.s, c.e).length;
   const ps = sd(c.s, -len);
   const b = d.value;
-  if (b && ps < b.dailyStart) {
+  if (b && (ps < b.dailyStart || c.e > r.value.refDay)) {
     try {
       const list = await api.appSeries("day", ps, c.e);
       const m = new Map<string, number>();
@@ -296,45 +323,46 @@ const dayVal = (day: string): number | null => {
   const v = d.value?.daily.get(day) ?? aExtra.value.get(day) ?? 0;
   return v > 0 ? v : null;
 };
+/** the days the card shows on the page range `x`; null = the hours of its day */
+function aWindow(x: CRange): string[] | null {
+  if (aRange.value === "p") return x.mode === "day" ? null : x.days;
+  if (aRange.value === "custom" && aCustom.value) return daysBetween(aCustom.value.s, aCustom.value.e);
+  const n = aRange.value === "custom" ? 7 : aRange.value;
+  return daysBetween(sd(x.refDay, -(n - 1)), x.refDay);
+}
+function aSpanOf(x: CRange): ASpan {
+  const w = aWindow(x);
+  const unit = w ? unitFor(w.length) : "hour";
+  const [s, e] = w ? [w[0], w[w.length - 1]] : [x.anchor, x.anchor];
+  return { unit, s, e, key: `${unit} ${s} ${e}` };
+}
+const aSpan = computed(() => aSpanOf(r.value));
 /** multi-day window: the days and the previous equal window */
 const aDays = computed(() => {
-  if (hourlyA.value) return null;
-  if (aRange.value === "p") return { days: r.value.days, prev: r.value.days.map((x) => sd(x, -rlen.value)) };
-  if (aRange.value === "custom" && aCustom.value) {
-    const days = daysBetween(aCustom.value.s, aCustom.value.e);
-    return { days, prev: days.map((x) => sd(x, -days.length)) };
-  }
-  const n = aRange.value === "custom" ? 7 : aRange.value;
-  const days = daysBetween(sd(r.value.refDay, -(n - 1)), r.value.refDay);
-  return { days, prev: days.map((x) => sd(x, -n)) };
+  const days = aWindow(r.value);
+  return days && { days, prev: days.map((x) => sd(x, -days.length)) };
 });
 const screen = computed(() => {
   const x = d.value;
   if (hourlyA.value) {
     const fut = (h: number) => h > nowHour.value;
     return {
-      labels: Array.from({ length: 24 }, (_, h) => String(h)),
       apps: (x?.hours ?? []).map((v, h) => (fut(h) ? null : v)),
-      web: (web.value?.hours ?? []).map((v, h) => (fut(h) ? null : v)),
-      prev: x?.prevHours ?? [],
+      prev: [] as number[],
       days: [] as string[],
-      prevDays: [] as string[],
     };
   }
   const w = aDays.value!;
   return {
-    labels: w.days.map((day) => (w.days.length <= 7 && isWeekLike(w.days) ? weekdayOf(day).slice(1) : shortDay(day))),
     apps: w.days.map(dayVal),
-    web: [] as number[],
     prev: w.prev.map(dayVal),
     days: w.days,
-    prevDays: w.prev,
   };
 });
 const aStats = computed(() => {
   const s = screen.value;
   if (hourlyA.value) return { total: total.value, prev: prevTotal.value, avg: 0, prevAvg: 0, rec: 0, n: 0 };
-  const live = r.value.live && s.days.includes(r.value.today);
+  const live = s.days.includes(r.value.today);
   const full = s.days.map((day, i) => ({ v: s.apps[i], p: s.prev[i], day })).filter((x) => !(live && x.day === r.value.today));
   const cur = full.map((x) => x.v).filter((v): v is number => v != null);
   const prv = full.map((x) => x.p).filter((v): v is number => v != null);
@@ -352,8 +380,8 @@ const aStats = computed(() => {
 const aDelta = computed(() => {
   if (!loaded.value) return null;
   const s = aStats.value;
-  if (hourlyA.value || aRange.value === "p") return deltaOf(s.total, s.prev, `${words.value.prev} ${durShort(s.prev)}`);
-  return deltaOf(s.avg, s.prevAvg, `前 ${screen.value.days.length} 天日均 ${durShort(s.prevAvg)}`);
+  if (hourlyA.value || aRange.value === "p") return deltaOf(s.total, s.prev, tx("cmp.total", { ref: cap(words.value.prev), dur: durShort(s.prev) }));
+  return deltaOf(s.avg, s.prevAvg, tn("ov.screen.prevAvg", screen.value.days.length, { dur: durShort(s.prevAvg) }));
 });
 /** hourly: each hour's leading app (icon row under the hour axis; null under 1m) */
 const aStrip = computed<(StripApp | null)[]>(() => {
@@ -369,48 +397,98 @@ function stripTip(h: number): string | null {
   if (!top.length) return null;
   return tip(tipTitle(`${hourRange(h)} · ${durShort(screen.value.apps[h] ?? 0)}`), ...top.map((t) => tipAppRow(t.app, durShort(t.seconds))));
 }
-const screenCallout = computed<CalloutFn>(() => {
-  const s = screen.value;
-  const hourly = hourlyA.value;
-  return (i) => {
-    const a = s.apps[i];
-    if (a == null && (s.prev[i] ?? 0) <= 0) return null;
-    const rows: CalloutRow[] = [];
-    if (hourly) {
-      if ((s.web[i] ?? 0) > 0) rows.push({ color: "var(--chart-2)", name: "其中网页", value: durShort(s.web[i] ?? 0) });
-      rows.push({ color: "var(--chart-uncategorized)", name: `${prevWord.value}这时`, value: durShort(s.prev[i] ?? 0) });
-      for (const t of (d.value?.hourApps[i] ?? []).slice(0, 3)) rows.push({ color: colorOfApp(t.app), name: displayName(t.app), value: durShort(t.seconds), icon: t.app.iconFile ?? "", kind: "app" });
-      return { value: durShort(a ?? 0), label: hourRange(i), color: "var(--chart-1)", rows };
-    }
-    const pd = s.prevDays[i];
-    rows.push({ color: "var(--chart-uncategorized)", name: `${md(pd)} ${weekdayOf(pd)}`, value: s.prev[i] != null ? durShort(s.prev[i]!) : "无记录" });
-    if (a != null && a > 0) {
-      const top = topAppsAt(s.days[i], null, 3);
-      if (top == null) rows.push({ color: "transparent", name: "…", value: "" });
-      else for (const t of top) rows.push({ color: colorOfApp(t.app), name: displayName(t.app), value: durShort(t.seconds), icon: t.app.iconFile ?? "", kind: "app" });
-    }
-    return { value: a == null ? "无记录" : durShort(a), label: `${md(s.days[i])} ${weekdayOf(s.days[i])}`, color: "var(--chart-1)", rows };
+let asked = "";
+/** The bars of the range just picked on the card (a page range brings its own, see `load`). */
+async function syncBars() {
+  const q = aSpan.value;
+  if (aCats.value?.key === q.key || asked === q.key) return;
+  asked = q.key;
+  let got: typeof aCats.value = { ...q, buckets: [] };
+  try {
+    got = await catsOf(q);
+  } catch (e) {
+    fail(e);
+  }
+  if (asked === q.key) asked = "";
+  if (aSpan.value.key === q.key) aCats.value = got;
+}
+watch(() => aSpan.value.key, syncBars);
+/** Black, white and grey categories: shades of the ink, darker ones darker, away from the greys of 其余 and 未分类. */
+function greysOf(ids: number[]): Map<number, string> {
+  const level = (id: number) => parseRgb(cssColor(catColor(id)))[0] * (state.dark ? -1 : 1);
+  const list = ids.filter((id) => id > 0 && isAchromatic(catColor(id))).sort((a, b) => level(a) - level(b));
+  return new Map(list.map((id, i) => [id, mix(INK, 100 - (30 * i) / Math.max(1, list.length - 1))]));
+}
+const aBars = computed(() => {
+  const x = aCats.value;
+  if (!x) return null;
+  const slots = foldSlots(x.buckets, x.unit, knownCats("app"));
+  const ls = layersOf(slots);
+  const greys = greysOf(ls.map((l) => l.id));
+  const layers = ls.map((l) => ({
+    ...l,
+    name: l.id === REST ? tn("cats.otherCats", l.ids.length) : catName(l.id),
+    color: greys.get(l.id) ?? (l.id > 0 ? mix(catColor(l.id), 85) : catColor(l.id)),
+    values: slots.map((s) => layerAt(l, s)),
+  }));
+  const names = slots.length <= 7 && isWeekLike(slots.map((q) => q.s));
+  const label = (s: string, i: number) => (x.unit === "hour" ? String(i) : x.unit === "month" ? dateText("date.m", s) : x.unit === "day" && names ? dateText("date.axisDay", s) : shortDay(s));
+  return {
+    unit: x.unit,
+    slots,
+    layers,
+    labels: slots.map((q, i) => label(q.s, i)),
+    shade: x.unit === "day" ? slots.flatMap((q, i) => (isWeekend(q.s) ? [i] : [])) : [],
   };
 });
-function onScreenPick(i: number) {
-  if (!hourlyA.value) return pickDay(screen.value.days[i]);
-  if ((screen.value.apps[i] ?? 0) > 0) openHour(r.value.anchor, i);
+/** `h` = height of the chart: the tooltip may cover the legend under it, not more */
+function screenCallout(i: number, h: number): CalloutContent | null {
+  const b = aBars.value;
+  const s = b?.slots[i];
+  if (!b || !s) return null;
+  const hour = b.unit === "hour";
+  // the same hour of the day before, or the same day of the range before
+  const pd = sd(s.s, -b.slots.length);
+  const prev = hour ? (d.value?.prevHours[i] ?? 0) : b.unit === "day" ? (dayVal(pd) ?? 0) : 0;
+  if (!s.total && !prev) return null;
+  const parts = b.layers.map((l) => ({ rest: l.id === REST, color: l.color, name: l.name, v: l.values[i], n: l.ids.length })).filter((x) => x.v > 0).sort((x, y) => y.v - x.v);
+  const room = Math.max(2, Math.floor((h - 16) / 15) - (prev ? 1 : 0));
+  if (parts.length > room) {
+    // one 其余 row, also when the bar has one of its own
+    parts.sort((x, y) => Number(x.rest) - Number(y.rest));
+    const rest = parts.splice(room - 1);
+    parts.push({ color: "var(--chart-other)", name: tn("cats.otherCats", sum(rest.map((x) => x.n))), v: sum(rest.map((x) => x.v)), n: 0, rest: true });
+  }
+  const rows = parts.map((x) => ({ color: x.color, name: x.name, value: durShort(x.v) }));
+  if (prev) rows.unshift({ color: "transparent", name: hour ? tx("ov.screen.sameHour", { ref: prevLabel.value }) : dateText("date.mdw", pd), value: durShort(prev) });
+  return {
+    value: s.total || hour ? durShort(s.total) : tx("chart.noneDay"),
+    label: hour ? hourRange(i) : b.unit === "month" ? dateText("date.ym", s.s) : s.s === s.e ? dateText("date.mdw", s.s) : dateRange(s.s, s.e, "long"),
+    rows,
+  };
 }
-const aFoot = computed(() => {
-  if (!loaded.value) return "";
+function onScreenPick(i: number) {
+  const b = aBars.value;
+  const s = b?.slots[i];
+  if (!b || !s) return;
+  if (b.unit === "day") return pickDay(s.s);
+  if (!s.total) return;
+  if (b.unit === "hour") return openHour(s.s, i);
+  period.value = b.unit;
+  anchor.value = parseYmd(s.s);
+  endD.value = null;
+}
+const aDesc = computed(() => {
   if (hourlyA.value) {
     const p = prevTotal.value;
-    const cmp = p > 0 ? `比${words.value.prev} ${signedDur(total.value - p)}` : `${words.value.prev}没有记录`;
-    return [cmp, webTotal.value >= 60 ? `其中网页 ${durShort(webTotal.value)}` : ""].filter(Boolean).join(" · ");
+    const ref = words.value.prev;
+    const cmp = p > 0 ? tx("ov.screen.vs", { ref, delta: signedDur(total.value - p) }) : tx("ov.screen.nonePrev", { ref });
+    return [cmp, webTotal.value >= 60 ? tx("ov.screen.webDur", { dur: durShort(webTotal.value) }) : ""].filter(Boolean).join(" · ");
   }
-  const s = aStats.value;
-  const prevName = aRange.value === "p" && r.value.mode === "week" ? "一周" : `${screen.value.days.length} 天`;
-  return `${s.rec}/${s.n} 天有记录 · 刻度 = 日均${s.prevAvg > 0 ? ` · 虚线 = 前 ${prevName}` : ""}`;
-});
-const aDesc = computed(() => {
-  if (hourlyA.value) return `虚线 = ${prevWord.value} · 底部图标 = 每小时最常用的应用`;
-  const w = aDays.value!;
-  return `${md(w.days[0])} – ${md(w.days[w.days.length - 1])} · 每天合计 · 灰底 = 周末`;
+  const { unit, s, e } = aSpan.value;
+  const what = unit === "day" ? [aBars.value?.shade.length ? tx("ov.screen.weekend") : "", aStats.value.avg > 0 ? tx("ov.screen.mark") : ""] : [tx(unit === "week" ? "ov.screen.perWeek" : "ov.screen.perMonth")];
+  const days = s === e ? dateText(s.slice(0, 4) === r.value.today.slice(0, 4) ? "date.mdw" : "date.ymdw", s) : dateRange(s, e, "long");
+  return [days, ...what].filter(Boolean).join(" · ");
 });
 
 // ------------------------------------------------------------------ I · 洞察 (components/overview/InsightBlock.vue, §9.1)
@@ -436,14 +514,22 @@ function insFallback(l: Insight, i: number): string {
 const catDefs = computed<CatDef[]>(() => cats.value.filter((c) => c.id > 0).map((c) => ({ id: c.id, name: c.name, color: c.color })));
 /** main bar label (§9.5.1 noun): 今天 · 昨天 · 周X (last 7 days) · 这天; week: 这周 */
 const catLabel = computed(() => {
-  if (isRange.value) return "这段";
-  if (isWeek.value) return "这周";
+  if (isRange.value) return tx("ov.cats.label.span");
+  if (isWeek.value) return tx("ov.cats.label.week");
   const back = daysBetween(r.value.anchor, r.value.today).length - 1;
-  return back === 0 ? "今天" : back === 1 ? "昨天" : back < 7 ? weekdayOf(r.value.anchor) : "这天";
+  return back === 0 ? tx("date.today") : back === 1 ? tx("date.yesterday") : back < 7 ? weekdayOf(r.value.anchor) : tx("ov.cats.label.day");
 });
-/** range: "前几段" (4 equal windows, ≤ 28 days) / "前 N 天" (the previous equal range) */
-const rangeRef = computed(() => (rlen.value <= 28 ? "前几段" : `前 ${rlen.value} 天`));
-const catNote = computed(() => (isRange.value ? `和${rangeRef.value}比` : isWeek.value ? (r.value.live ? "和前几周这时候比" : "和前几周比") : r.value.live ? "和平时这时候比" : "和平时比"));
+/** what "平时" is in the card; range: 前几段 (4 equal windows, ≤ 28 days) / 前 N 天 (the previous equal range) */
+const catRef = computed<Ref>(() => {
+  if (isRange.value) return rlen.value <= 28 ? { id: "spans" } : { id: "prevDays", n: rlen.value };
+  if (isWeek.value) return { id: r.value.live ? "weeksNow" : "weeks" };
+  return { id: r.value.live ? "usualNow" : "usual" };
+});
+const catNote = computed(() => {
+  if (isRange.value) return rlen.value <= 28 ? tx("ov.cats.vs.spans") : tn("ov.cats.vs.prevDays", rlen.value);
+  if (isWeek.value) return tx(r.value.live ? "ov.cats.vs.weeksNow" : "ov.cats.vs.weeks");
+  return tx(r.value.live ? "ov.cats.vs.usualNow" : "ov.cats.vs.usual");
+});
 
 // ------------------------------------------------------------------ D · 应用排行
 const newIds = computed(() => new Set((d.value?.newApps ?? []).map((n) => n.app.id)));
@@ -520,7 +606,7 @@ const laneAxis = computed(() => {
     const k = daysBetween(sl[0].s, sl[0].e).length;
     return {
       ticks: sl.map((x, i) => ({ at: i + 0.5, t: i % step === 0 ? shortDay(x.s) : "" })).filter((t) => t.t),
-      names: sl.map((x) => (x.s === x.e ? `${md(x.s)} ${weekdayOf(x.s)}` : `${md(x.s)} – ${md(x.e)}`)),
+      names: sl.map((x) => (x.s === x.e ? dateText("date.mdw", x.s) : dateRange(x.s, x.e, "plain"))),
       future: sl.length,
       full: 4 * 3600 * k,
     };
@@ -528,18 +614,24 @@ const laneAxis = computed(() => {
   if (isWeek.value) {
     const days = r.value.days;
     return {
-      ticks: days.map((day, i) => ({ at: i + 0.5, t: weekdayOf(day).slice(1) })),
-      names: days.map((day) => `${weekdayOf(day)} ${md(day)}`),
+      ticks: days.map((day, i) => ({ at: i + 0.5, t: dateText("date.axisDay", day) })),
+      names: days.map((day) => dateText("date.wdMdLong", day)),
       future: r.value.live ? r.value.elapsed.length : days.length,
       full: 4 * 3600,
     };
   }
   return {
-    ticks: [0, 6, 12, 18, 24].map((h) => ({ at: h, t: h === 24 ? "24 点" : String(h) })),
+    ticks: [0, 6, 12, 18, 24].map((h) => ({ at: h, t: h === 24 ? tx("clock.h", { h }) : String(h) })),
     names: Array.from({ length: 24 }, (_, h) => clockWord(h)),
     future: r.value.live ? nowHour.value + 1 : 24,
     full: 3600,
   };
+});
+const laneDesc = computed(() => {
+  const n = rlen.value;
+  const k = laneSlots.value.length;
+  if (isRange.value) return k < n ? tx("ov.when.desc.parts", { n, k }) : tn("ov.when.desc.days", n);
+  return tx(isWeek.value ? "ov.when.desc.week" : "ov.when.desc.day");
 });
 
 // ------------------------------------------------------------------ E · 时段热力 (HeatCard: own range + icon mode, §9.8.4)
@@ -575,9 +667,9 @@ const siteItems = computed<TreemapItem[]>(() => {
       label: durShort(s.seconds),
       hours: s.hours,
       tip: [
-        { label: "访问", value: `${s.visits} 次 · ${s.pages} 个网页` },
-        { label: "分类", value: known ? webCatName(cid) : "未分类" },
-        { label: "域名", value: s.site.domain },
+        { label: tx("ov.sites.visits"), value: `${tn("common.nTimes", s.visits)} · ${tn("common.nPages", s.pages)}` },
+        { label: tx("common.category"), value: known ? webCatName(cid) : tx("cat.uncategorized") },
+        { label: tx("apps.col.domain"), value: s.site.domain },
       ],
     };
   });
@@ -590,14 +682,14 @@ const siteFoot = computed(() => {
   const tot = sum(sites.map((s) => s.seconds));
   const ws = web.value?.summary;
   return {
-    foot: `${siteLabel(top.site)} 最多 · ${pctOf(top.seconds, tot)}%`,
-    sub: web.value?.fallback ? `近 7 天 ${sites.length} 个网站` : ws ? `${ws.sites} 个网站 · ${ws.pages} 个网页` : "",
+    foot: tx("ov.sites.most", { name: siteLabel(top.site), p: pctOf(top.seconds, tot) }),
+    sub: web.value?.fallback ? tn("ov.sites.last7", sites.length) : ws ? `${tn("common.nSites", ws.sites)} · ${tn("common.nPages", ws.pages)}` : "",
   };
 });
 const siteDesc = computed(() => {
-  if (!webEnabled.value) return "网页统计未开启";
-  if (web.value?.fallback) return `${words.value.noun}无网页记录 · 显示近 7 天`;
-  return `${words.value.noun} · 面积 = 时长`;
+  if (!webEnabled.value) return tx("ov.sites.off");
+  if (web.value?.fallback) return tx("ov.sites.desc.last7", { period: words.value.nounIn });
+  return tx("ov.sites.desc", { period: words.value.noun });
 });
 function openSite(id: string | number) {
   router.push(id === REST_ID ? `/apps?tab=sites&${periodLink.value}` : `/site/${id}`);
@@ -642,6 +734,7 @@ const bump = computed(() => {
     .sort((a, c) => (ranks[a.i][W8 - 1] ?? 99) - (ranks[c.i][W8 - 1] ?? 99) || a.best - c.best)
     .slice(0, 7);
   const lanes: BumpLane[] = cand.map(({ t, i }) => ({ id: t.app.id, name: displayName(t.app), icon: t.app.iconFile ?? "", color: colorOfApp(t.app), ranks: ranks[i], secs: secs[i] }));
+  const place = (n: number) => (n > 6 ? "6+" : tx("ov.trend.rankShort", { n }));
   let mover = "";
   let bestGain = 2;
   for (const l of lanes) {
@@ -651,18 +744,21 @@ const bump = computed(() => {
     const gain = Math.min(first, 7) - Math.min(last, 7);
     if (Math.abs(gain) > bestGain) {
       bestGain = Math.abs(gain);
-      mover = `${l.name} ${first > 6 ? "6+" : `第 ${first}`} → ${last > 6 ? "6+" : `第 ${last}`}`;
+      mover = `${l.name} ${place(first)} → ${place(last)}`;
     }
   }
   const live = r.value.live && week;
   return {
     lanes,
-    windows: wins.map((w) => (w.s === w.e ? md(w.s) : `${md(w.s)} – ${md(w.e)}`)),
-    ticks: wins.map((w, k) => (live && k === W8 - 1 ? "本周" : week ? shortDay(w.s) : shortDay(w.e))),
+    windows: wins.map((w) => (w.s === w.e ? md(w.s) : dateRange(w.s, w.e, "plain"))),
+    ticks: wins.map((w, k) => (live && k === W8 - 1 ? tx("period.name.thisWeek") : week ? shortDay(w.s) : shortDay(w.e))),
     live,
     mover,
   };
 });
+const bumpDesc = computed(() =>
+  isRange.value ? tn("ov.trend.desc.range", rlen.value, { k: bump.value.windows.length }) : tx(isWeek.value ? "ov.trend.desc.week" : "ov.trend.desc.day"),
+);
 
 // ------------------------------------------------------------------ M · 近 12 月 (bars)
 const months = computed(() => {
@@ -691,7 +787,7 @@ const months = computed(() => {
     const monthEnd = ymd(new Date(dt.getFullYear(), dt.getMonth() + 1, 0));
     list.push({
       key: ms,
-      label: `${dt.getMonth() + 1}月`,
+      label: dateText("date.m", ms),
       avg: cur.days ? cur.total / cur.days : null,
       lastYear: ly.days ? ly.total / ly.days : null,
       hi: ms === end,
@@ -707,14 +803,17 @@ const hx = (s: number) => `${(s / 3600).toFixed(1)}h`;
 const monthHead = computed(() => {
   const cur = months.value[11];
   if (!cur?.avg) return null;
-  return { text: `${isWeek.value ? "当月" : "本月"}日均 ${hx(cur.avg)}`, delta: cur.lastYear ? deltaOf(cur.avg, cur.lastYear, `去年同月 ${hx(cur.lastYear)}`, 600) : null };
+  return {
+    text: tx(isWeek.value ? "ov.months.avg.that" : "ov.months.avg.this", { dur: hx(cur.avg) }),
+    delta: cur.lastYear ? deltaOf(cur.avg, cur.lastYear, tx("ov.months.lastYearDur", { dur: hx(cur.lastYear) }), 600) : null,
+  };
 });
 const monthFoot = computed(() => {
   const v = months.value.filter((m) => m.avg != null);
   if (v.length < 2) return "";
   const hi = v.reduce((a, b) => (b.avg! > a.avg! ? b : a));
   const lo = v.reduce((a, b) => (b.avg! < a.avg! ? b : a));
-  return `最高 ${hi.label} ${hx(hi.avg!)} · 最低 ${lo.label} ${hx(lo.avg!)}`;
+  return tx("ov.months.foot", { a: hi.label, x: hx(hi.avg!), b: lo.label, y: hx(lo.avg!) });
 });
 const monthCallout = computed<CalloutFn>(() => {
   const list = months.value;
@@ -723,12 +822,12 @@ const monthCallout = computed<CalloutFn>(() => {
     if (!m || m.avg == null) return null;
     return {
       value: durShort(m.avg),
-      label: `${m.key.slice(0, 4)}年${m.label} · 日均`,
+      label: tx("ov.months.tip", { month: dateText("date.ym", m.key) }),
       color: m.hi ? "var(--chart-1)" : "var(--chart-2)",
       rows: [
-        { color: "transparent", name: "合计", value: durShort(m.total) },
-        { color: "transparent", name: "有记录", value: `${m.days} 天` },
-        { color: "var(--chart-uncategorized)", name: "去年同月", value: m.lastYear != null ? durShort(m.lastYear) : "无记录" },
+        { color: "transparent", name: tx("common.total"), value: durShort(m.total) },
+        { color: "transparent", name: tx("ov.months.recorded"), value: tn("common.nDays", m.days) },
+        { color: "var(--chart-uncategorized)", name: tx("ov.months.lastYear"), value: m.lastYear != null ? durShort(m.lastYear) : tx("chart.noneDay") },
       ],
     };
   };
@@ -772,7 +871,7 @@ function openHour(date: string, hour: number) {
   <div class="ov-root" @pointerdown.capture="trackPointer">
     <Teleport to="#tb-title" defer>
       <span class="tb-t" :title="topTitle">{{ topTitle }}</span>
-      <span v-if="emptyLive" class="tb-hint">还没有多少记录 · <button type="button" class="link" @click="goYesterday">看昨天</button></span>
+      <span v-if="emptyLive" class="tb-hint">{{ tx("ov.few") }} · <button type="button" class="link" @click="goYesterday">{{ tx("ov.seeYesterday") }}</button></span>
     </Teleport>
     <Teleport to="#tb-period" defer>
       <PeriodNav v-model:period="period" v-model:anchor="anchor" v-model:end="endD" :periods="PERIODS" hotkeys size="sm" />
@@ -780,45 +879,49 @@ function openHour(date: string, hour: number) {
 
     <div ref="ovEl" class="ov" :class="[layout, { dim, compact, noweb: !webEnabled }]" :style="rowsStyle">
       <!-- A · 屏幕时间 -->
-      <BCard class="ca" title="屏幕时间" :description="loaded ? aDesc : ''" :foot="aFoot">
+      <BCard class="ca" :title="tx('ov.screen.title')" :description="loaded ? aDesc : ''">
         <template #meta>
           <span class="tot tnum">{{ loaded ? durShort(aStats.total) : "—" }}</span>
           <DeltaBadge v-if="aDelta" v-bind="aDelta" />
-          <span v-if="loaded && !hourlyA && aStats.avg > 0" class="avg tnum">日均 {{ durShort(aStats.avg) }}</span>
+          <span v-if="loaded && !hourlyA && aStats.avg > 0" class="avg tnum" :title="tx('ov.screen.recorded', { n: aStats.rec, all: aStats.n })">{{ tx("apps.avg", { dur: durShort(aStats.avg) }) }}</span>
         </template>
         <template #right>
           <CardRange :options="aShownOptions" :value="aKey" :custom="aRange === 'custom' ? aCustom : null" @pick="pickA" @custom="pickACustom" />
         </template>
-        <Skeleton v-if="!loaded" height="100%" :radius="6" />
+        <template v-if="loaded && aBars?.layers.length" #footer>
+          <span class="lgs">
+            <span v-for="l in aBars.layers" :key="l.id" class="lg" :title="`${l.name} ${durShort(l.total)}`"><i :style="{ background: l.color }" /><span class="truncate">{{ l.name }}</span></span>
+          </span>
+        </template>
+        <Skeleton v-if="!loaded || !aBars" height="100%" :radius="6" />
         <Fill v-else v-slot="{ h }">
           <ScreenChart
-            :kind="hourlyA ? 'hour' : 'day'"
-            :labels="screen.labels"
-            :apps="screen.apps"
-            :web="screen.web"
-            :prev="screen.prev"
-            :avg="aStats.avg"
-            :shade="screen.days.map((x, i) => (isWeekend(x) ? i : -1)).filter((i) => i >= 0)"
+            :class="{ old: aCats?.key !== aSpan.key }"
+            :hourly="aBars.unit === 'hour'"
+            :labels="aBars.labels"
+            :layers="aBars.layers"
+            :avg="aBars.unit === 'day' ? aStats.avg : 0"
+            :shade="aBars.shade"
             :strip="aStrip"
             :strip-tip="stripTip"
-            :callout="screenCallout"
+            :callout="(i: number) => screenCallout(i, h)"
             :height="h"
-            :empty-text="`${words.noun}没有记录`"
+            :empty-text="aRange === 'p' ? noneText : tx('common.noRecords')"
             @pick="onScreenPick"
           />
         </Fill>
       </BCard>
 
       <!-- I · 洞察 -->
-      <BCard class="ci" title="洞察">
+      <BCard class="ci" :title="tx('ov.insights')">
         <template #right>
           <span class="ins-basis">{{ insight?.basis ?? "" }}</span>
         </template>
-        <InsightBlock :result="insight" :fallback="insFallback" :empty-text="`${isWeek && !isRange ? '这周' : words.noun}还没有可比的记录`" @open="(to: string) => router.push(to)" @limit="(n: number) => (insLimit = n)" />
+        <InsightBlock :result="insight" :fallback="insFallback" :empty-text="isWeek && !isRange ? tx('ov.insights.noneWeek') : tx('ov.insights.none', { period: words.nounIn })" @open="(to: string) => router.push(to)" @limit="(n: number) => (insLimit = n)" />
       </BCard>
 
       <!-- B · 分类 -->
-      <BCard class="cb" title="分类">
+      <BCard class="cb" :title="tx('nav.categories')">
         <template #right>
           <span v-if="loaded" class="ins-basis">{{ catNote }}</span>
         </template>
@@ -827,14 +930,16 @@ function openHour(date: string, hour: number) {
           v-else
           :cats="d?.catTotals ?? []"
           :apps="d?.apps ?? []"
+          :share="d?.siteShare ?? null"
+          :windows="d?.windowShare ?? null"
           :norm="catNorm"
           :defs="catDefs"
           :label="catLabel"
           :week="isWeek"
-          :ref-word="isRange ? rangeRef : undefined"
-          :noun="isRange ? `这 ${rlen} 天` : undefined"
+          :base="catRef"
+          :days="isRange ? rlen : 0"
           :live="r.live"
-          :empty-text="`${words.noun}没有记录`"
+          :empty-text="noneText"
           @open="(to: string) => router.push(to)"
         />
       </BCard>
@@ -843,37 +948,37 @@ function openHour(date: string, hour: number) {
       <HeatCard class="ce" :r="r" :page-period="period" :web-enabled="webEnabled" :tick="state.tick" @hour="onHeatHour" @open="(to: string) => router.push(to)" @menu="onHeatMenu" @need="(v: number) => (heatNeed = v)" />
 
       <!-- F · 网站 -->
-      <BCard class="cf" title="网站" :description="siteDesc" :foot="siteFoot.foot" :foot-sub="siteFoot.sub">
+      <BCard class="cf" :title="tx('common.sites')" :description="siteDesc" :foot="siteFoot.foot" :foot-sub="siteFoot.sub">
         <template v-if="webEnabled" #right>
-          <button type="button" class="more" @click="router.push(`/apps?tab=sites&${periodLink}`)">全部<Icon name="right" :size="11" /></button>
+          <button type="button" class="more" @click="router.push(`/apps?tab=sites&${periodLink}`)">{{ tx("common.all") }}<Icon name="right" :size="11" /></button>
         </template>
         <Skeleton v-if="!loaded" height="100%" :radius="6" />
-        <div v-else-if="!webEnabled" class="none">在设置里开启网页统计后，这里会显示常去的网站</div>
+        <div v-else-if="!webEnabled" class="none">{{ tx("ov.sites.turnOn") }}</div>
         <Fill v-else v-slot="{ h }">
-          <TreemapChart :items="siteItems" :height="h" :min-label-area="3584" :rest-label="(n: number) => `其他 ${n} 个网站`" :empty-text="`近 7 天都没有网页记录`" @select="openSite" @menu="siteIdMenu" />
+          <TreemapChart :items="siteItems" :height="h" :min-label-area="3584" :rest-label="(n: number) => tn('ov.sites.others', n)" :empty-text="tx('ov.sites.none')" @select="openSite" @menu="siteIdMenu" />
         </Fill>
       </BCard>
 
       <!-- D · 应用排行 (+ 什么时候用的 when the list is short, §9.6) -->
       <ShrinkStack class="cd" :need="loaded && rankShown ? rankNeed(rankShown) : null" :need-max="rankNeedMax(rankShown)" :comp-need="lanesNeed(lanes.length)" :on="loaded && lanes.length >= 2">
-        <BCard title="应用排行" :description="`颜色 = 应用图标 · 刻度 = ${prevWord}`">
+        <BCard :title="tx('ov.rank.title')" :description="tx('ov.rank.desc', { ref: prevWord })">
           <template #right>
-            <button type="button" class="more" @click="router.push(`/apps?tab=apps&${periodLink}`)">全部<Icon name="right" :size="11" /></button>
+            <button type="button" class="more" @click="router.push(`/apps?tab=apps&${periodLink}`)">{{ tx("common.all") }}<Icon name="right" :size="11" /></button>
           </template>
           <Skeleton v-if="!loaded" height="100%" :radius="6" />
           <Fill v-else>
-            <AppRank :rows="rankRows" :total="total" :prev-label="prevWord" :app-count="appCount" :show-delta="vw >= 1200" :empty-text="`${words.noun}没有记录`" @select="openAppId" @menu="appIdMenu" />
+            <AppRank :rows="rankRows" :total="total" :prev-label="prevLabel" :app-count="appCount" :show-delta="vw >= 1200" :empty-text="noneText" @select="openAppId" @menu="appIdMenu" />
           </Fill>
         </BCard>
         <template #companion>
-          <BCard class="cl" title="什么时候用的" :description="isRange ? `这 ${rlen} 天${laneSlots.length < rlen ? '分成 ' + laneSlots.length + ' 段' : '每天'} · 颜色越深 = 用得越久` : isWeek ? '这周每天 · 颜色越深 = 那天用得越久' : '每个小时 · 颜色越深 = 那个小时用得越久'">
+          <BCard class="cl" :title="tx('ov.when.title')" :description="laneDesc">
             <AppLanes :lanes="lanes" :ticks="laneAxis.ticks" :slot-names="laneAxis.names" :future="laneAxis.future" :full="laneAxis.full" @select="openAppId" />
           </BCard>
         </template>
       </ShrinkStack>
 
       <!-- N · 应用走势 · 近 8 周 -->
-      <BCard class="cn" :title="isRange ? '应用走势' : '应用走势 · 近 8 周'" :description="isRange ? `这 ${rlen} 天分成 ${bump.windows.length} 段的名次 · 点大小 = 时长` : isWeek ? '每周名次 · 点大小 = 当周时长' : '滚动 7 天的名次 · 点大小 = 时长'" :foot="bump.mover ? `${bump.mover}` : ''" :foot-sub="bump.mover ? '变化最大' : ''">
+      <BCard class="cn" :title="tx(isRange ? 'ov.trend.title' : 'ov.trend.title8')" :description="bumpDesc" :foot="bump.mover" :foot-sub="bump.mover ? tx('ov.trend.mover') : ''">
         <Skeleton v-if="!loaded" height="100%" :radius="6" />
         <Fill v-else>
           <AppBump :lanes="bump.lanes" :windows="bump.windows" :ticks="bump.ticks" :live="bump.live" @select="openAppId" />
@@ -881,7 +986,7 @@ function openHour(date: string, hour: number) {
       </BCard>
 
       <!-- M · 近 12 月 -->
-      <BCard class="cm" title="近 12 月" :description="`每月日均 · 短横 = 去年同月`" :foot="monthFoot">
+      <BCard class="cm" :title="tx('ov.months.title')" :description="tx('ov.months.desc')" :foot="monthFoot">
         <template #meta>
           <span v-if="monthHead" class="mh tnum">{{ monthHead.text }}</span>
           <DeltaBadge v-if="monthHead?.delta" v-bind="monthHead.delta" />
@@ -945,7 +1050,7 @@ function openHour(date: string, hour: number) {
 .cf { grid-area: f; }
 .cn { grid-area: n; }
 .cm { grid-area: m; }
-.ov.compact :deep(.bc-h p) {
+.ov.compact > :not(.ca) :deep(.bc-h p) {
   display: none;
 }
 
@@ -959,6 +1064,11 @@ function openHour(date: string, hour: number) {
 /* narrow windows: PeriodNav's label already shows the date, so the left title would repeat it */
 @media (max-width: 1199px) {
   .tb-t {
+    display: none;
+  }
+}
+@media (max-width: 1439px) {
+  html:not(:lang(zh)) .tb-t {
     display: none;
   }
 }
@@ -1019,6 +1129,41 @@ function openHour(date: string, hour: number) {
   color: var(--foreground);
   font-weight: 500;
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+/* ---------------- A: the legend, one line; the longest names shrink first (grid tracks grow evenly to their content) ---------------- */
+.lgs {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, max-content);
+  justify-content: start;
+  gap: 12px;
+}
+.compact .lgs {
+  gap: 8px;
+}
+.lg {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.lg i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+/* bars of the range before while the picked one loads, like .ov.dim */
+.old {
+  opacity: 0.55;
+  transition: opacity 0.1s 0.15s;
+}
+/* the tooltip has up to 8 rows: it may cover the legend */
+.ca :deep(.fill) {
+  overflow: visible;
 }
 
 /* ---------------- I 洞察 ---------------- */

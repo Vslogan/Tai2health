@@ -4,6 +4,8 @@
 // into equal chunks for long ranges). Hover shows a shadcn tooltip card. Pure HTML; colours are CSS vars, so a palette
 // roll re-themes it instantly.
 import { computed } from "vue";
+import { t, tn } from "../../i18n";
+import { dateRange, dateText } from "../../i18n/fmt";
 import { durShort, hideTip, showTip, tip, tipRow, tipTitle } from "../../lib/charts";
 import { dur } from "../../lib/time";
 import { chunkDays, type DayRow } from "./usage";
@@ -33,9 +35,9 @@ function enter(e: MouseEvent, i: number) {
   showTip(
     e,
     tip(
-      tipTitle(end && end !== c.date ? `${c.date} – ${end.slice(5)}` : c.date),
-      tipRow(appColor.value, "应用", dur(c.app, true)),
-      c.web > 0 && tipRow("var(--web)", "网站", dur(c.web, true)),
+      tipTitle(end && end !== c.date ? dateRange(c.date, end, "iso") : dateText("date.iso", c.date)),
+      tipRow(appColor.value, t("common.apps"), dur(c.app, true)),
+      c.web > 0 && tipRow("var(--web)", t("common.sites"), dur(c.web, true)),
     ),
   );
 }
@@ -45,8 +47,8 @@ defineExpose({ total, active });
 <template>
   <div class="rb">
     <div class="bars" :style="{ height: height + 'px' }" @mouseleave="hideTip()">
-      <span v-if="loading" class="msg">载入中…</span>
-      <span v-else-if="!(max > 0)" class="msg">此范围没有记录</span>
+      <span v-if="loading" class="msg">{{ t("common.loading") }}</span>
+      <span v-else-if="!(max > 0)" class="msg">{{ t("set.range.none") }}</span>
       <template v-else>
         <span v-for="(c, i) in cols" :key="c.date" class="col" @mousemove="enter($event, i)">
           <i class="w" :style="{ height: h(c.web) }" />
@@ -55,7 +57,7 @@ defineExpose({ total, active });
       </template>
     </div>
     <div class="meta tnum">
-      <span>{{ loading ? "…" : `${active} 天有记录` }}</span>
+      <span>{{ loading ? "…" : tn("set.range.recorded", active) }}</span>
       <b>{{ loading ? "" : durShort(total) }}</b>
     </div>
   </div>

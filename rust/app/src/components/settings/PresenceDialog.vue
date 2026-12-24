@@ -8,10 +8,10 @@
 //
 // 标定流程：人坐在镜头前点「抓拍一帧」→ 把框拖到上半身大致范围 → 再拍一次并「记下参考值」→
 // 「立即检测」验证（应显示有人）。走开几十秒再点，应显示无人。
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { api, isTauri, type Presence, type PresenceCam, type PresenceSnapshot } from "../../lib/api";
 import { toast } from "../../lib/store";
-import { Button, Dialog, IconButton, Input } from "../ui";
+import { Button, Dialog, IconButton, Input, Switch } from "../ui";
 import Icon from "../Icon.vue";
 
 const props = defineProps<{ presence: Presence }>();
@@ -19,8 +19,17 @@ const open = defineModel<boolean>("open", { required: true });
 
 const p = computed(() => props.presence);
 const img = ref<HTMLImageElement | null>(null);
-/** 底图的 object URL（内存里的 PNG，关掉窗口就 revoke）。 */
+/**
+ * 底图的 `data:` URL。
+ *
+ * 用 data: 而不是 `URL.createObjectURL()`：外壳的 CSP 是
+ * `img-src 'self' data: taiicon: http://taiicon.localhost`，没有 `blob:`，
+ * 于是 object URL 画出来的 <img> 会被直接挡掉 —— 表现就是「拍完了却看不见预览」。
+ * 图片本来就是后端从内存里给过来的字节，编成 data URL 既不动 CSP 也不落盘。
+ */
 const shotUrl = ref("");
+/** 画面上这张是不是这一次新拍的（false = 沿用上一次留在内存里的那张）。 */
+const shotIsNew = ref(true);
 const busy = ref(false);
 const checking = ref(false);
 const snap = ref<PresenceSnapshot | null>(null);
@@ -30,15 +39,21 @@ const lastScore = ref<number | null>(null);
 
 const GHOST = "先点下面的「抓拍一帧」：摄像头只在这一刻被打开约 1~2 秒。";
 
-function revoke() {
-  if (!shotUrl.value) return;
-  URL.revokeObjectURL(shotUrl.value);
-  shotUrl.value = "";
+/** 字节 → base64。分块转，直接 `String.fromCharCode(...arr)` 在几十万字节时会把调用栈撑爆。 */
+function dataUrl(bytes: number[]): string {
+  const arr = Uint8Array.from(bytes);
+  let bin = "";
+  for (let i = 0; i < arr.length; i += 0x8000) {
+    bin += String.fromCharCode(...arr.subarray(i, i + 0x8000));
+  }
+  return `data:image/png;base64,${btoa(bin)}`;
 }
-function showShot(s: PresenceSnapshot) {
-  if (!s.png?.length) return;
-  revoke();
-  shotUrl.value = URL.createObjectURL(new Blob([new Uint8Array(s.png)], { type: "image/png" }));
+
+function showShot(png: number[], fresh = true) {
+  if (!png?.length) return false;
+  shotUrl.value = dataUrl(png);
+  shotIsNew.value = fresh;
+  return true;
 }
 
 async function grab() {
@@ -49,7 +64,8 @@ async function grab() {
     const s = await api.presenceSnapshot();
     snap.value = s;
     lastScore.value = s.score;
-    showShot(s);
+    showShot(s.png, true);
+    // 等图真正解码完再报「已抓拍」：不然提示出来了、画面还空着，看着像没拍成。
     await img.value?.decode().catch(() => {});
     toast(s.score > 0 ? `已抓拍，区域占比 ${(s.score * 100).toFixed(0)}%` : "已抓拍");
   } catch (e) {
@@ -65,8 +81,9 @@ async function check() {
   err.value = "";
   try {
     const s = await api.presenceCheck();
-    // 只更新判定结果，底图留着（没有底图时不显示画面，也不需要为此再开一次设备）。
-    snap.value = { png: [], width: 0, height: 0, score: s.score, state: s };
+    // 只更新判定结果，底图与宽高留着（没有底图时不显示画面，也不必为它再开一次设备）：
+    // 把 png 清成空数组会让画面上那张图「凭空消失」，而区域框还按老尺寸画着。
+    snap.value = { png: snap.value?.png ?? [], width: snap.value?.width ?? 0, height: snap.value?.height ?? 0, score: s.score, state: s };
     lastScore.value = s.score;
     toast(s.guess === "absent" ? "这一帧判为无人" : s.guess === "present" ? "这一帧判为有人" : "判不出来，请看下方原因");
   } catch (e) {
@@ -208,16 +225,26 @@ const ageText = computed(() => {
 
 watch(open, (v) => {
   if (!v) {
-    revoke();
+    // 关掉窗口就把画面从界面里丢掉（后端内存里那张还会留着，下次打开直接复用）。
+    shotUrl.value = "";
     snap.value = null;
     lastScore.value = null;
     err.value = "";
-  } else if (!cams.value.length) {
-    void loadCams(false);
+    return;
   }
+  if (!cams.value.length) void loadCams(false);
+  // 上一次拍的那张还在内存里就先画出来，免得重开一次窗口要再等一次摄像头。
+  void api
+    .presenceShot()
+    .then((sh) => {
+      if (!sh.png.length || !showShot(sh.png, false)) return;
+      err.value = "";
+      const prev = snap.value;
+      // 数值只在已经测过的时候跟着走（没有 Measurement 就留着「还没拍过」，不编一个假的出来）。
+      if (prev) snap.value = { ...prev, png: sh.png, width: sh.width, height: sh.height };
+    })
+    .catch(() => undefined);
 });
-
-onBeforeUnmount(revoke);
 </script>
 
 <template>
@@ -242,7 +269,7 @@ onBeforeUnmount(revoke);
               <span class="roi-l">{{ (p.Roi.W * 100).toFixed(0) }} × {{ (p.Roi.H * 100).toFixed(0) }}%</span>
               <i class="h nw" /><i class="h ne" /><i class="h sw" /><i class="h se" />
             </div>
-            <div v-if="shotUrl" class="hint">按住拖动即可重画区域</div>
+            <div v-if="shotUrl" class="hint">{{ shotIsNew ? "按住拖动即可重画区域" : "这是上一次抓拍留下的画面，点「抓拍一帧」取新的" }}</div>
           </div>
 
           <div class="row">
@@ -334,6 +361,19 @@ onBeforeUnmount(revoke);
             <p class="tip">
               每次复查就是「开设备 → 对焦 → 拍一张 → 关设备」，约 1~2 秒；其余时间摄像头是释放的。
               连着 3 次拍不成（被占用、驱动不给格式）就放弃这一轮，退回原来的「5 分钟无键鼠输入才算离开」，不会误停统计。
+            </p>
+          </div>
+
+          <div class="grp">
+            <h4><Icon name="sliders" :size="13" /> 调试</h4>
+            <label class="row">
+              <Switch v-model="p.DebugFrame" size="sm" />
+              <span>留最新一张完整画面（只在本机）</span>
+            </label>
+            <p class="tip">
+              开着它，每次抓到的<b>整帧原尺寸</b>画面会覆盖写到 <code>Data\Presence\last-frame.png</code>，
+              判错了可以直接看图对现场。这是排查用的例外：默认关，关掉本项或关掉整个功能都会把这张删掉，
+              平时依旧是一张图片都不落地。
             </p>
           </div>
         </div>

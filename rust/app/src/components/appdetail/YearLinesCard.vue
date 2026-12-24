@@ -4,16 +4,17 @@
 // line with "+4h 3m"; stops of >= 45 days inside this year read "停了 116 天". Title compares with last year at the
 // same date. End labels are pushed apart.
 import { computed } from "vue";
+import { t } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
 import type { DetailFacts, DetailStop } from "../../lib/api";
-import { showTip, tip, tipRow, tipTitle } from "../../lib/charts";
-import { dur, md, periodShort, verb, yearlyCumulative, ymdShort, type DetailKind } from "../../lib/detail";
+import { monthStep, showTip, tip, tipRow, tipTitle } from "../../lib/charts";
+import { dur, md, periodShort, yearlyCumulative, ymdShort } from "../../lib/detail";
 import { parseYmd, rangeOf, today, ymd, type Sel } from "../../lib/time";
 import DCard from "./DCard.vue";
 import Plot from "./Plot.vue";
 import { dark, doyOf, narrow, step, tlab, tw, type Drill, type FootPart, type Sh } from "./geo";
 
 const props = defineProps<{
-  kind: DetailKind;
   sel: Sel;
   color: string;
   day0: string;
@@ -26,7 +27,6 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ drill: [d: Drill] }>();
 
-const V = computed(() => verb(props.kind));
 const curves = computed(() => yearlyCumulative(props.day0, props.daily));
 /** Year shown thick = year of the period end. */
 const Y = computed(() => Number(props.pend.slice(0, 4)));
@@ -42,18 +42,19 @@ const at = (pts: [number, number][] | undefined, doy: number) => {
 /** The comparison date: today when this year is the current year, else Dec 31 of Y. */
 const doyNow = computed(() => (Y.value === endD.value.getFullYear() ? doyOf(endD.value) : doyOf(new Date(Y.value, 11, 31))));
 const nowV = computed(() => at(curves.value.get(Y.value), doyNow.value));
-const endLabel = computed(() => (Y.value === endD.value.getFullYear() ? md(endD.value) : "12/31"));
+const endLabel = computed(() => md(Y.value === endD.value.getFullYear() ? endD.value : new Date(Y.value, 11, 31)));
 
 const chip = computed(() => {
+  const ref = t(narrow.value ? "detail.year.last" : "period.prev.lastYearNow");
   const py = curves.value.get(Y.value - 1);
   if (py && py[py.length - 1][0] >= doyNow.value - 1 && at(py, doyNow.value) > 0) {
     const pv = at(py, doyNow.value);
     const d = nowV.value - pv;
-    if (Math.abs(d) <= 0.08 * Math.max(pv, 1)) return { t: "和去年同期差不多", up: false };
-    return { t: d > 0 ? `比去年同期多 ${dur(d)}` : `比去年同期少 ${dur(-d)}`, up: d > 0 };
+    if (Math.abs(d) <= 0.08 * Math.max(pv, 1)) return { text: t("cmp.same", { ref }), up: false };
+    return { text: t(d > 0 ? "cmp.more" : "cmp.less", { ref, dur: dur(Math.abs(d)) }), up: d > 0 };
   }
-  if (py) return { t: `去年这时还没${V.value}`, up: false };
-  return { t: `今年才开始${V.value}`, up: false };
+  if (py) return { text: t("detail.year.notYet.app"), up: false };
+  return { text: t("detail.year.new.app"), up: false };
 });
 
 interface L {
@@ -74,7 +75,7 @@ function layout(w: number, h: number): L {
   if (ymax - mx < ymax * 0.08) ymax += stp;
   const GLh = 44;
   const AXH = 16;
-  const RT = (props.kind === "site" ? 92 : 112) - (narrow.value ? 16 : 0);
+  const RT = narrow.value ? 96 : 112;
   const plotW = w - GLh - RT;
   const top = 10;
   const bot = h - AXH;
@@ -86,10 +87,12 @@ function layout(w: number, h: number): L {
     S.push({ t: "l", x1: GLh, x2: GLh + plotW, y1: y, y2: y, cls: v === 0 ? "axl" : "hgrid" });
     S.push({ t: "x", x: GLh - 5, y: y + 3.5, s: tlab(v), a: "end", cls: "ax" });
   }
+  const names = Array.from({ length: 12 }, (_, i) => dateText("date.m", new Date(2025, i, 1)));
+  const every = monthStep(names, plotW, w > 520 ? 1 : 2);
   for (let m = 1; m <= 12; m++) {
     const x = xd(doyOf(new Date(2025, m - 1, 1)) - 1);
     if (m > 1) S.push({ t: "l", x1: x, x2: x, y1: top, y2: bot, cls: "vgrid2" });
-    if (w > 520 || m % 2 === 1) S.push({ t: "x", x: x + plotW / 24, y: bot + 13, s: `${m}月`, a: "middle", cls: "ax" });
+    if ((m - 1) % every === 0) S.push({ t: "x", x: x + plotW / 24, y: bot + 13, s: names[m - 1], a: "middle", cls: "ax" });
   }
   const C = props.color;
   const first = props.day0 ? Number(props.day0.slice(0, 4)) : Y.value;
@@ -145,7 +148,8 @@ function layout(w: number, h: number): L {
     const add = at(yc, db) - at(yc, da);
     const right = x > GLh + plotW * 0.7;
     if (props.sel.period !== "year") {
-      const s = `${periodShort(props.sel)} +${dur(add)}`;
+      const full = `${periodShort(props.sel)} +${dur(add)}`;
+      const s = tw(full, 10.5) <= (right ? x - GLh : GLh + plotW - x) - 9 ? full : `+${dur(add)}`;
       const lx = x + (right ? -9 : 9);
       const ly = y + (right ? 16 : -7);
       const lw = tw(s, 10.5);
@@ -168,7 +172,7 @@ function layout(w: number, h: number): L {
       const y = yv(v);
       // under the flat stretch when there is room, else above it; skipped when it would sit on another label or be
       // wider than the stretch (the tooltip / footer still say it)
-      const s = `停了 ${st.days - 1} 天` + (st.ongoing ? "，到现在" : "");
+      const s = t(st.ongoing ? "detail.gapNow" : "apps.life.gap", { n: st.days - 1 });
       const sw_ = tw(s, 10);
       if (sw_ > xb - xa + 8) continue;
       const cx = (xa + xb) / 2;
@@ -183,17 +187,17 @@ function layout(w: number, h: number): L {
 
 const foot = computed<FootPart[]>(() => {
   const f = props.facts;
-  if (!f.first) return [`还没${V.value}过`];
+  if (!f.first) return [t("detail.never.app")];
   const yrs = curves.value.size;
-  const out: string[] = [`${ymdShort(f.first.slice(0, 10))} 第一次${V.value}`];
-  if (yrs > 1) out.push(`${yrs} 年一共 ${dur(f.total)}`);
+  const out: string[] = [t("detail.year.first.app", { date: ymdShort(f.first.slice(0, 10)) })];
+  if (yrs > 1) out.push(t("detail.year.total", { n: yrs, dur: dur(f.total) }));
   if (props.stops.length) {
     const g = props.stops.reduce((a, b) => (b.days > a.days ? b : a));
-    out.push(`${ymdShort(g.from)} 起停了 ${g.days - 1} 天` + (g.ongoing ? "，到现在" : ""));
+    out.push(t(g.ongoing ? "detail.year.gapNow" : "detail.year.gap", { date: ymdShort(g.from), n: g.days - 1 }));
   }
   const stopNow = props.stops.some((g) => g.ongoing);
-  if (!narrow.value && !stopNow && f.last30 < 60 && f.prev30 < 60) out.push(`最近 60 天几乎没${V.value}`);
-  return [out.join("，")];
+  if (!narrow.value && !stopNow && f.last30 < 60 && f.prev30 < 60) out.push(t("detail.year.hardly.app"));
+  return [out.join(t("common.factSep"))];
 });
 
 function onMove(L: L, x: number, _y: number, ev: MouseEvent) {
@@ -206,9 +210,9 @@ function onMove(L: L, x: number, _y: number, ev: MouseEvent) {
     .map((y) => {
       const p = curves.value.get(y);
       const last = p?.[p.length - 1][0] ?? 0;
-      return tipRow(y === Y.value ? props.color : null, `${y} 年`, doy <= last || y < Y.value ? dur(at(p, doy)) : "—", { strong: y === Y.value, muted: y !== Y.value });
+      return tipRow(y === Y.value ? props.color : null, t("date.ySp", { y }), doy <= last || y < Y.value ? dur(at(p, doy)) : "—", { strong: y === Y.value, muted: y !== Y.value });
     });
-  showTip(ev, tip(tipTitle(`到 ${d.getMonth() + 1}/${d.getDate()} 一共`), ...rows));
+  showTip(ev, tip(tipTitle(t("detail.year.tip", { date: md(d) })), ...rows));
 }
 function onTap(L: L, x: number) {
   const doy = Math.round(((x - L.GLh) / L.plotW) * 366);
@@ -220,10 +224,10 @@ function onTap(L: L, x: number) {
 </script>
 
 <template>
-  <DCard :desc="narrow ? `粗线 = ${Y} 年，灰线 = 往年` : `每年从 1 月 1 日起累计 · 粗线 = ${Y} 年，灰线 = 往年 · 平的一段 = 没${V}`" :foot="foot" :busy="busy">
+  <DCard :desc="t(narrow ? 'detail.year.desc.short' : 'detail.year.desc.app', { y: Y })" :foot="foot" :busy="busy">
     <template #title>
-      <span>{{ narrow ? `${Y} 年一共` : `${Y} 年到 ${endLabel} 一共${V}了` }} {{ dur(nowV) }}</span>
-      <span class="chip" :class="{ up: chip.up }">{{ narrow ? chip.t.replace("去年同期", "去年") : chip.t }}</span>
+      <span>{{ narrow ? t("detail.year.title.short", { y: Y, dur: dur(nowV) }) : t("detail.year.title.app", { y: Y, date: endLabel, dur: dur(nowV) }) }}</span>
+      <span class="chip" :class="{ up: chip.up }">{{ chip.text }}</span>
     </template>
     <template #default="{ w, h }">
       <template v-for="L in [layout(w, h)]" :key="'l'">

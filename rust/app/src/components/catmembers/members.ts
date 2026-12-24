@@ -1,14 +1,19 @@
 // 分类成员页 (design 16 §8) — page-local data shapes and wording shared by the catmembers cards.
 // Data comes from lib/categories (period words, merge keys, undo) + lib/catalog (period sums); nothing here talks to
 // the backend. Seconds everywhere; days "yyyy-MM-dd".
+import { t, tn } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
 import type { CatalogKind, MemberChange, NearItem } from "../../lib/api";
-import { itemKey, mergeItems, nameKey } from "../../lib/categories";
+import { itemKey, mergeItems, nItems, nameKey, type CatWords } from "../../lib/categories";
 import { shortName, type CatalogItem } from "../../lib/catalog";
-import { parseYmd, today } from "../../lib/time";
+import { today } from "../../lib/time";
 
 /** One members-table row: records with the same display name (+ §8.2 接替 pairs) merged, biggest record first. */
 export interface MRow {
   key: string;
+  /** "site" also for a website counted in an app category (its ids are codes then, see `siteCode`; those of windows are
+   *  `titleCode`s). */
+  kind: CatalogKind;
   /** `ids[0]` = icon / detail page; move them all. */
   ids: number[];
   name: string;
@@ -74,12 +79,15 @@ export function memberRows(items: CatalogItem[], known: Set<number>, changes: Me
     const others = m.items.filter((x) => nameKey(x.name) !== nameKey(big.name));
     const sub =
       m.ids.length > 1
-        ? `${m.ids.length} 个版本` + (others.length ? `（含 ${shortName(others[0].name)}）` : "")
+        ? others.length
+          ? tn("members.versionsWith", m.ids.length, { name: shortName(others[0].name) })
+          : tn("cat.hint.versions", m.ids.length)
         : big.sub && !nameKey(big.name).includes(nameKey(big.sub.replace(/\.exe$/i, "")))
           ? big.sub
           : "";
     return {
       key: m.key,
+      kind: m.kind,
       ids: m.ids,
       name: m.name,
       short: m.short,
@@ -109,14 +117,15 @@ export function nearRows(
     const its = n.ids.map((id) => byId.get(id)).filter((x): x is CatalogItem => !!x);
     const head = its[0];
     const via = shortName(nameOf(n.viaId));
-    const where = kind === "app" ? `在 ${via} 目录下` : `和 ${via} 同在 ${n.domain ?? ""}`.trim();
+    const where = kind === "app" ? t("cat.hint.dir", { dir: via }) : t("members.near.domain", { name: via, domain: n.domain ?? "" }).trim();
+    const count = n.ids.length < 2 ? "" : kind === "app" ? tn("members.near.nPrograms", n.ids.length) : nItems(kind, n.ids.length);
     return {
       key: head ? itemKey(head) : `n${n.id}`,
       ids: n.ids,
       name: n.name,
       short: shortName(n.name),
       iconFile: head?.iconFile ?? "",
-      sub: (n.ids.length > 1 ? `${n.ids.length} 个${kind === "app" ? "程序" : "网站"} · ` : "") + `${catName(n.catId)} · ${where}`,
+      sub: [count, catName(n.catId), where].filter(Boolean).join(" · "),
       period: its.reduce((s, x) => s + x.period, 0),
       prev: its.reduce((s, x) => s + x.prev, 0),
       total: n.total,
@@ -143,18 +152,18 @@ export function durx(sec: number): string {
 /** All-time totals: `1030h` (>= 10 h), else exact. */
 export const durBig = (sec: number) => (sec >= 36000 ? `${Math.round(sec / 3600)}h` : durx(sec));
 /** `2024/5/24`. */
-export const ymdText = (d: string) => (d ? `${+d.slice(0, 4)}/${+d.slice(5, 7)}/${+d.slice(8, 10)}` : "—");
+export const ymdText = (d: string) => (d ? dateText("date.ymdNum", d) : "—");
 /** Change-list date: `11/19` this year, `2025/5` before. */
 export function whenText(d: string, now: Date = today()): string {
-  if (!d) return "";
-  const x = parseYmd(d);
-  return x.getFullYear() === now.getFullYear() ? `${x.getMonth() + 1}/${x.getDate()}` : `${x.getFullYear()}/${x.getMonth() + 1}`;
+  return d ? dateText(+d.slice(0, 4) === now.getFullYear() ? "date.mdNum" : "date.ymNum", d) : "";
 }
-/** `早上 9 点` / `中午 12 点` / `下午 3 点` / `晚上 10 点`. */
+/** `早上 9 点` / `中午 12 点` / `下午 3 点` / `晚上 10 点`: 早上 lasts until noon here. */
 export function clockWord(h: number): string {
-  if (h < 12) return `早上 ${h} 点`;
-  if (h === 12) return "中午 12 点";
-  return `${h < 18 ? "下午" : "晚上"} ${h - 12} 点`;
+  if (h < 12) return t("clock.w.morning", { h });
+  if (h === 12) return t("clock.w.noon");
+  return t(h < 18 ? "clock.w.afternoon" : "clock.w.evening", { h: h - 12 });
 }
+/** 本期 column header. */
+export const nowHeader = (w: CatWords) => t("period.nowHead", { period: w.pw });
 /** 上期 column header: `上周这时` reads `上周同期` in a column (§8.3), the rest as the facts word. */
-export const prevHeader = (prev: string) => (prev === "上周这时" ? "上周同期" : prev);
+export const prevHeader = (w: CatWords) => (w.period === "week" && w.live ? t("period.prevHead.week") : t("period.prevHead", { period: w.prev }));

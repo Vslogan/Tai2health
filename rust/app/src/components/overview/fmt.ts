@@ -1,58 +1,65 @@
 // Copy + formatting helpers for the shadcn bento overview (design/11-shadcn-bento.md).
+import { t as tx, tn } from "../../i18n";
+import { dateRange, dateText, wd } from "../../i18n/fmt";
 import { dur, parseYmd, today, weekStart, ymd } from "../../lib/time";
 import { sd, type CRange } from "./data";
 
 /** "6h 39m" / "45m" / "8s". */
-export const durShort = (s: number) => dur(s, true).replace(/^(\d+)小时$/, "$1h");
+export const durShort = (s: number) => dur(s, true);
 /** Signed "+1h 12m" / "−20m". */
 export const signedDur = (s: number) => (s >= 0 ? "+" : "−") + durShort(Math.abs(s));
 export const hh2 = (h: number) => `${String(h).padStart(2, "0")}:00`;
 export const pctOf = (part: number, total: number) => (total > 0 ? Math.round((part / total) * 100) : 0);
 
 export function greeting(h = new Date().getHours()): string {
-  return h < 6 ? "夜深了" : h < 11 ? "早上好" : h < 13 ? "中午好" : h < 18 ? "下午好" : "晚上好";
+  return tx(`ov.greet.${h < 6 ? "night" : h < 11 ? "morning" : h < 13 ? "noon" : h < 18 ? "afternoon" : "evening"}`);
 }
 
-const WD = ["日", "一", "二", "三", "四", "五", "六"];
-export const weekdayOf = (date: string) => `周${WD[parseYmd(date).getDay()]}`;
-export const WEEK_SHORT = ["一", "二", "三", "四", "五", "六", "日"];
+/** 周一 */
+export const weekdayOf = (date: string) => wd(parseYmd(date).getDay(), "short");
+/** 12月3日 */
+export const md = (date: string): string => dateText("date.md", date);
 
-export function md(date: string): string {
-  const d = parseYmd(date);
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
+/** Which name a day has; "day" = its date. */
+export const dayId = (date: string, t = ymd(today())) => (date === t ? "today" : date === sd(t, -1) ? "yesterday" : date === sd(t, -2) ? "dayBefore" : "day");
+/** Which name a week has; "week" = its dates. */
+export function weekId(r: CRange): "thisWeek" | "lastWeek" | "week" {
+  const tw = ymd(weekStart(parseYmd(r.today)));
+  return r.start === tw ? "thisWeek" : r.start === sd(tw, -7) ? "lastWeek" : "week";
 }
 
 export function dayTitle(date: string, t = ymd(today())): string {
-  if (date === t) return "今天";
-  if (date === sd(t, -1)) return "昨天";
-  if (date === sd(t, -2)) return "前天";
-  const d = parseYmd(date);
-  const y = d.getFullYear() === parseYmd(t).getFullYear() ? "" : `${d.getFullYear()}年`;
-  return `${y}${d.getMonth() + 1}月${d.getDate()}日`;
+  const id = dayId(date, t);
+  return id === "day" ? dateText(date.slice(0, 4) === t.slice(0, 4) ? "date.md" : "date.ymd", date) : tx(`date.${id}`);
 }
 
 export function weekTitle(r: CRange): string {
-  const tw = ymd(weekStart(parseYmd(r.today)));
-  if (r.start === tw) return "本周";
-  if (r.start === sd(tw, -7)) return "上周";
-  const s = parseYmd(r.start);
-  const e = parseYmd(r.end);
-  const y = s.getFullYear() === parseYmd(r.today).getFullYear() ? "" : `${s.getFullYear()}年`;
-  return `${y}${s.getMonth() + 1}月${s.getDate()}日–${e.getMonth() === s.getMonth() ? "" : `${e.getMonth() + 1}月`}${e.getDate()}日`;
+  const id = weekId(r);
+  return id === "week" ? dateRange(r.start, r.end, "title", +r.today.slice(0, 4)) : tx(`period.name.${id}`);
 }
 
-/** noun = "今天"/"本周"/"12月3日"/"这 25 天"; prev = what Δ compares with ("昨天同时"/"上周同期"/"前一天"/"前 25 天"). */
-export function wordsOf(r: CRange): { noun: string; prev: string } {
+/** Words for the period and for what it is compared with. `noun` is a label (今天 / 本周 / 12月3日 / 这 25 天), the others go
+ *  into a sentence: `nounIn` the same period, `prev` what Δ compares with (昨天同时 / 上周同期 / 前一天 / 前 25 天), `prevName`
+ *  the whole previous period, for legends (昨天 / 上周). */
+export interface Words { noun: string; nounIn: string; prev: string; prevName: string }
+export function wordsOf(r: CRange): Words {
+  const same = (noun: string, nounIn: string, prev: string): Words => ({ noun, nounIn, prev, prevName: prev });
   if (r.mode === "range") {
     const n = r.days.length;
-    return { noun: `这 ${n} 天`, prev: `前 ${n} 天` };
+    return same(tn("period.name.days", n), tn("period.in.days", n), tn("period.prev.days", n));
   }
   if (r.mode === "week") {
-    const n = weekTitle(r);
-    return { noun: n, prev: n === "本周" ? (r.live ? "上周同期" : "上周") : n === "上周" ? "上上周" : "前一周" };
+    const noun = weekTitle(r);
+    const id = weekId(r);
+    if (id === "week") return same(noun, tx("period.in.range", { range: noun }), tx("period.prev.prevWeek"));
+    if (id === "lastWeek") return same(noun, tx("period.in.lastWeek"), tx("period.prev.weekBeforeLast"));
+    return { noun, nounIn: tx("period.in.thisWeek"), prev: tx(r.live ? "period.prev.lastWeekSame" : "period.prev.lastWeek"), prevName: tx("period.prev.lastWeek") };
   }
-  const n = dayTitle(r.anchor, r.today);
-  return { noun: n, prev: n === "今天" ? "昨天同时" : n === "昨天" ? "前天" : "前一天" };
+  const noun = dayTitle(r.anchor, r.today);
+  const id = dayId(r.anchor, r.today);
+  if (id === "day") return same(noun, tx("period.in.date", { date: noun }), tx("period.prev.dayBefore"));
+  if (id === "today") return { noun, nounIn: tx("period.in.today"), prev: tx("period.prev.yesterdaySame"), prevName: tx("period.prev.yesterday") };
+  return same(noun, tx(`period.in.${id}`), tx(id === "yesterday" ? "period.prev.twoDaysAgo" : "period.prev.dayBefore"));
 }
 
 /** Category data colour as a CSS variable (09-shadcn-random §2: categories use --chart-1..8 by their stable position in
@@ -69,7 +76,7 @@ export function catVar(id: number, order: number[]): string {
 export function deltaOf(cur: number, base: number | null | undefined, title?: string, minAbs = 120): { dir: "up" | "down" | "flat"; text: string; title?: string } | null {
   if (base == null || !(base > 0)) return null;
   const d = cur - base;
-  if (Math.abs(d) < minAbs || Math.abs(d) / base < 0.03) return { dir: "flat", text: "持平", title };
+  if (Math.abs(d) < minAbs || Math.abs(d) / base < 0.03) return { dir: "flat", text: tx("ui.delta.same"), title };
   const p = Math.round((Math.abs(d) / base) * 100);
   return { dir: d > 0 ? "up" : "down", text: p >= 1000 ? `${d > 0 ? "+" : "−"}${durShort(Math.abs(d))}` : `${d > 0 ? "+" : "−"}${p}%`, title };
 }
@@ -106,17 +113,16 @@ export const hourNum = (h: number) => {
 };
 /** "8–24 点" / "9–次日 2 点". */
 export function spanText(s: Span, approx = false): string {
-  const a = Math.round(s.first);
-  const b = Math.round(s.last);
-  return `${approx ? "约 " : ""}${hourNum(a)}–${b > 24 ? "次日 " : ""}${hourNum(b)} 点`;
+  const hours = tx(Math.round(s.last) > 24 ? "clock.hoursNext" : "clock.hours", { a: hourNum(s.first), b: hourNum(s.last) });
+  return approx ? tx("clock.about", { hours }) : hours;
 }
 export const spanHours = (s: Span) => Math.max(1, Math.round(s.last) - Math.round(s.first));
 
 /** Signed duration in words: "多 2h 31m" / "少 20m" / "差不多". */
 export function moreLess(cur: number, base: number, eps = 300): { dir: "up" | "down" | "flat"; text: string } {
   const d = cur - base;
-  if (Math.abs(d) < eps) return { dir: "flat", text: "差不多" };
-  return { dir: d > 0 ? "up" : "down", text: `${d > 0 ? "多" : "少"} ${durShort(Math.abs(d))}` };
+  if (Math.abs(d) < eps) return { dir: "flat", text: tx("cmp.cell.same") };
+  return { dir: d > 0 ? "up" : "down", text: tx(d > 0 ? "cmp.cell.more" : "cmp.cell.less", { dur: durShort(Math.abs(d)) }) };
 }
 
 // ------------------------------------------------------------------ site labels
@@ -133,7 +139,7 @@ export function siteLabel(s: { alias?: string | null; title?: string | null; dom
   const host = dom.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
   if (dom && (IPV4.test(host) || host === "localhost" || host.includes(":"))) return dom;
   const t = (s.title ?? "").trim();
-  if (!t || /^[\d\s.]+$/.test(t)) return dom || t || "未知网站";
+  if (!t || /^[\d\s.]+$/.test(t)) return dom || t || tx("common.unknownSite");
   // a title the tracker built from host parts that reads like machinery ("Signin Ap-northeast-1",
   // "Googlevideo Rr1---sn-…"): a word with a digit + hyphen, or a long dashed word → the site's own domain
   // (the last two labels, "amazon.com"; three for short second-level names like "com.cn")
@@ -146,11 +152,4 @@ export function siteLabel(s: { alias?: string | null; title?: string | null; dom
 }
 
 /** Range title for the top bar: "11月20日 – 12月14日" (years when not this year). */
-export function rangeTitle(r: CRange): string {
-  const y = parseYmd(r.today).getFullYear();
-  const s = parseYmd(r.start);
-  const e = parseYmd(r.end);
-  const full = s.getFullYear() !== y || e.getFullYear() !== y;
-  const f = (d: Date) => `${full ? `${d.getFullYear()}年` : ""}${d.getMonth() + 1}月${d.getDate()}日`;
-  return `${f(s)} – ${f(e)}`;
-}
+export const rangeTitle = (r: CRange): string => dateRange(r.start, r.end, "long", +r.today.slice(0, 4));

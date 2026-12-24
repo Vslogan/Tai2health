@@ -8,12 +8,14 @@ import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import AppIcon from "../AppIcon.vue";
 import ChartShell from "./ChartShell.vue";
+import { t as tx, tn } from "../../i18n";
 import { type CatalogKind } from "../../lib/api";
 import { chartWindow, durShort, LS_KEYS } from "../../lib/catalog";
-import { hideTip, showTip, tip, tipIconTitle, tipRow } from "../../lib/charts";
+import { hideTip, showTip, textPx, tip, tipIconTitle, tipRow } from "../../lib/charts";
+import { corner } from "../../lib/corners";
 import { state } from "../../lib/store";
 import type { Sel } from "../../lib/time";
-import { ITEM_WORD, openItem, periodFacts, usageOf, useChartData, windowWord, type Item } from "./chartData";
+import { openItem, periodFacts, usageOf, useChartData, windowIn, windowWord, type Item } from "./chartData";
 
 const props = withDefaults(
   defineProps<{
@@ -29,8 +31,7 @@ const router = useRouter();
 const pf = computed(() => periodFacts(props.sel));
 const win = computed(() => chartWindow(props.sel, 30));
 const winWord = computed(() => windowWord(pf.value, 30));
-const item = computed(() => ITEM_WORD[props.kind]);
-const title = computed(() => (props.kind === "site" ? "零碎网站有多少" : "零碎程序有多少"));
+const winIn = computed(() => windowIn(pf.value, 30));
 
 interface Dot { item: Item; m: number; sec: number; per: number }
 interface Data { all: Dot[]; hidden: number }
@@ -97,9 +98,8 @@ const sumSec = (ds: Dot[]) => ds.reduce((a, d) => a + d.sec, 0);
 const usedN = computed(() => (data.value?.all ?? []).filter((d) => d.per > 0).length);
 
 const desc = computed(() => {
-  const n = data.value?.all.length ?? 0;
-  const solid = pf.value.long ? "" : ` · 实色 = ${pf.value.word}用过（${usedN.value} 个）`;
-  return `${winWord.value}用过的 ${n} 个${item.value} · 一个图标 = 一个${item.value} · 越往右用得越久${solid}`;
+  const all = tn(`apps.swarm.desc.${props.kind}`, data.value?.all.length ?? 0, { period: winIn.value });
+  return pf.value.long ? all : `${all} · ${tx("apps.swarm.solid", { period: pf.value.within, n: usedN.value })}`;
 });
 const foot = computed(() => {
   const d = data.value;
@@ -107,15 +107,13 @@ const foot = computed(() => {
   const z = zones.value;
   const tot = Math.max(1, sumSec(d.all));
   const share = Math.round((100 * sumSec(z[2])) / tot);
-  let s = z[2].length
-    ? `${z[2].length} 个${item.value}占了 ${share}% 的时间；${z[0].length} 个加起来才 ${durShort(sumSec(z[0]))}`
-    : `没有用到 5 小时的${item.value}；${z[0].length} 个加起来才 ${durShort(sumSec(z[0]))}`;
-  if (props.kind === "app" && z[0].length) s += "，多半是后台或装完就没再开";
-  if (d.hidden) s += ` · ${d.hidden} 个不到 1 分钟的没算`;
-  return s;
+  const big = z[2].length ? tn(`apps.swarm.big.${props.kind}`, z[2].length, { p: share }) : tx(`apps.swarm.noBig.${props.kind}`);
+  const small = z[0].length ? tn(props.kind === "app" ? "apps.swarm.smallWhy" : "apps.swarm.small", z[0].length, { dur: durShort(sumSec(z[0])) }) : "";
+  const s = [big, small].filter(Boolean).join(tx("common.semiSep"));
+  return d.hidden ? `${s} · ${tn("apps.swarm.tiny", d.hidden)}` : s;
 });
 
-const LAB = ["零碎 · 不到 10m", "一般 · 10m–5h", "大头 · 5h 以上"];
+const LAB = ["apps.swarm.zone.small", "apps.swarm.zone.mid", "apps.swarm.zone.big"] as const;
 const IS = 14;
 const ST = 15.5;
 const AXH = 16;
@@ -131,6 +129,16 @@ function scale(pw: number) {
   const xl = (m: number) => GLx + (plotW * (lg(m) - lg(L0))) / (lg(L1) - lg(L0));
   return { all, L0, L1, plotW, xl };
 }
+/** The head of a zone: its name, the number and the time; what does not fit is left out. */
+function zoneHead(k: number, list: Dot[], room: number) {
+  const full = tx(LAB[k]);
+  // a narrow zone keeps only the first word: "Large" of "Large · over 5h"
+  const name = textPx(full, "400 10.5px") <= room ? full : full.split(" · ")[0];
+  const n = tn(`apps.nItems.${props.kind}`, list.length);
+  const sum = tx("apps.swarm.sum", { dur: durShort(sumSec(list)) });
+  const toN = textPx(name, "400 10.5px") + 8 + textPx(n, "600 11px");
+  return { name, n: toN <= room ? n : "", sum: toN + 4 + textPx(sum, "400 10.5px") <= room ? sum : "" };
+}
 function layout(pw: number, ph: number) {
   const { all, L0, L1, plotW, xl } = scale(pw);
   const base = ph - AXH - 3;
@@ -139,7 +147,7 @@ function layout(pw: number, ph: number) {
     [L0, CUT[0]],
     [CUT[0], CUT[1]],
     [CUT[1], L1],
-  ].map(([a, b], k) => ({ k, xa: xl(a), xb: xl(b), list: zones.value[k] }));
+  ].map(([a, b], k) => ({ k, xa: xl(a), xb: xl(b), list: zones.value[k], head: zoneHead(k, zones.value[k], xl(b) - xl(a) - (k === 0 ? 4 : 8)) }));
   const draw = folded.value ? all.filter((d) => d.m >= CUT[0]) : all;
   const maxlvl = Math.max(0, Math.floor((base - TOPZ - IS) / 2 / ST));
   const lvls = [0];
@@ -184,29 +192,29 @@ function layout(pw: number, ph: number) {
 const faded = computed(() => (state.dark ? 0.5 : 0.4));
 function dotTip(ev: MouseEvent, d: Dot) {
   const rows = [tipIconTitle(d.item.name, d.item.iconFile, props.kind), tipRow(null, winWord.value, durShort(d.sec), { strong: true })];
-  if (!pf.value.long) rows.push(tipRow(null, pf.value.word, d.per > 0 ? durShort(d.per) : "没用", { muted: d.per <= 0 }));
+  if (!pf.value.long) rows.push(tipRow(null, pf.value.word, d.per > 0 ? durShort(d.per) : tx("apps.notUsed"), { muted: d.per <= 0 }));
   showTip(ev, tip(...rows));
 }
 const open = (it: Item) => openItem(router, it.kind, it.id, props.sel);
 </script>
 
 <template>
-  <ChartShell ref="shell" :title="title" :desc="desc" :foot="foot" :busy="loading">
+  <ChartShell ref="shell" :title="tx(`apps.swarm.title.${kind}`)" :desc="desc" :foot="foot" :busy="loading">
     <template v-if="small.length" #right>
-      <button type="button" class="chipb" @click="toggleFold">{{ folded ? "展开" : "收起" }}这 {{ small.length }} 个</button>
+      <button type="button" class="chipb" @click="toggleFold">{{ tx(folded ? "apps.swarm.unfold" : "apps.swarm.fold", { n: small.length }) }}</button>
     </template>
     <template #default="{ w, h }">
-      <div v-if="data && !data.all.length" class="empty">{{ winWord }}还没有{{ item }}记录</div>
+      <div v-if="data && !data.all.length" class="empty">{{ tx(`apps.chart.none.${kind}`, { period: winIn }) }}</div>
       <template v-else-if="data">
         <template v-for="L in [layout(w, h)]" :key="'l'">
           <svg class="sw" :width="w" :height="h">
             <template v-for="z in L.zs" :key="z.k">
-              <rect v-if="z.k === 0" :x="z.xa - 6" :y="TOPZ - 6" :width="z.xb - z.xa + 6" :height="L.base - TOPZ + 6" rx="5" class="zone" />
+              <rect v-if="z.k === 0" :x="z.xa - 6" :y="TOPZ - 6" :width="z.xb - z.xa + 6" :height="L.base - TOPZ + 6" :rx="corner(5)" class="zone" />
               <line v-else :x1="z.xa" :x2="z.xa" y1="0" :y2="L.base" class="zl" />
               <text class="rv" :x="z.xa + (z.k === 0 ? 0 : 6)" y="11">
-                <tspan class="m">{{ LAB[z.k] }}</tspan>
-                <tspan dx="8" class="b">{{ z.list.length }} 个</tspan>
-                <tspan dx="4" class="m">共 {{ durShort(sumSec(z.list)) }}</tspan>
+                <tspan class="m">{{ z.head.name }}</tspan>
+                <tspan v-if="z.head.n" dx="8" class="b">{{ z.head.n }}</tspan>
+                <tspan v-if="z.head.sum" dx="4" class="m">{{ z.head.sum }}</tspan>
               </text>
             </template>
             <template v-for="t in L.ticks" :key="t.t">
@@ -222,8 +230,8 @@ const open = (it: Item) => openItem(router, it.kind, it.id, props.sel);
             :style="{ left: L.zs[0].xa - 6 + 'px', top: TOPZ - 6 + 'px', width: L.zs[0].xb - L.zs[0].xa + 6 + 'px', height: L.base - TOPZ + 6 + 'px' }"
             @click="toggleFold"
           >
-            <span><b>{{ small.length }} 个</b><span class="m">加起来 {{ durShort(sumSec(small)) }}</span></span>
-            <span class="m">已收起 · 点这里展开</span>
+            <span><b>{{ tn(`apps.nItems.${kind}`, small.length) }}</b><span class="m">{{ tx("apps.swarm.sumFold", { dur: durShort(sumSec(small)) }) }}</span></span>
+            <span class="m">{{ tx("apps.swarm.folded") }}</span>
           </button>
           <button
             v-for="ic in L.icons"

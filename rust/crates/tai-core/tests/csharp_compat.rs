@@ -2,7 +2,7 @@
 //! without changing its shape. Set `TAI_CSHARP_DB` to a real `data.db` to run.
 
 use chrono::NaiveDate;
-use tai_core::Db;
+use tai_core::db::{Db, RUST_TABLES};
 
 #[test]
 fn reads_and_extends_csharp_database() {
@@ -47,15 +47,15 @@ fn reads_and_extends_csharp_database() {
     assert_eq!(stored, "2026-06-01 09:00:00");
     drop(db);
 
-    // Table definitions are untouched (only indexes and the Rust-only `LinkLogModels` table were added; 1.x never
-    // reads tables it does not know), so C# can still open it.
+    // Table definitions are untouched (only indexes and the Rust-only tables were added; 1.x never reads tables it
+    // does not know), so C# can still open it.
     let after: Vec<(String, String)> = {
         let c = rusqlite::Connection::open(&path).unwrap();
         let mut s = c.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").unwrap();
         s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
     };
     let added: Vec<&str> = after.iter().filter(|t| !before.contains(t)).map(|t| t.0.as_str()).collect();
-    assert!(added.iter().all(|n| *n == "LinkLogModels"), "unexpected new tables: {added:?}");
-    let kept: Vec<(String, String)> = after.into_iter().filter(|t| t.0 != "LinkLogModels").collect();
+    assert!(added.iter().all(|n| RUST_TABLES.contains(n)), "unexpected new tables: {added:?}");
+    let kept: Vec<(String, String)> = after.into_iter().filter(|t| !RUST_TABLES.contains(&t.0.as_str())).collect();
     assert_eq!(before, kept);
 }
