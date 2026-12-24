@@ -15,8 +15,9 @@ import { langs, t, tn } from "../i18n";
 import T from "../i18n/T";
 import { dateText } from "../i18n/fmt";
 import { api, type AppInfo, type CategoryImport, type Config } from "../lib/api";
-import { state, fail, loadCategories, saveConfig, setLive, SYSTEM_FONT, toast } from "../lib/store";
+import { state, applySkin, fail, loadCategories, saveConfig, setLive, SYSTEM_FONT, toast } from "../lib/store";
 import { applyCorners, canSquircle, CORNER } from "../lib/corners";
+import { effectiveSkin, skinFullName } from "../lib/skins";
 import { confirm, copyText } from "../lib/ui";
 import { openLegacyImport } from "../lib/legacy";
 import { backupLine, everyText, fileSize } from "../lib/backup";
@@ -30,7 +31,7 @@ import StringList from "../components/StringList.vue";
 import SettingSection from "../components/settings/SettingSection.vue";
 import SettingRow from "../components/settings/SettingRow.vue";
 import CornerSample from "../components/settings/CornerSample.vue";
-import ThemePicker from "../components/settings/ThemePicker.vue";
+import SkinPicker from "../components/settings/SkinPicker.vue";
 import DateRange from "../components/settings/DateRange.vue";
 import LinkGroups from "../components/settings/LinkGroups.vue";
 import PresenceDialog from "../components/settings/PresenceDialog.vue";
@@ -94,7 +95,12 @@ watch(
     if (!c || !old || syncing) return;
     // Theme and language should feel instant.
     const g = state.config?.General;
-    const instant = !!g && (g.Theme !== c.General.Theme || g.Language !== c.General.Language);
+    const instant =
+      !!g &&
+      (g.Theme !== c.General.Theme ||
+        g.ThemeSkin !== c.General.ThemeSkin ||
+        g.DarkThemeSkin !== c.General.DarkThemeSkin ||
+        g.Language !== c.General.Language);
     schedule(c, instant ? 60 : 300);
   },
   { deep: true },
@@ -159,6 +165,39 @@ const MORE = range(30);
 const awayMinutes = computed<SelectOption<number>[]>(() => [1, 3, 5, 10, 15, 30].map((n) => ({ value: n, label: t("common.nMin", { n }) })));
 
 const ZOOMS: SegOption<number>[] = [100, 110, 125].map((v) => ({ value: v, label: `${v}%` }));
+const themes = computed<SegOption<number>[]>(() => [0, 1, 2].map((v) => ({ value: v, label: themeName(v) })));
+/** Dark flag from cfg.Theme (not lagging state.dark) so a card click right after a theme click hits the right slot. */
+const pickerDark = computed(() => {
+  const m = cfg.value?.General.Theme ?? 2;
+  return m === 1 || (m === 2 && state.dark);
+});
+/** True only when both light and dark slots resolve to Tai default (the logo palette). */
+const defaultSkinActive = computed(() => {
+  const g = cfg.value?.General;
+  return effectiveSkin(g?.ThemeSkin, g?.DarkThemeSkin, false) === "" && effectiveSkin(g?.ThemeSkin, g?.DarkThemeSkin, true) === "";
+});
+/** SkinPicker model for the active light/dark slot. */
+const skinSlot = computed<string>({
+  get: () => {
+    const g = cfg.value?.General;
+    return effectiveSkin(g?.ThemeSkin, g?.DarkThemeSkin, pickerDark.value);
+  },
+  set: (v) => {
+    if (!cfg.value) return;
+    // Preview immediately; persistence runs through the cfg watcher above (60ms instant branch).
+    if (pickerDark.value) cfg.value.General.DarkThemeSkin = v || "default";
+    else cfg.value.General.ThemeSkin = v;
+    applySkin(cfg.value.General.ThemeSkin, cfg.value.General.DarkThemeSkin, pickerDark.value);
+  },
+});
+const colorSchemeDesc = computed(() => {
+  const g = cfg.value?.General;
+  const lf = effectiveSkin(g?.ThemeSkin, g?.DarkThemeSkin, false);
+  const df = effectiveSkin(g?.ThemeSkin, g?.DarkThemeSkin, true);
+  const light = skinFullName(lf, false) || t("set.colorScheme.default");
+  const dark = skinFullName(df, true) || t("set.colorScheme.default");
+  return t("set.colorScheme.d", { light, dark });
+});
 
 // ------------------------------------------------------------------ corners (外观)
 const cornerShapes = computed<SegOption[]>(() => (["round", "squircle"] as const).map((v) => ({ value: v, label: t(`set.corner.${v}`) })));
@@ -822,7 +861,7 @@ const saveText = computed(() => t(saving.value ? "set.saving" : savedFlash.value
           :accent="SECTION_ACCENT.appearance"
           :title="t('set.sec.appearance')"
           :description="t('set.desc.appearance')"
-          :footer="t('set.foot.appearance')"
+          :footer="t(defaultSkinActive ? 'set.foot.appearance' : 'set.foot.appearanceSkin')"
         >
           <SettingRow
             icon="moon"
@@ -830,7 +869,16 @@ const saveText = computed(() => t(saving.value ? "set.saving" : savedFlash.value
             :description="cfg.General.Theme === 2 ? t('set.theme.dSystem') : t('set.theme.d', { theme: themeName(cfg.General.Theme) })"
             :keywords="t('set.theme.kw')"
           >
-            <template #control><ThemePicker v-model="cfg.General.Theme" /></template>
+            <template #control><Segmented v-model="cfg.General.Theme" :options="themes" size="sm" /></template>
+          </SettingRow>
+          <SettingRow
+            icon="palette"
+            align-top
+            :label="t('set.colorScheme')"
+            :description="colorSchemeDesc"
+            :keywords="t('set.colorScheme.kw')"
+          >
+            <template #control><SkinPicker v-model="skinSlot" :dark="pickerDark" /></template>
           </SettingRow>
           <SettingRow icon="monitor" :label="t('set.zoom')" :description="t('set.zoom.d')" :keywords="t('set.zoom.kw')">
             <template #control><Segmented v-model="cfg.General.UiZoom" :options="ZOOMS" size="sm" /></template>
@@ -1227,7 +1275,7 @@ const saveText = computed(() => t(saving.value ? "set.saving" : savedFlash.value
             </template>
             <template #control>
               <Button size="sm" :loading="backingUp || state.backup?.running" @click="backupNow">{{ t("set.backup.now") }}</Button>
-              <Switch :model-value="cfg.Backup.IsEnabled" @update:model-value="setBackup" />
+              <Switch :model-value="cfg.Backup.IsEnabled" size="sm" @update:model-value="setBackup" />
             </template>
           </SettingRow>
           <SettingRow v-if="cfg.Backup.Folder" icon="folder" :label="t('set.backup.to')" :keywords="t('set.backup.kw')">

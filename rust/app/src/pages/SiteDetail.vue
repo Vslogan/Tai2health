@@ -313,17 +313,17 @@ function afterChange() {
 
 /* colours the mocks use beyond the shadcn tokens */
 .sdp {
-  --sd-up: #c2410c;
-  --sd-bar-q: #d4d4d8;
-  --sd-zone: #f6f6f7;
+  --sd-up: var(--skin-cmp-up, #c2410c);
+  --sd-bar-q: var(--skin-bar-q, #d4d4d8);
+  --sd-zone: var(--skin-zone, #f6f6f7);
   height: 100%;
   min-height: 0;
   background: var(--background);
 }
 html.dark .sdp {
-  --sd-up: #fb923c;
-  --sd-bar-q: #52525b;
-  --sd-zone: #121214;
+  --sd-up: var(--skin-cmp-up, #fb923c);
+  --sd-bar-q: var(--skin-bar-q, #52525b);
+  --sd-zone: var(--skin-zone, #121214);
 }
 
 /* one screen: padding 12, gap 8; left column 296 (252 < 1200, 340 >= 1800); right A : B = 56 : 44 (mock vA) */

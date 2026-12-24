@@ -433,6 +433,10 @@ export interface Config {
     IsStartatboot: boolean;
     Theme: number;
     ThemeColor: string;
+    /** Light skin family id ("" = Tai default; see lib/skins.ts). */
+    ThemeSkin: string;
+    /** Dark override: "" = pair with ThemeSkin, "default" = Tai default dark, else a family id. */
+    DarkThemeSkin: string;
     IsSaveWindowSize: boolean;
     WindowWidth: number;
     WindowHeight: number;

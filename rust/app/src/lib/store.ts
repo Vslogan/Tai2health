@@ -8,6 +8,7 @@ import { backupWarning } from "./backup";
 import { errText } from "./err";
 import { logError } from "./errlog";
 import { refreshDay, today, ymd } from "./time";
+import { SKIN_VARIANTS, effectiveSkin } from "./skins";
 import { langs, setLang, t as tx } from "../i18n";
 
 export const state = reactive({
@@ -174,10 +175,25 @@ function applyTheme() {
   root.classList.remove("custom-accent");
   root.style.removeProperty("--user-accent");
   root.style.removeProperty("--accent"); // old code set it inline; it would shadow the alias
+  applySkin();
+}
+
+const SKIN_CLASSES = [...new Set(SKIN_VARIANTS.map((s) => `skin-${s.family}`))];
+/** Apply `skin-<family>` on <html> for the effective light/dark skin (charts.ts MutationObserver re-reads tokens). */
+export function applySkin(light?: string, darkOverride?: string, dark?: boolean) {
+  const g = state.config?.General;
+  const fam = effectiveSkin(light ?? g?.ThemeSkin, darkOverride ?? g?.DarkThemeSkin, dark ?? state.dark);
+  const root = document.documentElement;
+  const next = fam ? `skin-${fam}` : "";
+  for (const cls of SKIN_CLASSES) {
+    if (cls !== next && root.classList.contains(cls)) root.classList.remove(cls);
+  }
+  if (next && !root.classList.contains(next)) root.classList.add(next);
 }
 
 media.addEventListener("change", applyTheme);
 watch(() => state.config?.General.Theme, applyTheme);
+watch([() => state.config?.General.ThemeSkin, () => state.config?.General.DarkThemeSkin], () => applySkin());
 
 // ------------------------------------------------------------------ font (#296)
 

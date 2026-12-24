@@ -22,22 +22,22 @@
 /* Categories page tokens (16 mock CSS): hatch lines / background, the 已归类 bar, drop target */
 :root {
   --cat-hatch: #a1a1aa;
-  --cat-hatchbg: #f4f4f5;
+  --cat-hatchbg: var(--skin-hatchbg, #f4f4f5);
   --cat-hatch-op: 0.65;
   --cat-cov: #52525b;
-  --cat-unc-fill: #f1f1f3;
-  --cat-zone: #f6f6f7;
+  --cat-unc-fill: var(--skin-unc-fill, #f1f1f3);
+  --cat-zone: var(--skin-zone, #f6f6f7);
   --cat-drop: color-mix(in oklab, var(--primary) 9%, var(--card));
   --cat-dropb: var(--primary);
   --cat-sel: color-mix(in oklab, var(--primary) 7%, var(--card));
 }
 html.dark {
   --cat-hatch: #52525b;
-  --cat-hatchbg: #121215;
+  --cat-hatchbg: var(--skin-hatchbg, #121215);
   --cat-hatch-op: 0.6;
   --cat-cov: #a1a1aa;
-  --cat-unc-fill: #1f1f23;
-  --cat-zone: #1c1c1f;
+  --cat-unc-fill: var(--skin-unc-fill, #1f1f23);
+  --cat-zone: var(--skin-zone, #1c1c1f);
   --cat-drop: color-mix(in oklab, var(--primary) 16%, var(--card));
   --cat-sel: color-mix(in oklab, var(--primary) 12%, var(--card));
 }

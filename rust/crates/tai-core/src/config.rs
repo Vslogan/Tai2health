@@ -12,6 +12,10 @@ pub struct General {
     /// 0 = light, 1 = dark, 2 = follow system (new in the Rust version).
     pub theme: i32,
     pub theme_color: String,
+    /// Light skin family id (#434): "" = Tai default (rules in `lib/skins.ts`).
+    pub theme_skin: String,
+    /// Dark override (#434): "" = pair with `theme_skin`, "default" = Tai default dark, else a family id.
+    pub dark_theme_skin: String,
     pub is_save_window_size: bool,
     pub window_width: f64,
     pub window_height: f64,
@@ -132,6 +136,8 @@ impl Default for General {
             is_startatboot: false,
             theme: 0,
             theme_color: "#2b20d9".into(),
+            theme_skin: String::new(),
+            dark_theme_skin: String::new(),
             is_save_window_size: false,
             window_width: 815.0,
             window_height: 585.0,
@@ -1084,6 +1090,16 @@ mod tests {
         // new in 2.0
         assert!(!c.behavior.is_url_white_list && c.behavior.url_white_list.is_empty());
         assert!(out.contains(r#""IsURLWhiteList":false,"URLWhiteList":[]"#), "{out}");
+    }
+
+    #[test]
+    fn theme_skin_defaults() {
+        let c: Config = serde_json::from_str(r#"{"General":{"Theme":2}}"#).unwrap();
+        assert_eq!((c.general.theme_skin.as_str(), c.general.dark_theme_skin.as_str()), ("", ""));
+        let c: Config = serde_json::from_str(r#"{"General":{"ThemeSkin":"catppuccin","DarkThemeSkin":"github"}}"#).unwrap();
+        assert_eq!((c.general.theme_skin.as_str(), c.general.dark_theme_skin.as_str()), ("catppuccin", "github"));
+        let out = serde_json::to_string(&c).unwrap();
+        assert!(out.contains(r#""ThemeSkin":"catppuccin","DarkThemeSkin":"github""#), "{out}");
     }
 
     /// #392: geometry is stored only when it changed, a minimized / tiny size is ignored, maximized is kept apart

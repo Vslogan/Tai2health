@@ -88,7 +88,7 @@ filter drag grip plus minus plus-circle minus-circle check check-circle x x-circ
 copy edit trash eye eyeoff pin bookmark user users bell palette code terminal message briefcase book gamepad music video image mouse keyboard
 cpu monitor database shield lock power settings sliders menu more loader refresh download upload calendar coffee compass wand rocket app home file inbox dot.
 
-Internal: `useIndicator(container, active)` — sliding indicator used by TopBar / Segmented / Tabs.
+Internal: `useIndicator(container, active, { vertical })` — sliding indicator for TopBar / Segmented / Tabs and SkinPicker (`vertical` = 2-D grid).
 
 Types (`./types`): `Size`, `ButtonVariant`, `BadgeVariant`, `SegOption`, `TabOption`, `SelectOption`, `Column`, `SortState`, `MeterSegment`.
 

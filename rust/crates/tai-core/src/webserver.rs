@@ -4,6 +4,8 @@
 //! extensions keep working:
 //! - extension -> Tai: JSON `{Url, Title, Icon, Duration, ActiveTime}` or `ping`
 //! - Tai -> extension: `sleep` / `wake`
+//!
+//! Web pages are turned away, see [`let_in`].
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,8 +16,11 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Local};
 use parking_lot::Mutex;
 use serde::Deserialize;
+use tungstenite::handshake::server::{ErrorResponse, Request};
+use tungstenite::http::StatusCode;
 use tungstenite::{Message, WebSocket};
 
+use crate::diag::{clip, scrub_urls, Throttle};
 use crate::tracker::Shared;
 use crate::web_gate::Page;
 
@@ -162,22 +167,50 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>
     }
 }
 
+/// Whether to accept this connection, or the status and the reason to refuse it.
+///
+/// A browser says in `Origin` who connects, and a page cannot change that: `chrome-extension://…`, `moz-extension://…`,
+/// or the address of the page (`null` for a file or a sandboxed frame). Pages must not get in, they could send made-up
+/// records. Programs on this PC send no `Origin`, they could write to the database as well.
+fn let_in(req: &Request) -> Result<(), (StatusCode, String)> {
+    if req.uri().path() != PATH {
+        return Err((StatusCode::NOT_FOUND, "wrong path".into()));
+    }
+    // More than one is no browser.
+    for origin in req.headers().get_all("origin") {
+        let origin = String::from_utf8_lossy(origin.as_bytes());
+        let scheme = origin.split_once("://").map_or("", |(s, _)| s);
+        // Safari has `safari-web-extension`.
+        if !scheme.to_ascii_lowercase().ends_with("-extension") {
+            return Err((StatusCode::FORBIDDEN, format!("a web page, {}", clip(&scrub_urls(&origin), 100))));
+        }
+    }
+    Ok(())
+}
+
+/// A page can try again and again: one line an hour for each, and for a few of them only.
+fn log_refused(why: &str) {
+    static LOG: Mutex<Option<Throttle>> = Mutex::new(None);
+    if let Some(n) = LOG.lock().get_or_insert_with(|| Throttle::new(Duration::from_secs(3600), 5)).check(why, Instant::now()) {
+        log::warn!("websocket connection refused: {why}{}", if n > 0 { format!(" ({n} more)") } else { String::new() });
+    }
+}
+
 fn handle_client(stream: TcpStream, shared: Arc<Shared>, stop: Arc<AtomicBool>, clients: Clients) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let browser = browser_at(&stream);
-    let ws = match tungstenite::accept_hdr(stream, |req: &tungstenite::handshake::server::Request, resp| {
-        if req.uri().path() == PATH {
-            Ok(resp)
-        } else {
-            let mut r = tungstenite::handshake::server::ErrorResponse::new(Some("not found".into()));
-            *r.status_mut() = tungstenite::http::StatusCode::NOT_FOUND;
-            Err(r)
-        }
+    let ws = match tungstenite::accept_hdr(stream, |req: &Request, resp| {
+        let_in(req).map(|()| resp).map_err(|(status, why)| {
+            log_refused(&why);
+            let mut r = ErrorResponse::new(None);
+            *r.status_mut() = status;
+            r
+        })
     }) {
         Ok(ws) => Arc::new(Client { ws: Mutex::new(ws), outbox: Mutex::new(Vec::new()) }),
         Err(e) => {
-            log::debug!("websocket handshake: {}", crate::diag::clip(&e.to_string(), 200));
+            log::debug!("websocket handshake: {}", clip(&e.to_string(), 200));
             return;
         }
     };
@@ -230,7 +263,7 @@ fn handle_client(stream: TcpStream, shared: Arc<Shared>, stop: Arc<AtomicBool>, 
         list.retain(|c| !Arc::ptr_eq(c, &ws));
         list.len()
     };
-    log::info!("browser extension disconnected: {} ({left} connected)", crate::diag::clip(&reason, 160));
+    log::info!("browser extension disconnected: {} ({left} connected)", clip(&reason, 160));
 }
 
 /// The browser at the other end, as a [`crate::filter::process_key`]. None when that is no browser we know (a security
@@ -516,6 +549,89 @@ mod tests {
         assert_eq!(db.web_totals(today, today).unwrap().0, 7);
         drop(ws);
         server.stop();
+    }
+
+    fn asks(path: &str, origins: &[&str]) -> Request {
+        let mut r = tungstenite::http::Request::builder().uri(path);
+        for o in origins {
+            r = r.header("Origin", *o);
+        }
+        r.body(()).unwrap()
+    }
+
+    /// What the browsers sent, taken from real ones: Chrome and Edge 159, Firefox 130 and 162.
+    #[test]
+    fn only_extensions_and_programs_are_let_in() {
+        for ok in ["chrome-extension://haindjpnimcbkeapbimdchehboaiefbh", "moz-extension://1ee6659d-0ff4-4c1c-b522-d8c33e8452ea", "safari-web-extension://A-1", "Chrome-Extension://a"] {
+            assert_eq!(let_in(&asks(PATH, &[ok])), Ok(()), "{ok}");
+        }
+        assert_eq!(let_in(&asks(PATH, &[])), Ok(()), "a program");
+        assert_eq!(let_in(&asks("/other", &[])).unwrap_err().0, StatusCode::NOT_FOUND);
+        let pages = [
+            "http://localhost:5173",
+            "https://example.com",
+            "null",
+            "",
+            "file://",
+            "chrome-extension",
+            "https://chrome-extension",
+            "https://x.com/chrome-extension://a",
+            "https://a-extension://b",
+            "chrome-extension.example.com",
+        ];
+        for page in pages {
+            assert_eq!(let_in(&asks(PATH, &[page])).unwrap_err().0, StatusCode::FORBIDDEN, "{page}");
+        }
+        for two in [["chrome-extension://a", "https://example.com"], ["https://example.com", "chrome-extension://a"]] {
+            assert_eq!(let_in(&asks(PATH, &two)).unwrap_err().0, StatusCode::FORBIDDEN, "{two:?}");
+        }
+        // The log names the page, but nothing more of its address.
+        assert_eq!(let_in(&asks(PATH, &["https://u:pw@example.com/secret?x=1"])).unwrap_err().1, "a web page, https://example.com/…");
+        assert!(let_in(&asks(PATH, &[&format!("https://{}.com", "a".repeat(5000))])).unwrap_err().1.len() < 200);
+    }
+
+    /// A page is turned away before anything it says is read, the extension next to it goes on.
+    #[test]
+    fn a_web_page_cannot_connect() {
+        use tungstenite::client::IntoClientRequest;
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let shared = Shared::new(db.clone(), std::env::temp_dir(), Config::default());
+        let mut server = WebServer::start_on(shared, 0).unwrap();
+        let connect = |origin: &str| {
+            let mut r = format!("ws://127.0.0.1:{}{PATH}", server.port()).into_client_request().unwrap();
+            r.headers_mut().insert("Origin", origin.parse().unwrap());
+            tungstenite::connect(r)
+        };
+        let now = Local::now().timestamp();
+        let msg = |secs: i64| Message::text(format!(r#"{{"Url":"https://docs.rs/a","Title":"A","Icon":"","Duration":{secs},"ActiveTime":{now}}}"#));
+        let (mut ws, _) = connect("chrome-extension://haindjpnimcbkeapbimdchehboaiefbh").unwrap();
+        for page in ["http://localhost:5173", "null"] {
+            match connect(page) {
+                Err(tungstenite::Error::Http(r)) => assert_eq!(r.status(), StatusCode::FORBIDDEN, "{page}"),
+                other => panic!("{page}: {other:?}"),
+            }
+        }
+        assert_eq!(server.client_count(), 1);
+        ws.send(msg(7)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let today = Local::now().date_naive();
+        assert_eq!(db.web_totals(today, today).unwrap().0, 7);
+        drop(ws);
+        server.stop();
+    }
+
+    #[test]
+    fn a_page_that_keeps_trying_does_not_fill_the_log() {
+        let logs = crate::diag::testlog::capture(|| {
+            for _ in 0..50 {
+                log_refused("a web page, https://again.example");
+            }
+            for i in 0..50 {
+                log_refused(&format!("a web page, https://{i}.example"));
+            }
+        });
+        assert!((1..=5).contains(&logs.len()), "{logs:?}");
+        assert!(logs[0].starts_with("WARN websocket connection refused: a web page, https://"), "{logs:?}");
     }
 
     /// An import must not lose records: once this returns, a client that keeps sending changes nothing any more.

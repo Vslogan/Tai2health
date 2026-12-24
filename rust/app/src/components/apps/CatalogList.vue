@@ -1406,12 +1406,12 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
   box-shadow: var(--shadow-card);
   font-size: 12px;
   /* list-only colours (mock final.png): orange for 多 / 倍 / 新来的, a warm tint for selected rows */
-  --cmp-up: #c2410c;
-  --row-sel: #fff4ed;
+  --cmp-up: var(--skin-cmp-up, #c2410c);
+  --row-sel: var(--skin-row-sel, #fff4ed);
 }
 .clist.dark {
-  --cmp-up: #fb923c;
-  --row-sel: #2a1a10;
+  --cmp-up: var(--skin-cmp-up, #fb923c);
+  --row-sel: var(--skin-row-sel, #2a1a10);
 }
 .tb2 {
   position: relative;
