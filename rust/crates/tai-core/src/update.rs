@@ -8,8 +8,11 @@ use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-const LATEST: &str = "https://api.github.com/repos/woijfwefw/Tai/releases/latest";
-const RELEASES: &str = "https://github.com/woijfwefw/Tai/releases";
+// 本分支的更新检查指向**自己的仓库**（Vslogan/Tai2health）：安装包、更新说明都发在这里。
+// 上游（woijfwefw/Tai）的版本号会被我们让开一位：本分支的版本永远是 `x.y.9n`（如上游 2.6.1 → 我们 2.6.91），
+// 所以「上游也发布过同号版本」不会让用户以为已经是最新的。
+const LATEST: &str = "https://api.github.com/repos/Vslogan/Tai2health/releases/latest";
+const RELEASES: &str = "https://github.com/Vslogan/Tai2health/releases";
 /// In `Data/`, next to the config.
 pub const STATE_FILE: &str = "update-state.json";
 
