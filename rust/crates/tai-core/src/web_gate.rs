@@ -387,6 +387,7 @@ mod tests {
                 sleep_watch: true,
                 paused: false,
                 fullscreen: false,
+                presence_absent: false,
             });
             self.shared.update_web_gate(self.now, self.engine.asleep_since(), self.engine.last_gap());
             self.shared.write_settled_pages(self.now, self.engine.settled());

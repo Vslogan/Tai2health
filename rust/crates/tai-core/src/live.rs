@@ -168,7 +168,8 @@ mod tests {
             self.now = now;
             let foreground = app.map(|p| Observed { process: p.into(), exe_path: String::new(), trackable: true, title: None });
             let idle_ms = (now - self.input).num_milliseconds() as u64;
-            let segs = self.engine.tick(&Observation { now, foreground, idle_ms, locked: false, audio_playing: false, sleep_watch: true, paused: false, fullscreen: false });
+            // 摄像头在座检测只在真追踪里生效，这里固定 false
+            let segs = self.engine.tick(&Observation { now, foreground, idle_ms, locked: false, audio_playing: false, sleep_watch: true, paused: false, fullscreen: false, presence_absent: false });
             commit(&self.shared, &mut self.runs, now, Ticked::of(&mut self.engine, segs));
         }
 

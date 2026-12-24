@@ -841,6 +841,10 @@ pub fn merged_config(src_dir: &Path, current: &Config) -> Option<Config> {
             ..current.behavior.clone()
         },
         reminders: current.reminders.clone(),
+        // 本分支的三节在 1.x 的文件里没有，导入时原样留着，别把它们清空
+        presence: current.presence.clone(),
+        health: current.health.clone(),
+        alarm: current.alarm.clone(),
         backup: current.backup.clone(),
         live: current.live.clone(),
     })

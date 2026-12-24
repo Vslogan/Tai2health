@@ -921,7 +921,7 @@ mod tests {
             }
             stop.store(n == 100, Ordering::SeqCst);
             let fg = Observed { process: "testapp".into(), exe_path: r"C:\nowhere\testapp.exe".into(), trackable: true, title: None };
-            Observation { now: t0 + chrono::Duration::seconds(n), foreground: Some(fg), idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, fullscreen: false }
+            Observation { now: t0 + chrono::Duration::seconds(n), foreground: Some(fg), idle_ms: 0, locked: false, audio_playing: false, sleep_watch, paused, fullscreen: false, presence_absent: false }
         });
         let a = shared.db.app_by_name("testapp").unwrap().expect("stored when it could be");
         assert!(a.total_time >= 60, "{}", a.total_time);

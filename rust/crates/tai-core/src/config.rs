@@ -986,16 +986,6 @@ impl Config {
         flag("presence watch", old.presence.is_enabled, self.presence.is_enabled);
         flag("health reminders", old.health.is_enabled, self.health.is_enabled);
         flag("alarm", old.alarm.is_enabled, self.alarm.is_enabled);
-        if old.health.rules != self.health.rules {
-            let on = |r: &Rules| Rules::IDS.iter().filter(|id| r.get(id).is_some_and(|x| x.is_enabled)).count();
-            out.push(format!("health rules {} -> {} on", on(&old.health.rules), on(&self.health.rules)));
-        }
-        if old.health.style != self.health.style {
-            out.push(format!("health style '{}'@{} -> '{}'@{}", old.health.style.form, old.health.style.anchor, self.health.style.form, self.health.style.anchor));
-        }
-        if old.health.quiet.dnd != self.health.quiet.dnd {
-            out.push(format!("do-not-disturb {} -> {} windows", old.health.quiet.dnd.len(), self.health.quiet.dnd.len()));
-        }
         flag("update check at startup", og.check_update_on_start, ng.check_update_on_start);
         flag("squircle corners", og.is_squircle, ng.is_squircle);
         flag("live strip", old.live.strip, self.live.strip);
@@ -1013,6 +1003,18 @@ impl Config {
         list("url whitelist entries", &ob.url_white_list, &nb.url_white_list);
         list("overlay apps", &ob.overlay_process_list, &nb.overlay_process_list);
         list("apps without titles", &ob.title_ignore_process_list, &nb.title_ignore_process_list);
+        // 本分支自己的健康提醒（放在两个闭包之后：`flag` / `list` 占着 `out` 的可变借用，
+        // 闭包还没用完就直接 out.push 会被借用检查打回 E0499）
+        if old.health.rules != self.health.rules {
+            let on = |r: &Rules| Rules::IDS.iter().filter(|id| r.get(id).is_some_and(|x| x.is_enabled)).count();
+            out.push(format!("health rules {} -> {} on", on(&old.health.rules), on(&self.health.rules)));
+        }
+        if old.health.style != self.health.style {
+            out.push(format!("health style '{}'@{} -> '{}'@{}", old.health.style.form, old.health.style.anchor, self.health.style.form, self.health.style.anchor));
+        }
+        if old.health.quiet.dnd != self.health.quiet.dnd {
+            out.push(format!("do-not-disturb {} -> {} windows", old.health.quiet.dnd.len(), self.health.quiet.dnd.len()));
+        }
         if ob.away_ms() != nb.away_ms() {
             out.push(format!("away after {} -> {} min", ob.away_ms() / 60_000, nb.away_ms() / 60_000));
         }

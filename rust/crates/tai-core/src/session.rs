@@ -669,7 +669,7 @@ mod tests {
         e.tick(&o);
         // 2 分钟没碰键鼠，第 120 秒摄像头确认无人
         let mut segs = run(&mut e, "10:00:01", 119, |ob, i| {
-            ob.foreground = Some(Observed { process: "a".into(), exe_path: "x".into(), trackable: true });
+            ob.foreground = Some(Observed { process: "a".into(), exe_path: "x".into(), trackable: true, title: None });
             ob.idle_ms = i as u64 * 1000;
         });
         assert_eq!(e.state(), State::Tracking, "没到 5 分钟也没标定结论时照常计时");
@@ -714,7 +714,7 @@ mod tests {
         let mut e = Engine::new();
         e.tick(&obs("10:00:00", Some("a")));
         let mut segs = run(&mut e, "10:00:01", 300, |o, i| {
-            o.foreground = Some(Observed { process: "a".into(), exe_path: "x".into(), trackable: true });
+            o.foreground = Some(Observed { process: "a".into(), exe_path: "x".into(), trackable: true, title: None });
             o.idle_ms = i as u64 * 1000;
             o.audio_playing = true;
         });
