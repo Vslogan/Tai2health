@@ -10,6 +10,7 @@ import AppIcon from "../AppIcon.vue";
 import Icon from "../Icon.vue";
 import { useIconColor } from "../../lib/iconColor";
 import { hideTip, showTip, tip, tipTitle, tipSub } from "../../lib/charts";
+import { corner } from "../../lib/corners";
 import type { Glyph, Insight, Subject } from "./insights";
 
 const props = defineProps<{
@@ -151,9 +152,9 @@ const viz = computed(() => {
     <span v-if="!noViz" class="vs" :style="{ width: vw + 'px' }">
       <svg v-if="viz" class="vz" :width="vw" :height="vh" :viewBox="`0 0 ${vw} ${vh}`" aria-hidden="true">
         <template v-if="viz.kind === 'pair'">
-          <rect x="0" :y="viz.y0" :width="viz.now" :height="viz.bh" rx="1.5" :fill="vizColor" />
+          <rect x="0" :y="viz.y0" :width="viz.now" :height="viz.bh" :rx="corner(1.5)" :fill="vizColor" />
           <rect v-if="viz.live && viz.now > 4" :x="viz.now - 4" :y="viz.y0" width="4" :height="viz.bh" class="live" />
-          <rect x="0" :y="viz.y1" :width="viz.usual" :height="viz.bh" rx="1.5" class="usual" />
+          <rect x="0" :y="viz.y1" :width="viz.usual" :height="viz.bh" :rx="corner(1.5)" class="usual" />
         </template>
         <template v-else-if="viz.kind === 'spark14'">
           <path v-if="viz.gap" :d="viz.gap" fill="none" :stroke="vizColor" stroke-width="1" stroke-dasharray="1.5 2" stroke-opacity="0.45" />

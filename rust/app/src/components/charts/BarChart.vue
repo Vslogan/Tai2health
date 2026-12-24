@@ -44,12 +44,14 @@
  * Emits: select(index)  click on a category      hover(index | null)
  */
 import { computed, ref } from "vue";
+import { t as tx } from "../../i18n";
 import Chart from "../Chart.vue";
 import {
   ANIM, DIM, TICK_FS, appleValueAxis, avgMarkLine, compactNum, cssColor, durAxis, durShort, hideTip, onColor, showTip, sparseInterval,
   echartsIcon, iconRadius, iconRefFile, iconRefKind, tip, tipRow, tipTitle, tokens, type ChartRow, type ChartSeries,
 } from "../../lib/charts";
 import AppIcon from "../AppIcon.vue";
+import { corner } from "../../lib/corners";
 
 const props = withDefaults(
   defineProps<{
@@ -93,7 +95,6 @@ const props = withDefaults(
     rowHeight: 16,
     barSize: 28,
     height: "100%",
-    emptyText: "这段时间没有记录",
   },
 );
 const emit = defineEmits<{ select: [index: number]; hover: [index: number | null] }>();
@@ -119,13 +120,13 @@ const totals = computed(() => cats.value.map((_, i) => series.value.reduce((a, s
 const empty = computed(() => !series.value.some((s) => s.values.some((v) => v !== 0)));
 const showLegend = computed(() => (props.legend ?? (props.stacked || series.value.length > 1)) && !empty.value);
 const multiple = computed(() => !props.stacked && series.value.length > 1);
-const r = computed(() => props.radius ?? (n.value > 40 ? 2 : n.value <= 12 ? 6 : 4));
+const r = computed(() => corner(props.radius ?? (n.value > 40 ? 2 : n.value <= 12 ? 6 : 4)));
 const titleOf = (i: number) => props.titles?.[i] ?? cats.value[i];
 
 function tipHtml(i: number): string {
   if (i < 0 || i >= n.value || isFuture(i)) return "";
   const rows = series.value.map((s) => tipRow(s.css, s.label, fmt(s.values[i]), { icon: s.icon, kind: s.kind }));
-  const total = series.value.length > 1 && props.stacked ? tipRow(null, "合计", fmt(totals.value[i]), { strong: true }) : "";
+  const total = series.value.length > 1 && props.stacked ? tipRow(null, tx("common.total"), fmt(totals.value[i]), { strong: true }) : "";
   return tip(tipTitle(titleOf(i)), ...rows, total);
 }
 
@@ -284,7 +285,7 @@ const hStyle = computed(() => ({
     @hover="(e) => emit('hover', e ? e.dataIndex : null)"
   />
   <div v-else class="hb" :class="{ inside: labels === 'inside', slotted: !!$slots.label }" :style="hStyle">
-    <div v-if="empty" class="hb-empty">{{ emptyText }}</div>
+    <div v-if="empty" class="hb-empty">{{ emptyText ?? tx('common.noRecords') }}</div>
     <template v-else>
       <div class="hb-rows" @mouseleave="onRowLeave">
         <div

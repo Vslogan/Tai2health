@@ -3,22 +3,24 @@
 // day axis (第二天 · 2–3 天 · 4–7 天 · 8–30 天 · 一个月以上 zones with counts), the period's gaps in ink; a dashed arm
 // marks "现在已经 88 天没用" when it has been idle for 2+ days.
 import { computed } from "vue";
+import { t, tn } from "../../i18n";
 import { showTip, tip, tipRow, tipSub, tipTitle } from "../../lib/charts";
-import { periodShort, verb, ymdShort, type DetailKind } from "../../lib/detail";
+import { periodShort, ymdShort } from "../../lib/detail";
 import { rangeOf, today, ymd, type Sel } from "../../lib/time";
 import DCard from "./DCard.vue";
 import Plot from "./Plot.vue";
-import { daysBetween, dark, plusDays, rng, tw, type FootPart, type Sh } from "./geo";
+import { daysBetween, dark, plusDays, rng, say, tw, type FootPart, type Sh } from "./geo";
 
-const props = defineProps<{ kind: DetailKind; sel: Sel; color: string; day0: string; daily: number[]; busy?: boolean }>();
-const V = computed(() => verb(props.kind));
-const BN: [string, number, number][] = [
-  ["第二天", 1, 1],
-  ["2–3 天", 2, 3],
-  ["4–7 天", 4, 7],
-  ["8–30 天", 8, 30],
-  ["一个月以上", 31, 99999],
+const props = defineProps<{ sel: Sel; color: string; day0: string; daily: number[]; busy?: boolean }>();
+/** [id of the name, from, to] in days */
+const BN: [1 | 2 | 3 | 4 | 5, number, number][] = [
+  [1, 1, 1],
+  [2, 2, 3],
+  [3, 4, 7],
+  [4, 8, 30],
+  [5, 31, 99999],
 ];
+const zone = (id: (typeof BN)[number][0]) => t(`detail.gaps.zone.${id}`);
 /** [day of the second use, gap in days] */
 const iv = computed<[string, number][]>(() => {
   const used: string[] = [];
@@ -62,17 +64,18 @@ function layout(w: number, h: number): L {
   const AXH = 16;
   const bot = h - AXH - 34;
   const nn = Math.max(1, iv.value.length);
-  BN.forEach(([lb, a, b], i) => {
+  BN.forEach(([id, a, b], i) => {
     const x0 = xl(a - 0.5);
     if (x0 >= GL + plotW) return;
     const x1 = Math.min(xl(Math.min(b + 0.5, xmax)), GL + plotW);
     if (i) S.push({ t: "l", x1: x0, x2: x0, y1: top - 16, y2: bot + 4, cls: "vgrid2" });
-    S.push({ t: "x", x: (x0 + x1) / 2, y: top - 6, s: lb, a: "middle", cls: "ax b" });
+    if (tw(zone(id), 10) <= x1 - x0 + 8) S.push({ t: "x", x: (x0 + x1) / 2, y: top - 6, s: zone(id), a: "middle", cls: "ax b" });
     const c = bins.value[i];
     if (c) {
       // full label when the zone is wide enough, else just the count
-      const full = `${c} 次 · ${Math.round((100 * c) / nn)}%`;
-      const s = tw(full, 10.5) <= x1 - x0 - 4 ? full : tw(`${c} 次`, 10.5) <= x1 - x0 - 2 ? `${c} 次` : "";
+      const count = tn("common.nTimes", c);
+      const full = `${count} · ${Math.round((100 * c) / nn)}%`;
+      const s = tw(full, 10.5) <= x1 - x0 - 4 ? full : tw(count, 10.5) <= x1 - x0 - 2 ? count : "";
       if (s) S.push({ t: "x", x: (x0 + x1) / 2, y: bot + 16, s, a: "middle", cls: "val" });
     }
   });
@@ -96,19 +99,19 @@ function layout(w: number, h: number): L {
     S.push({ t: "l", x1: GL, x2: xa, y1: ya, y2: ya, stroke: props.color, sw: 1.4, dash: "4 3" });
     S.push({ t: "l", x1: xa, x2: xa, y1: top, y2: ya, stroke: props.color, sw: 1.4, dash: "4 3" });
     S.push({ t: "c", cx: xa, cy: ya, r: 3.5, fill: props.color });
-    S.push({ t: "x", x: xa - 8, y: ya - 5, s: `现在已经 ${curGap.value} 天没${V.value}`, a: "end", cls: "pk b halo", fill: props.color });
+    S.push({ t: "x", x: xa - 8, y: ya - 5, s: t("detail.gaps.now.app", { n: curGap.value }), a: "end", cls: "pk b halo", fill: props.color });
   }
-  for (const d of [1, 2, 3, 7, 14, 30, 90, 180, 365]) if (d < xmax / 1.1) S.push({ t: "x", x: xl(d), y: h - 3, s: d < 365 ? `${d} 天` : "1 年", a: "middle", cls: "ax" });
+  for (const d of [1, 2, 3, 7, 14, 30, 90, 180, 365]) if (d < xmax / 1.1) S.push({ t: "x", x: xl(d), y: h - 3, s: d < 365 ? t("detail.gaps.tick", { n: d }) : t("detail.gaps.tickYear"), a: "middle", cls: "ax" });
   return { shapes: S, xl, GL, plotW, xmax };
 }
 
 const foot = computed<FootPart[]>(() => {
   const n = iv.value.length;
-  if (!n) return [`只${V.value}过一天`];
+  if (!n) return [t("detail.gaps.once.app")];
   const mx = Math.max(...iv.value.map(([, x]) => x));
   const out: FootPart[] = [];
-  if (curGap.value >= 2) out.push("已经", { b: String(curGap.value) }, `天没${V.value}` + (curGap.value > mx ? "，比以前任何一次都久" : "") + " · ");
-  out.push(`${n} 次里 ${bins.value[0]} 次是第二天又${V.value}了 · 最长隔了 ${mx - 1} 天`);
+  if (curGap.value >= 2) out.push(...say(t(curGap.value > mx ? "detail.gaps.idleMax.app" : "detail.gaps.idle.app", { n: curGap.value })), " · ");
+  out.push(tn("detail.gaps.foot.app", n, { m: bins.value[0], days: tn("common.nDays", mx - 1) }));
   return out;
 });
 
@@ -123,18 +126,18 @@ function onMove(L: L, x: number, _y: number, ev: MouseEvent) {
   showTip(
     ev,
     tip(
-      tipTitle(`隔 ${BN[i][0]}再${V.value}`),
-      tipRow(props.color, "全部记录", `${inZone.length} 次`, { strong: true }),
-      tipRow(null, periodShort(props.sel), pz ? `${pz} 次` : "没有", { muted: true }),
-      !!last && tipSub(`最近一次 ${ymdShort(last[0])}，隔了 ${last[1]} 天`),
+      tipTitle(t("detail.gaps.tip.app", { gap: zone(BN[i][0]) })),
+      tipRow(props.color, t("detail.allRecords"), tn("common.nTimes", inZone.length), { strong: true }),
+      tipRow(null, periodShort(props.sel), pz ? tn("common.nTimes", pz) : t("detail.none"), { muted: true }),
+      !!last && tipSub(tn("detail.gaps.last", last[1], { date: ymdShort(last[0]) })),
     ),
   );
 }
 </script>
 
 <template>
-  <DCard :desc="`全部记录 · 一根线 = 两次之间隔的天数，越密越常${V} · 黑线 = ${periodShort(sel)}`" :foot="foot" :busy="busy">
-    <template #title>隔几天{{ V }}一次</template>
+  <DCard :desc="t('detail.gaps.desc.app', { period: periodShort(sel) })" :foot="foot" :busy="busy">
+    <template #title><span>{{ t("detail.gaps.title.app") }}</span></template>
     <template #default="{ w, h }">
       <template v-for="L in [layout(w, h)]" :key="'l'">
         <Plot :w="w" :h="h" :shapes="L.shapes" @move="(x, y, ev) => onMove(L, x, y, ev)" />

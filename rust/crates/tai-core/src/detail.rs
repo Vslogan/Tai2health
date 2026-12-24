@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{fmt_dt, parse_dt, Db};
 use crate::filter::{is_background_app, is_local_site};
+use crate::i18n::tr;
 use crate::models::{App, WebSite};
 use crate::store::{link_hour_rows, merged_days, merged_hours, row_app, HOUR_CAP};
 use crate::web::{row_site, SITE_COLS};
@@ -379,7 +380,7 @@ pub struct PageRow {
     pub section: String,
 }
 
-/// Page section: `/` (root), `/video` (first path segment) or `@动态` (a sub-domain). `label` = the tab
+/// Page section: `/` (root), `/video` (first path segment) or `@t` (a sub-domain). `label` = the tab
 /// name (首页 / 视频 / 动态 / 搜索 …) or "" for sections without a plain name.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -716,6 +717,16 @@ fn site_groups_cached(db: &Db, c: &Connection) -> Result<std::sync::Arc<Groups>>
         }
     }
     Ok(g)
+}
+
+/// The websites whose time the page of `site_id` shows: itself first, then its sub-domains when it stands for them.
+pub(crate) fn page_sites(db: &Db, c: &Connection, site_id: i64) -> Result<Vec<i64>> {
+    let g = site_groups_cached(db, c)?;
+    let mut ids = vec![site_id];
+    if g.rep_of(site_id) == site_id {
+        ids.extend(g.members.get(&site_id).into_iter().flatten().copied().filter(|&i| i != site_id));
+    }
+    Ok(ids)
 }
 
 fn site_groups(c: &Connection) -> Result<Groups> {
@@ -1276,23 +1287,23 @@ fn clean_title(t: &str, url: &str) -> String {
 }
 
 fn sub_label(sub: &str) -> &str {
-    match sub {
-        "t" => "动态",
-        "search" => "搜索",
-        "space" => "个人空间",
-        "live" => "直播",
-        "zhuanlan" => "专栏",
-        "message" => "消息",
-        "member" => "创作中心",
-        "music" => "音乐",
-        "manga" => "漫画",
-        "education" => "教育",
-        "daily" => "日报",
-        "zhida" => "直答",
-        "link" => "外链",
-        "api" => "接口",
-        x => x,
-    }
+    tr(match sub {
+        "t" => "rs.sec.posts",
+        "search" => "rs.sec.search",
+        "space" => "rs.sec.profile",
+        "live" => "rs.sec.live",
+        "zhuanlan" => "rs.sec.columns",
+        "message" => "rs.sec.messages",
+        "member" => "rs.sec.creator",
+        "music" => "rs.sec.music",
+        "manga" => "rs.sec.comics",
+        "education" => "rs.sec.education",
+        "daily" => "rs.sec.daily",
+        "zhida" => "rs.sec.answers",
+        "link" => "rs.sec.links",
+        "api" => "rs.sec.api",
+        x => return x,
+    })
 }
 
 fn section_of(url: &str, main: &str) -> String {
@@ -1311,7 +1322,7 @@ fn section_of(url: &str, main: &str) -> String {
     if is_sub {
         let sub = &host[..host.len() - main.len() - 1];
         let sub = sub.rsplit('.').next().unwrap_or(sub);
-        return format!("@{}", sub_label(sub));
+        return format!("@{sub}");
     }
     match path.trim_matches('/').split('/').next() {
         Some(s) if !s.is_empty() => format!("/{s}"),
@@ -1322,22 +1333,22 @@ fn section_of(url: &str, main: &str) -> String {
 /// Tab name of a section key ("" = no plain name).
 pub fn section_label(key: &str) -> String {
     if let Some(s) = key.strip_prefix('@') {
-        return s.to_string();
+        return sub_label(s).to_string();
     }
-    match key {
-        "/" => "首页",
-        "/video" | "/zvideo" => "视频",
-        "/question" => "问答",
-        "/bangumi" => "番剧",
-        "/search" => "搜索",
-        "/tardis" | "/p" => "文章",
-        "/people" => "个人页",
-        "/signin" => "登录",
-        "/read" => "专栏",
-        "/list" => "收藏",
-        _ => "",
-    }
-    .to_string()
+    let key = match key {
+        "/" => "rs.sec.home",
+        "/video" | "/zvideo" => "rs.sec.videos",
+        "/question" => "rs.sec.questions",
+        "/bangumi" => "rs.sec.shows",
+        "/search" => "rs.sec.search",
+        "/tardis" | "/p" => "rs.sec.articles",
+        "/people" => "rs.sec.people",
+        "/signin" => "rs.sec.signIn",
+        "/read" => "rs.sec.columns",
+        "/list" => "rs.sec.favorites",
+        _ => return String::new(),
+    };
+    tr(key).to_string()
 }
 
 /// UrlId → (url, section index) of one site page, plus the section keys.
@@ -1664,6 +1675,26 @@ impl Db {
             apps,
             sites,
         })
+    }
+
+    /// One site's seconds on one day: a main domain (`example.com`, `www.example.com`) with its sub-domains, like on its
+    /// detail page; a sub-domain always alone, also when it stands for its group because the main domain has no time.
+    /// Each clock hour at most one hour.
+    pub fn site_day_seconds(&self, site_id: i64, day: NaiveDate) -> Result<i64> {
+        let c = self.conn();
+        let g = site_groups_cached(self, &c)?;
+        let is_main = g.domains.get(&site_id).is_some_and(|d| main_domain(d) == d.strip_prefix("www.").unwrap_or(d));
+        let ids = g.members.get(&site_id).filter(|_| is_main).cloned().unwrap_or_else(|| vec![site_id]);
+        let v = c.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(h),0) FROM (SELECT MIN(SUM(COALESCE(Duration,0)), {HOUR_CAP}) h FROM WebBrowseLogModels
+                 WHERE LogTime>=?1 AND LogTime<=?2 AND SiteId IN ({}) GROUP BY LogTime)",
+                id_list(&ids)
+            ),
+            [crate::catalog::ds(day), crate::catalog::de(day)],
+            |r| r.get(0),
+        )?;
+        Ok(v)
     }
 
     /// Everything the site detail page needs. When `site_id` is its main domain's root site, the whole domain
@@ -2043,12 +2074,14 @@ mod tests {
     fn url_parts_titles_sections() {
         assert_eq!(split_url("https://www.bilibili.com/video/BV1?x=1"), ("www.bilibili.com".into(), "/video/BV1".into()));
         assert_eq!(split_url("http://localhost:5173"), ("localhost".into(), "".into()));
-        assert_eq!(section_of("https://t.bilibili.com/123", "bilibili.com"), "@动态");
-        assert_eq!(section_of("https://search.bilibili.com/all?k=1", "bilibili.com"), "@搜索");
+        assert_eq!(section_of("https://t.bilibili.com/123", "bilibili.com"), "@t");
+        assert_eq!(section_of("https://search.bilibili.com/all?k=1", "bilibili.com"), "@search");
         assert_eq!(section_of("https://www.bilibili.com/", "bilibili.com"), "/");
         assert_eq!(section_of("https://www.bilibili.com/video/BV1", "bilibili.com"), "/video");
         assert_eq!(section_label("/video"), "视频");
-        assert_eq!(section_label("@动态"), "动态");
+        assert_eq!(section_label("@t"), "动态");
+        assert_eq!(crate::i18n::with_lang("en", || section_label("@t")), "Posts");
+        assert_eq!(section_label("@abc"), "abc");
         assert_eq!(section_label("/x"), "");
         assert_eq!(clean_title("(3 条消息) 标题 - 知乎", "https://zhihu.com/q"), "标题");
         assert_eq!(clean_title("视频_哔哩哔哩_bilibili", "u"), "视频");
@@ -2266,7 +2299,7 @@ mod tests {
         assert_eq!(s.pages.len(), 2);
         assert_eq!(s.pages[0].title, "视频一");
         assert_eq!(s.pages[0].section, "/video");
-        assert_eq!(s.pages[1].section, "@动态");
+        assert_eq!(s.pages[1].section, "@t");
         assert_eq!(s.url_count, 2);
         assert_eq!(s.url_count_all, 2);
         assert_eq!(s.sections.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), ["视频", "动态"]);

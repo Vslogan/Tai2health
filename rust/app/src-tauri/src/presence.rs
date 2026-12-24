@@ -32,7 +32,8 @@ fn wait_done(live: &Arc<tai_core::presence::Live>, seq: usize, ticks: u32) -> bo
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
-    /// PNG 原始字节（serde 编成数字数组，前端 `new Uint8Array()` 还原成 Blob 显示）。
+    /// PNG 原始字节（serde 编成数字数组，前端 `Uint8Array.from()` 后转成 `data:` URL 画；
+    /// 外壳的 CSP `img-src` 不含 `blob:`，用 object URL 会被挡掉）。
     pub png: Vec<u8>,
     /// 底图像素尺寸（已按比例缩到 640 宽以内，标定框用比例坐标所以不影响画框）。
     pub width: u32,
@@ -99,7 +100,10 @@ fn snapshot_path(shared: &Shared) -> PathBuf {
     shared.data_dir.join("Presence").join("calibrate.png")
 }
 
-/// `presence_snapshot()`：现拍一张当标定底图（开设备 → 对焦 → 一张 → 关设备，最多等 9 秒）。
+/// `presence_snapshot()`：现拍一张当标定底图（开设备 → 对焦 → 一张 → 关设备，最多等 16 秒）。
+///
+/// 先 `clear_shot()` 再登记请求，并且只认序号属于本次请求的那一帧：
+/// 摄像头线程这一轮没拍成（被占用、驱动不给格式）就是错误，不会把上一次那张当新图交给界面。
 #[tauri::command]
 pub async fn presence_snapshot(app: AppHandle) -> Result<Snapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -112,6 +116,9 @@ pub async fn presence_snapshot(app: AppHandle) -> Result<Snapshot, String> {
         ensure_running(&app);
         cleanup_legacy_shot(&st.shared);
         let live = st.shared.presence.clone();
+        // 先把上一张丢掉，再登记请求：这样「拿到图」就等于「拿到了这一次新拍的图」，
+        // 不会把上一次那张当新的显示出来（用户看到的就是画面不动的假象）。
+        live.clear_shot();
         let seq = live.request_snapshot();
         let ok = wait_done(&live, seq, WAIT_TICKS);
         let shot = live.shot();
@@ -125,15 +132,40 @@ pub async fn presence_snapshot(app: AppHandle) -> Result<Snapshot, String> {
         if !ok {
             return Err("摄像头没有响应：可能被其他软件占用，或这台机器没有可用摄像头".to_string());
         }
-        // 底图从摄像头线程的内存里取，磁盘上从来没有这张图。
-        let (w, h, png) = shot.unwrap_or_default();
-        if png.is_empty() {
-            return Err("这一帧没能生成底图，请再点一次「抓拍一帧」".to_string());
+        // 底图从摄像头线程的内存里取，磁盘上从来没有这张图（`DebugFrame` 开着才另存一张完整的）。
+        // 序号不够 = 这一帧不是为这次请求拍的（多半是设备打不开，摄像头线程直接收尾了）。
+        let (w, h, png, shot_seq) = shot.unwrap_or((0, 0, Vec::new(), 0));
+        if png.is_empty() || shot_seq < seq {
+            return Err(match state.error {
+                Some(_) => "这一帧没能生成底图，请再点一次「抓拍一帧」".to_string(),
+                None if !ok => "摄像头没有响应：可能被其他软件占用，或这台机器没有可用摄像头".to_string(),
+                None => "摄像头开起来了但没有回画面：换一台设备或点名一种像素格式再试".to_string(),
+            });
         }
         Ok(Snapshot { png, width: w, height: h, score: state.score, state })
     })
     .await
     .map_err(|_| "抓拍失败".to_string())?
+}
+
+/// `presence_shot()`：内存里那张标定底图（可能为空）。设置页重新打开时先看有没有现成的，
+/// 有就直接画出来 —— 不用再为「显示上次那张」开一次摄像头。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shot {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// 这张图之后摄像头线程有没有又量过新的帧（false = 数字是新的、画面是旧的）。
+    pub stale: bool,
+}
+
+#[tauri::command]
+pub fn presence_shot(st: tauri::State<AppState>) -> Shot {
+    match st.shared.presence.shot() {
+        Some((width, height, png, _)) => Shot { png, width, height, stale: false },
+        None => Shot { png: Vec::new(), width: 0, height: 0, stale: true },
+    }
 }
 
 /// `presence_check()`：立刻按当前标定区域测一帧（设置页的「立即检测」），返回新状态。

@@ -29,8 +29,9 @@
 // ====================================================================================================================
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
-import { api, type Spark } from "../../lib/api";
-import { appListMenu, ignoreMany, selectionMenu, siteListMenu, toggleIgnoreSite, type ListMenuCtx } from "../../lib/actions";
+import { t as tx, tn } from "../../i18n";
+import { api, dataGen, type Spark } from "../../lib/api";
+import { appListMenu, ignoreMany, selectionMenu, setSiteAppCategory, siteAppEntries, siteListMenu, toggleIgnoreSite, type ListMenuCtx } from "../../lib/actions";
 import type { AppHourCell } from "../../lib/api";
 import { NEW_CATEGORY, createCategory } from "../../lib/newCategory";
 import { insights, type WebHistoryRow } from "../../lib/insights";
@@ -42,13 +43,13 @@ import {
   categoryCounts,
   clickSort,
   cmpHeader,
+  durShort,
   hiddenCount,
   listStateToQuery,
   loadCatalog,
   loadPrefs,
   matchQuery,
   periodHeader,
-  periodWord,
   readListState,
   sameListQuery,
   saveColumns,
@@ -73,9 +74,11 @@ import {
 import { iconColor } from "../../lib/iconColor";
 import { fail, state, toast } from "../../lib/store";
 import { copyText, menu, openMenu } from "../../lib/ui";
-import { addDays, dur, parseYmd, selToQuery, ymd, type Sel } from "../../lib/time";
+import { periodIn, periodRef, vsPrev } from "../../lib/period";
+import { addDays, dur, parseYmd, selToQuery, spanDays, today, ymd, type Sel } from "../../lib/time";
 import Icon from "../Icon.vue";
 import { Button, Skeleton } from "../ui";
+import { openPopovers } from "../ui/dialogs";
 import BatchBar from "./BatchBar.vue";
 import CatalogRow, { type RowCtx } from "./CatalogRow.vue";
 import CatalogToolbar from "./CatalogToolbar.vue";
@@ -185,6 +188,8 @@ const rangeKey = (k: string, r: CatalogRange) => `${k}|${r.start}|${r.end}|${r.p
 const data = shallowRef<Record<CatalogTab, CatalogItem[] | null>>({ apps: null, sites: null });
 const loading = ref(false);
 const failed = ref(false);
+/** The rows were read while the period was still running. */
+let loadedLive = false;
 let seq = 0;
 
 async function fetchTab(tab: CatalogTab, force: boolean): Promise<CatalogItem[]> {
@@ -208,12 +213,14 @@ async function load(force = false, quiet = false) {
   const other: CatalogTab = tab === "apps" ? "sites" : "apps";
   if (force) cache.clear();
   const key = rangeKey(tab, rng.value);
+  const live = rng.value.live;
   if (!quiet && !cache.has(key)) loading.value = true;
   failed.value = false;
   try {
     const rows = await fetchTab(tab, false);
     if (my !== seq) return;
     data.value = { ...data.value, [tab]: rows };
+    loadedLive = live;
     loading.value = false;
     // the other tab's count (tab label) in the background — the count does not depend on the period, so fetch it only
     // once (every DB query shares one connection: a needless site_catalog per period step queues everything behind it)
@@ -259,11 +266,12 @@ watch(
     load(false);
   },
 );
-// live period: re-query on the tracker's tick
+// live period: re-query on the tracker's tick, and once more after it has ended (the time up to midnight)
 watch(
   () => state.tick,
   () => {
-    if (!rng.value.live) return;
+    const last = !rng.value.live;
+    if (last && !loadedLive) return;
     cache.clear();
     refreshSparks();
     load(false, true);
@@ -271,9 +279,27 @@ watch(
       if (ls.tab === "apps") loadCells(true);
       // pages: re-read the first page only at the top (no jump under the cursor)
       else if (scrollTop.value < 24) loadPages(true);
+      else if (last) loadPages(true, pages.value.length);
     }
+    // no tick comes for the tab / view that is not shown: it loads again when opened
+    if (last && (!feedMode.value || ls.tab === "sites")) cellsFor.value = "";
+    if (last && (!feedMode.value || ls.tab === "apps")) pagesFor.value = "";
   },
 );
+// records deleted or merged, here or elsewhere: the hours of past days change too
+watch(dataGen, () => {
+  cache.clear();
+  cellCache.clear();
+  const n = seq;
+  setTimeout(() => {
+    refreshSparks();
+    if (n === seq) load(true, true);
+    if (feedMode.value && ls.tab === "apps") loadCells(true);
+    else cellsFor.value = "";
+    if (feedMode.value && ls.tab === "sites") loadPages(true, pages.value.length);
+    else pagesFor.value = "";
+  }, 200);
+});
 // ignore list changed elsewhere (context menu, settings) → the ignored flags change
 watch(
   () => JSON.stringify([state.config?.Behavior.IgnoreProcessList ?? [], state.config?.Behavior.IgnoreURLList ?? []]),
@@ -299,8 +325,8 @@ const cats = computed<CatLook[]>(() => {
 });
 const lookById = computed(() => new Map(cats.value.map((c) => [c.id, c])));
 const known = computed(() => new Set(cats.value.filter((c) => c.id !== 0).map((c) => c.id)));
-const UNC: CatLook = { id: 0, name: "未分类", color: null };
-const lookOf = (it: CatalogItem) => lookById.value.get(catOf(it, known.value)) ?? UNC;
+/** `catOf` gives a known id or 0, and `cats` has both. */
+const lookOf = (it: CatalogItem) => lookById.value.get(catOf(it, known.value))!;
 // a 分类 id this tab does not know (stale URL, the other tab's numbering) would show 未分类 and match nothing
 watch(
   [known, () => ls.cat],
@@ -329,7 +355,7 @@ const filtered = computed(() => {
 const rows = computed(() => {
   const look = lookById.value;
   const kn = known.value;
-  return sortRows(filtered.value, sortState.value, (r) => look.get(catOf(r, kn))?.name ?? "未分类");
+  return sortRows(filtered.value, sortState.value, (r) => look.get(catOf(r, kn))!.name);
 });
 const filterOn = computed(() => !!ls.q.trim() || ls.scope !== "all" || ls.cat !== null);
 const periodTotal = computed(() => base.value.reduce((s, r) => s + r.period, 0));
@@ -366,7 +392,7 @@ onMounted(() => {
   ro = new ResizeObserver(measure);
   ro.observe(el);
 });
-const layout = computed(() => layoutColumns(chosen.value, boxW.value));
+const layout = computed(() => layoutColumns(chosen.value, boxW.value, multiDay.value));
 const has = (k: LayoutKey) => layout.value.cols.some((c) => c.key === k);
 
 const HEAD_H = 28;
@@ -378,6 +404,10 @@ const feedMode = computed(() => ls.scope === "used" && ls.sort === "last" && ls.
 /** Table sorted by 最近使用 (other scopes / oldest first): dividers by last-used bucket. */
 const bucketMode = computed(() => !feedMode.value && ls.sort === "last");
 const multiDay = computed(() => rng.value.start !== rng.value.end);
+/** 日均 (#185): days of the period up to today; 0 = a single day, no average. */
+const avgDays = computed(() =>
+  multiDay.value ? Math.max(1, spanDays({ start: parseYmd(rng.value.start), end: parseYmd(rng.value.dataEnd) })) : 0,
+);
 /** A single-day feed — and a running week / month (it may hold one quiet day) — keeps going into the 6 days before
  *  the period (like a browser history: 今日 / 本周 never leave the list blank); those days sit under faint headers. */
 const PRIOR_DAYS = 6;
@@ -393,7 +423,7 @@ const feedKey = computed(() => `${feedSpan.value.start}|${feedSpan.value.end}`);
 /** Search / 分类 on: page through the history in bigger steps (matches can be sparse). */
 const narrowed = computed(() => !!ls.q.trim() || ls.cat !== null);
 
-// 应用: (hour, app, seconds) cells of the whole span — small (a year ≈ 40k cells, < 100 ms)
+// 应用: (hour, app, seconds) cells of the whole span — small (a year ≈ 40k cells, < 100 ms). Finished spans are cached.
 const cellCache = new Map<string, AppHourCell[]>();
 const cells = shallowRef<AppHourCell[] | null>(null);
 const cellsFor = ref("");
@@ -411,10 +441,11 @@ async function loadCells(force = false) {
     return;
   }
   cellsLoading.value = true;
+  const finished = end < ymd(today());
   try {
     const v = await api.appHourCells(start, end);
     if (my !== cellSeq) return;
-    cellCache.set(key, v);
+    if (finished) cellCache.set(key, v);
     while (cellCache.size > 4) cellCache.delete(cellCache.keys().next().value!);
     cells.value = v;
     cellsFor.value = key;
@@ -477,11 +508,16 @@ watch([feedMode, () => ls.tab], ensureFeed);
 onMounted(ensureFeed);
 
 const itemById = computed(() => new Map(items.value.map((r) => [r.id, r])));
+// a selected app that was merged into another one is gone
+watch(itemById, (m) => {
+  const left = [...selected.value].filter((id) => m.has(id));
+  if (left.length < selected.value.size) selected.value = new Set(left);
+});
 const groupOpt = computed(() => ({
   multiDay: multiDay.value,
   focusDay: focusDay.value || undefined,
   priorBefore: extendBack.value ? rng.value.start : undefined,
-  focusWord: rng.value.live ? "今天" : periodHeader(props.sel),
+  focusWord: rng.value.live ? tx("period.in.today") : periodIn(periodRef(props.sel, "head")),
 }));
 const feedEntries = computed<Entry[]>(() => {
   if (!data.value[ls.tab]) return [];
@@ -636,10 +672,14 @@ const ctxLine = computed(() => {
  *  view, each clock hour capped at 60 m; not per scroll frame: a year holds ~40k rows). */
 const feedMeta = computed(() => {
   const { n, secs } = feedSummary(feedEntries.value, rng.value.start, rng.value.dataEnd);
-  const more = ls.tab === "sites" && pages.value.length < pageTotal.value && !extendBack.value ? "+" : "";
-  return `${n}${more} 个${feedUnit.value} · ${dur(secs, true)}`;
+  const more = ls.tab === "sites" && pages.value.length < pageTotal.value && !extendBack.value;
+  return countText(n, secs, more);
 });
-const feedUnit = computed(() => (ls.tab === "apps" ? "应用" : "网页"));
+/** 3 个应用 · 52m; `more`: further pages are still to come, 400+ 个网页. */
+function countText(n: number, secs: number, more = false): string {
+  const count = tn(ls.tab === "apps" ? "common.nApps" : "common.nPages", more ? 2 : n, { n: more ? `${n}+` : n });
+  return `${count} · ${dur(secs, true)}`;
+}
 const pageTitle = (p: WebHistoryRow) => p.title?.trim() || pathOf(p.url, p.domain);
 /** Grey second text of a page row: the site (alias / domain), unless the title already says just that. */
 function pageSub(p: WebHistoryRow): string {
@@ -648,22 +688,36 @@ function pageSub(p: WebHistoryRow): string {
   return t === sub.toLowerCase() || t === p.domain.toLowerCase() || t === pathOf(p.url, p.domain).toLowerCase() ? "" : sub;
 }
 
+/** The period inside a sentence. */
+const inPeriod = computed(() => periodIn(periodRef(props.sel, "word")));
+/** The second part of a feed row's tooltip: its hour and, over several days, the 日均 of the app (or of the page's site). */
+function hourTip(secs: number, it: CatalogItem | null, k: "apps.tip.avg" | "apps.tip.avgSite"): string {
+  const hour = tx("apps.tip.hour", { dur: dur(secs) });
+  return avgDays.value && it?.period ? `${hour}\n${tx(k, { period: inPeriod.value, dur: durShort(it.period / avgDays.value) })}` : hour;
+}
+function pageTip(e: Extract<Entry, { k: "page" }>): string {
+  const urls = e.urls.slice(0, 6);
+  if (e.urls.length > 6) urls.push(tx("apps.tip.urls", { n: e.urls.length }));
+  return [pageTitle(e.page), ...urls, hourTip(e.secs, e.item, "apps.tip.avgSite")].join("\n");
+}
+
 const headers = computed<Record<LayoutKey, string>>(() => ({
   cb: "",
-  name: ls.tab === "apps" ? "应用" : "网站",
-  cat: "分类",
-  last: "最近使用",
+  name: tx(ls.tab === "apps" ? "common.app" : "common.site"),
+  cat: tx("common.category"),
+  last: tx("list.sort.last"),
   t: periodHeader(props.sel),
   cmp: cmpHeader(props.sel),
-  ever: "一共",
-  share: "占比",
-  first: "第一次用",
-  nd: "用过几天",
-  pr: "常用时段",
+  ever: tx("apps.col.ever"),
+  share: tx("common.share"),
+  first: tx("list.sort.first"),
+  nd: tx("list.sort.nd"),
+  pr: tx("apps.col.pr"),
   tr: trendHeader(props.sel),
   chev: "",
 }));
-const moreLabels = computed(() => ({ t: periodHeader(props.sel), cmp: cmpHeader(props.sel), tr: trendHeader(props.sel) }));
+const cmpFull = computed(() => vsPrev(props.sel));
+const moreLabels = computed(() => ({ t: periodHeader(props.sel), cmp: cmpFull.value, tr: trendHeader(props.sel) }));
 function headClick(k: SortKey | undefined) {
   if (k) sortState.value = clickSort(sortState.value, k);
 }
@@ -673,6 +727,7 @@ const rowCtx = computed<RowCtx>(() => ({
   sel: props.sel,
   periodStart: rng.value.start,
   periodTotal: periodTotal.value,
+  avgDays: avgDays.value,
   now: now.value,
   showSub: chosen.value.includes("sub"),
 }));
@@ -891,8 +946,8 @@ async function setCategory(ids: number[], catId: number): Promise<boolean> {
     const next = (data.value[tab] ?? []).map(patch);
     data.value = { ...data.value, [tab]: next };
     for (const [k, v] of cache) if (k.startsWith(tab + "|")) cache.set(k, v.map(patch));
-    const name = lookById.value.get(catId)?.name ?? "未分类";
-    toast(ids.length > 1 ? `已把 ${ids.length} 个改成「${name}」` : `已改成「${name}」`);
+    const cat = lookById.value.get(catId)?.name ?? tx("cat.uncategorized");
+    toast(ids.length > 1 ? tx("apps.movedMany", { n: ids.length, cat }) : tx("apps.moved", { cat }));
     emit("changed");
     return true;
   } catch (e) {
@@ -904,6 +959,22 @@ async function setCategory(ids: number[], catId: number): Promise<boolean> {
 }
 async function batchCategory(catId: number) {
   if (await setCategory([...selected.value], catId)) clearSelection();
+}
+/** 网站 tab: the app categories a website can be counted in (#400). */
+const appCats = computed<CatLook[]>(() => {
+  void state.dark;
+  return kind.value === "site" ? catList("app").filter((c) => c.id !== 0) : [];
+});
+const appCatOf = (siteId: number) => state.siteAppCats.get(siteId) ?? 0;
+async function countIn(ids: number[], catId: number): Promise<boolean> {
+  busy.value = true;
+  const ok = await setSiteAppCategory(ids, catId);
+  busy.value = false;
+  if (ok) emit("changed");
+  return ok;
+}
+async function batchAppCategory(catId: number) {
+  if (await countIn([...selected.value], catId)) clearSelection();
 }
 async function batchIgnore() {
   const chosenRows = items.value.filter((r) => selected.value.has(r.id));
@@ -918,16 +989,22 @@ async function batchIgnore() {
 // inline 分类 dropdown (one at a time)
 const catPop = ref<{ id: number; key: string; left: number; top: number } | null>(null);
 const catPanel = ref<HTMLElement>();
-function openCat(r: CatalogItem, el: HTMLElement, key = r.kind + r.id) {
+async function openCat(r: CatalogItem, el: HTMLElement, key = r.kind + r.id) {
   if (catPop.value?.key === key) return closeCat();
   const b = el.getBoundingClientRect();
-  const H = Math.min(420, 30 * (cats.value.length + 1));
-  const top = b.bottom + 4 + H > window.innerHeight - 6 ? Math.max(6, b.top - 4 - H) : b.bottom + 4;
-  catPop.value = { id: r.id, key, left: Math.min(b.left - 4, window.innerWidth - 186), top };
+  catPop.value = { id: r.id, key, left: -9999, top: -9999 };
+  await nextTick();
+  const p = catPanel.value?.getBoundingClientRect();
+  if (!p || catPop.value?.key !== key) return;
+  const under = b.bottom + 4;
+  const top = under + p.height > window.innerHeight - 6 ? Math.max(6, b.top - 4 - p.height) : under;
+  catPop.value = { id: r.id, key, left: Math.max(6, Math.min(b.left - 4, window.innerWidth - p.width - 6)), top };
 }
 function closeCat() {
   catPop.value = null;
 }
+const catMe = Symbol();
+watch(catPop, (p) => (p ? openPopovers.add(catMe) : openPopovers.delete(catMe)));
 function onDocDown(e: PointerEvent) {
   if (catPop.value && !catPanel.value?.contains(e.target as Node)) {
     const cell = (e.target as HTMLElement).closest?.(".c.cat, .frow .cat");
@@ -946,6 +1023,7 @@ onMounted(() => {
   window.addEventListener("resize", closeCat);
 });
 onBeforeUnmount(() => {
+  openPopovers.delete(catMe);
   window.removeEventListener("pointerdown", onDocDown, true);
   window.removeEventListener("keydown", onDocKey, true);
   window.removeEventListener("resize", closeCat);
@@ -1013,6 +1091,11 @@ async function pickInline(id: number | null) {
   closeCat();
   if (r && id !== null && id !== catOf(r, known.value)) await setCategory([r.id], id);
 }
+async function pickInlineApp(id: number) {
+  const r = catPopItem.value;
+  closeCat();
+  if (r && id !== appCatOf(r.id)) await countIn([r.id], id);
+}
 
 // ------------------------------------------------------------------ right-click (§2.6)
 /** The row whose context menu is open keeps its hover look (the menu acts on it). */
@@ -1028,7 +1111,8 @@ function onMenu(e: MouseEvent, en: RowEntry, i: number) {
   const pickCats = cats.value.map((c) => ({ id: c.id, name: c.name }));
   if (id && selected.value.has(id) && selected.value.size > 1) {
     const ids = [...selected.value];
-    selectionMenu(e, ids.length, pickCats, (cid) => void setCategory(ids, cid).then((ok) => ok && clearSelection()), () => void batchIgnore());
+    const more = kind.value === "site" ? siteAppEntries(e, ids, () => (clearSelection(), emit("changed"))) : [];
+    selectionMenu(e, ids.length, pickCats, (cid) => void setCategory(ids, cid).then((ok) => ok && clearSelection()), () => void batchIgnore(), more);
     return;
   }
   if (en.k === "page") return pageMenu(e, en.page, en.item, pickCats);
@@ -1046,20 +1130,20 @@ function onMenu(e: MouseEvent, en: RowEntry, i: number) {
   if (r.app) appListMenu(e, r.app, ctx).catch(fail);
   else if (r.site) siteListMenu(e, r.site, ctx).catch(fail);
 }
-/** Page row (14 §13): 打开网页 · 复制网址 · 复制标题 · ─ · 查看网站 · 改分类 › · 忽略这个网站. */
+/** Page row (14 §13): 打开网页 · 复制网址 · 复制标题 · ─ · 查看网站 · 改分类 › · 算进应用分类 › · 忽略这个网站. */
 function pageMenu(ev: MouseEvent, p: WebHistoryRow, it: CatalogItem | null, pickCats: { id: number; name: string }[]) {
   const at = { clientX: ev.clientX, clientY: ev.clientY } as MouseEvent;
   const site = it?.site;
   const ig = !!it?.ignored;
   const cur = it ? catOf(it, known.value) : null;
   openMenu(ev, [
-    { label: "打开网页", icon: "external", run: () => api.openUrl(p.url).catch(fail) },
-    { label: "复制网址", icon: "copy", run: () => copyText(p.url).then(() => toast("已复制"), fail) },
-    { label: "复制标题", icon: "copy", disabled: !p.title, run: () => copyText(p.title).then(() => toast("已复制"), fail) },
+    { label: tx("apps.page.open"), icon: "external", run: () => api.openUrl(p.url).catch(fail) },
+    { label: tx("apps.page.copyUrl"), icon: "copy", run: () => copyText(p.url).then(() => toast(tx("common.copied")), fail) },
+    { label: tx("apps.page.copyTitle"), icon: "copy", disabled: !p.title, run: () => copyText(p.title).then(() => toast(tx("common.copied")), fail) },
     "-",
-    { label: "查看网站", icon: "chart", disabled: !p.siteId, run: () => openPage(p) },
+    { label: tx("apps.page.site"), icon: "chart", disabled: !p.siteId, run: () => openPage(p) },
     {
-      label: "改分类",
+      label: tx("menu.list.category"),
       icon: "tag",
       shortcut: "›",
       disabled: !it,
@@ -1067,11 +1151,12 @@ function pageMenu(ev: MouseEvent, p: WebHistoryRow, it: CatalogItem | null, pick
         openMenu(at, [
           ...pickCats.map((c) => ({ label: c.name, checked: c.id === cur, run: () => it && void setCategory([it.id], c.id) })),
           "-",
-          { label: "新建分类…", icon: "plus", run: () => it && void setCategory([it.id], NEW_CATEGORY) },
+          { label: tx("menu.newCategory"), icon: "plus", run: () => it && void setCategory([it.id], NEW_CATEGORY) },
         ]),
     },
+    ...siteAppEntries(ev, it ? [it.id] : [], () => emit("changed")),
     {
-      label: ig ? "取消忽略" : "忽略这个网站",
+      label: tx(ig ? "menu.unignore" : "menu.list.ignoreSite"),
       icon: ig ? "eye" : "eyeoff",
       disabled: !site,
       run: async () => {
@@ -1098,7 +1183,7 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
 </script>
 
 <template>
-  <section class="clist" :class="{ dark: state.dark }" aria-label="全部应用">
+  <section class="clist" :class="{ dark: state.dark }" :aria-label="tx('apps.list')">
     <CatalogToolbar
       ref="toolbar"
       :tab="ls.tab"
@@ -1146,8 +1231,8 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
                 type="button"
                 class="box"
                 :class="{ on: selected.size > 0, idle: selected.size === 0 }"
-                :title="allSel ? '取消全选' : '全选'"
-                :aria-label="allSel ? '取消全选' : '全选'"
+                :title="tx(allSel ? 'apps.selectNone' : 'apps.selectAll')"
+                :aria-label="tx(allSel ? 'apps.selectNone' : 'apps.selectAll')"
                 @click="headBox"
               >
                 <Icon v-if="allSel" name="check" :size="10" :stroke="2.6" />
@@ -1160,6 +1245,7 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
               role="columnheader"
               :class="[`a-${c.align}`, c.key, { act: isActiveHead(c.key, c.sort), sortable: !!c.sort }]"
               :aria-sort="isActiveHead(c.key, c.sort) ? (ls.dir === 'asc' ? 'ascending' : 'descending') : undefined"
+              :title="c.key === 'cmp' && headers.cmp !== cmpFull ? cmpFull : undefined"
               @click="headClick(c.sort)"
             >
               <span class="ht">{{ headers[c.key] }}</span>
@@ -1174,17 +1260,17 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
           <div v-for="i in 14" :key="i" class="skr"><Skeleton :width="16" :height="16" :radius="4" /><Skeleton :width="90 + ((i * 37) % 80)" :height="10" /><span class="sp" /><Skeleton :width="60" :height="10" /></div>
         </div>
         <div v-else-if="failed && !items.length" class="empty">
-          <span>没能读出列表</span>
-          <button type="button" class="lnk" @click="reload">重试</button>
+          <span>{{ tx("apps.failed") }}</span>
+          <button type="button" class="lnk" @click="reload">{{ tx("common.retry") }}</button>
         </div>
         <div v-else-if="noSites" class="empty">
-          <span>还没有网站记录 · 装上浏览器插件后这里会列出每个网站</span>
-          <Button size="sm" @click="router.push('/settings#web')">去设置</Button>
+          <span>{{ tx("apps.noSites") }}</span>
+          <Button size="sm" @click="router.push('/settings#web')">{{ tx("apps.toSettings") }}</Button>
         </div>
         <div v-else-if="!entries.length" class="empty">
-          <span v-if="feedMode && !ls.q.trim() && ls.cat === null">{{ periodWord(sel) }}还没有用过的{{ ls.tab === "apps" ? "应用" : "网页" }}</span>
-          <span v-else>{{ ls.tab === "apps" ? "没有符合的应用" : "没有符合的网站" }}</span>
-          <button v-if="filterOn" type="button" class="lnk" @click="resetFilters">看全部</button>
+          <span v-if="feedMode && !ls.q.trim() && ls.cat === null">{{ tx(`apps.empty.${kind}`, { period: inPeriod }) }}</span>
+          <span v-else>{{ tx(`apps.noMatch.${kind}`) }}</span>
+          <button v-if="filterOn" type="button" class="lnk" @click="resetFilters">{{ tx("apps.showAll") }}</button>
         </div>
         <div v-else class="vbody" :class="{ busy: loading || feedBusy }" :style="{ height: bodyH + 'px' }">
           <div class="vwin" :style="{ transform: `translateY(${geo.off[win.start]}px)` }">
@@ -1192,15 +1278,15 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
               <div v-if="e.k === 'note'" class="g-note">{{ e.label }}</div>
               <div v-else-if="e.k === 'day'" class="g-day" :class="{ prior: e.prior }">
                 <span class="dl">{{ e.label }}</span>
-                <span class="dm tnum">{{ e.n }} 个{{ feedUnit }} · {{ dur(e.secs, true) }}</span>
+                <span class="dm tnum">{{ countText(e.n, e.secs) }}</span>
               </div>
               <div v-else-if="e.k === 'hour'" class="g-hr">
                 <span class="hl tnum">{{ e.label }}</span>
-                <span class="hm tnum">{{ e.n }}{{ e.partial ? "+" : "" }} 个{{ feedUnit }} · {{ dur(e.secs, true) }}</span>
+                <span class="hm tnum">{{ countText(e.n, e.secs, e.partial) }}</span>
               </div>
               <div v-else-if="e.k === 'bucket'" class="g-hr bk">
                 <span class="hl">{{ e.label }}</span>
-                <span class="hm tnum">{{ e.n }} 个</span>
+                <span class="hm tnum">{{ tn(`apps.nItems.${kind}`, e.n) }}</span>
               </div>
               <CatalogRow
                 v-else-if="e.k === 'row'"
@@ -1230,7 +1316,7 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
                 :sub="e.item.sub"
                 :look="lookOf(e.item)"
                 :secs="e.secs"
-                :tip="`${e.item.name} · ${e.item.key}\n这一小时 ${dur(e.secs)}`"
+                :tip="`${e.item.name} · ${e.item.key}\n${hourTip(e.secs, e.item, 'apps.tip.avg')}`"
                 :selected="selected.has(e.item.id)"
                 :sel-mode="selected.size > 0"
                 :focused="(focused && kbd && kf === geo.rowOf[win.start + j]) || openedKey === e.key"
@@ -1250,7 +1336,7 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
                 :title="pageTitle(e.page)"
                 :sub="pageSub(e.page)"
                 :secs="e.secs"
-                :tip="`${pageTitle(e.page)}\n${e.urls.slice(0, 6).join('\n')}${e.urls.length > 6 ? `\n… 共 ${e.urls.length} 个网址` : ''}\n这一小时 ${dur(e.secs)}`"
+                :tip="pageTip(e)"
                 :selected="!!e.page.siteId && selected.has(e.page.siteId)"
                 :sel-mode="selected.size > 0"
                 :focused="(focused && kbd && kf === geo.rowOf[win.start + j]) || openedKey === e.key"
@@ -1263,7 +1349,7 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
             </template>
           </div>
         </div>
-        <div v-if="feedMode && ls.tab === 'sites' && pagesLoading && pages.length" class="more">加载中…</div>
+        <div v-if="feedMode && ls.tab === 'sites' && pagesLoading && pages.length" class="more">{{ tx("apps.loadingMore") }}</div>
       </div>
       <div v-show="!atEnd && entries.length > 0" class="fade" />
     </div>
@@ -1273,20 +1359,33 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
       :count="selected.size"
       :cats="cats"
       :matched="filterCount"
+      :app-cats="appCats"
+      :app-none="[...selected].some((id) => appCatOf(id) > 0)"
       :busy="busy"
       @set-category="batchCategory"
+      @set-app-category="batchAppCategory"
       @ignore="batchIgnore"
       @clear="clearSelection"
     />
     <div v-else class="lfoot">
-      <span v-if="hiddenN > 0">另有 {{ hiddenN }} 个{{ ls.tab === "apps" ? "后台程序" : "本机地址" }}没显示</span>
+      <span v-if="hiddenN > 0">{{ tn(`apps.hidden.${kind}`, hiddenN) }}</span>
       <span class="sp" />
-      <span class="hint">点一行看详情 · 右键更多</span>
+      <span class="hint">{{ tx("apps.hint") }}</span>
     </div>
 
     <Teleport to="body">
       <div v-if="catPop && catPopItem" ref="catPanel" class="catpop" :style="{ left: catPop.left + 'px', top: catPop.top + 'px' }">
-        <CatPicker :cats="cats" :current="catOf(catPopItem, known)" check create @pick="pickInline" />
+        <CatPicker
+          :cats="cats"
+          :current="catOf(catPopItem, known)"
+          check
+          create
+          :app-cats="appCats"
+          :app-current="appCatOf(catPopItem.id)"
+          :app-none="appCatOf(catPopItem.id) > 0"
+          @pick="pickInline"
+          @pick-app="pickInlineApp"
+        />
       </div>
     </Teleport>
   </section>
@@ -1497,7 +1596,7 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
   place-items: center;
   width: 14px;
   height: 14px;
-  border-radius: 4px;
+  border-radius: min(4px, 35%); /* never as round as a radio button */
   box-shadow: inset 0 0 0 1px var(--subtle-foreground);
   color: var(--btn-primary-foreground);
   cursor: pointer;
@@ -1582,6 +1681,8 @@ defineExpose({ reload, focusSearch: () => toolbar.value?.focusSearch() });
 }
 .hint {
   color: var(--subtle-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .catpop {
   position: fixed;

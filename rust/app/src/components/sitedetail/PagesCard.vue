@@ -5,6 +5,7 @@
 // period's pages, then 「以前看过的 · 全部记录」 = every other page of the site's history. Click = open the page in the
 // browser; right click = copy the link.
 import { computed, ref, watch } from "vue";
+import { t, tn } from "../../i18n";
 import type { PageRow, PageSection } from "../../lib/api";
 import { api } from "../../lib/api";
 import { hideTip, showTip, tip, tipRow, tipSub, tipTitle } from "../../lib/charts";
@@ -18,8 +19,10 @@ const props = defineProps<{
   pages: PageRow[];
   pagesAll: PageRow[];
   sections: PageSection[];
+  /** of all history: the older pages may be in one the period has not */
+  sectionsAll: PageSection[];
   urlCount: number;
-  /** 12/13 · 本周 … */
+  /** the period inside a sentence: 12/13 · 本周 … */
   ps: string;
   sel: Sel;
   busy?: boolean;
@@ -36,7 +39,7 @@ const named = computed(() => {
   const st = props.sections.reduce((a, s) => a + s.secs, 0) || 1;
   return props.sections.filter((s) => s.label && s.secs / st >= 0.02).slice(0, 4);
 });
-const labelOf = (key: string) => props.sections.find((s) => s.key === key)?.label || "";
+const labelOf = (key: string) => [...props.sections, ...props.sectionsAll].find((s) => s.key === key)?.label || "";
 const list = computed(() => (sec.value ? props.pages.filter((p) => p.section === sec.value) : props.pages));
 
 const ROW = 26;
@@ -58,13 +61,13 @@ const items = computed<Item[]>(() => {
   return out;
 });
 const tops = computed(() => {
-  const t: number[] = [];
+  const at: number[] = [];
   let y = 0;
   for (const it of items.value) {
-    t.push(y);
+    at.push(y);
     y += it.k === "h" ? SUBH : ROW;
   }
-  return { t, total: y };
+  return { at, total: y };
 });
 const scroller = ref<HTMLElement>();
 const st = ref(0);
@@ -73,7 +76,7 @@ watch([sec, () => props.pages, () => props.pagesAll], () => {
   if (scroller.value) scroller.value.scrollTop = 0;
 });
 function visible(h: number) {
-  const T = tops.value.t;
+  const T = tops.value.at;
   const lo = st.value - 8 * ROW;
   const hi = st.value + h + 8 * ROW;
   let i = 0;
@@ -88,15 +91,15 @@ function visible(h: number) {
   return out;
 }
 const lastText = (p: PageRow, old: boolean) =>
-  props.sel.period === "day" && !old ? `${Number(p.last.slice(11, 13))} 点` : ymdShort(p.last.slice(0, 10));
+  props.sel.period === "day" && !old ? t("clock.h", { h: Number(p.last.slice(11, 13)) }) : ymdShort(p.last.slice(0, 10));
 const tag = (p: PageRow) => (p.section.startsWith("@") ? labelOf(p.section) || p.section.slice(1) : "");
 
 const foot = computed(() => {
   const P = props.pages;
   const tot = P.reduce((a, p) => a + p.secs, 0);
   const top3 = P.slice(0, 3).reduce((a, p) => a + p.secs, 0);
-  if (!P.length) return `${props.ps}没有看过网页`;
-  return `${props.ps}看了 ${props.urlCount} 个网址 · 前 3 页占 ${Math.round((100 * top3) / Math.max(1, tot))}% · 点一行打开网页`;
+  if (!P.length) return t("detail.pages.none", { period: props.ps });
+  return tn("detail.pages.foot", props.urlCount, { period: props.ps, p: Math.round((100 * top3) / Math.max(1, tot)) });
 });
 
 function hover(e: MouseEvent, p: PageRow, old: boolean) {
@@ -104,9 +107,9 @@ function hover(e: MouseEvent, p: PageRow, old: boolean) {
     e,
     tip(
       tipTitle(p.title || p.url),
-      tipRow(null, old ? "全部记录里看了" : "看了", dur(p.secs), { strong: true }),
-      tipRow(null, "看了几个小时", `${p.hours} 个`),
-      tipRow(null, "最后一次", `${md(p.last.slice(0, 10))} ${p.last.slice(11, 16)}`),
+      tipRow(null, t(old ? "detail.pages.usedAll" : "detail.used.site"), dur(p.secs), { strong: true }),
+      tipRow(null, t("detail.pages.hours"), t("detail.count", { n: p.hours })),
+      tipRow(null, t("detail.pages.last"), t("detail.pages.lastAt", { date: md(p.last.slice(0, 10)), time: p.last.slice(11, 16) })),
       tipSub(p.url.length > 70 ? p.url.slice(0, 69) + "…" : p.url),
     ),
   );
@@ -119,32 +122,32 @@ function ctx(e: MouseEvent, p: PageRow) {
   e.preventDefault();
   hideTip();
   openMenu(e, [
-    { label: "在浏览器打开", icon: "external", run: () => open(p) },
-    { label: "复制链接", icon: "copy", run: () => copyText(p.url).then(() => toast("已复制")) },
-    { label: "复制标题", icon: "copy", disabled: !p.title, run: () => copyText(p.title).then(() => toast("已复制")) },
+    { label: t("detail.openBrowser"), icon: "external", run: () => open(p) },
+    { label: t("detail.pages.copyLink"), icon: "copy", run: () => copyText(p.url).then(() => toast(t("common.copied"))) },
+    { label: t("apps.page.copyTitle"), icon: "copy", disabled: !p.title, run: () => copyText(p.title).then(() => toast(t("common.copied"))) },
   ]);
 }
 </script>
 
 <template>
-  <DCard title="看了哪些页面" desc="同名页面合成一行，按时长排 · 子域名也算在内" :foot="foot" :busy="busy">
+  <DCard :title="t('detail.pages.title')" :desc="t('detail.pages.desc')" :foot="foot" :busy="busy">
     <template v-if="named.length" #right>
       <div class="flt">
-        <button type="button" :class="{ on: !sec }" @click="sec = ''">全部</button>
+        <button type="button" :class="{ on: !sec }" @click="sec = ''">{{ t("common.all") }}</button>
         <button v-for="s in named" :key="s.key" type="button" :class="{ on: sec === s.key }" @click="sec = sec === s.key ? '' : s.key">{{ s.label }}</button>
       </div>
     </template>
     <template #default="{ h }">
       <div class="pg th">
-        <span class="no">#</span><span class="pt">页面</span><span class="ph2">看了几个小时</span><span class="pd">时长</span><span class="pl">最后一次</span>
+        <span class="no">#</span><span class="pt">{{ t("detail.pages.page") }}</span><span class="ph2">{{ t("detail.pages.hours") }}</span><span class="pd">{{ t("common.duration") }}</span><span class="pl">{{ t("detail.pages.last") }}</span>
       </div>
-      <div v-if="!items.length" class="none">{{ ps }}没有看过网页</div>
+      <div v-if="!items.length" class="none">{{ t("detail.pages.none", { period: ps }) }}</div>
       <div v-else ref="scroller" class="pgs scroll-thin" :style="{ height: h - 24 + 'px' }" @scroll.passive="st = ($event.target as HTMLElement).scrollTop">
-        <div v-if="!list.length" class="none sm">{{ ps }}没有看过网页 · 下面是全部记录</div>
+        <div v-if="!list.length" class="none sm">{{ t("detail.pages.noneBelow", { period: ps }) }}</div>
         <div class="inner" :style="{ height: tops.total + 'px' }">
           <template v-for="{ it, top } in visible(h - 24)" :key="it.k === 'h' ? 'h' : it.k + it.p.url + it.p.title">
             <div v-if="it.k === 'h'" class="pg sub2" :style="{ top: top + 'px' }">
-              <span class="no" /><span class="pt">以前看过的 · 全部记录 {{ it.n }} 个</span><span /><span /><span />
+              <span class="no" /><span class="pt">{{ t("detail.pages.older", { n: it.n }) }}</span><span /><span /><span />
             </div>
             <div
               v-else
@@ -282,6 +285,15 @@ function ctx(e: MouseEvent, p: PageRow) {
   .pg {
     grid-template-columns: 22px minmax(0, 1fr) 54px 50px 54px;
     font-size: 11.5px;
+  }
+}
+/* "Oct 18, 2025" */
+html:not(:lang(zh)) .pg {
+  grid-template-columns: 22px minmax(0, 1fr) 62px 58px 76px;
+}
+@media (max-width: 1299px) {
+  html:not(:lang(zh)) .pg {
+    grid-template-columns: 22px minmax(0, 1fr) 54px 50px 70px;
   }
 }
 </style>

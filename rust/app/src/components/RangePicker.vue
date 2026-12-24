@@ -34,6 +34,8 @@
 // become a chip row above it.
 // ====================================================================================================================
 import { computed, onMounted, ref } from "vue";
+import { t as tx, tn } from "../i18n";
+import { dateText } from "../i18n/fmt";
 import { MIN_DATE, addDays, normalize, periodLabel, sameDay, spanDays, today, type Period, type Sel } from "../lib/time";
 import { useWindowWidth } from "./apps/useWindowWidth";
 import { Button, IconButton } from "./ui";
@@ -76,15 +78,10 @@ const narrow = computed(() => width.value < 640);
 const oneMonth = computed(() => narrow.value || props.single);
 
 // ---- presets
-const PRESET_LABEL: Record<PresetKey, string> = {
-  "7d": "近 7 天",
-  "30d": "近 30 天",
-  thisMonth: "本月",
-  lastMonth: "上月",
-  thisYear: "今年",
-  lastYear: "去年",
-  all: "全部",
-};
+function presetLabel(k: PresetKey): string {
+  if (k === "all") return tx("period.all");
+  return k === "7d" || k === "30d" ? tn("period.lastDays", parseInt(k)) : tx(`period.name.${k}`);
+}
 function presetRange(k: PresetKey): [Date, Date] {
   const t = hi.value;
   switch (k) {
@@ -108,7 +105,7 @@ const presetList = computed(() =>
   props.presets.map((k) => {
     const [s, e] = presetRange(k);
     const a = s < lo.value ? lo.value : s;
-    return { key: k, label: PRESET_LABEL[k], s: a, e, active: !!inStart && !!inEnd && sameDay(a, inStart) && sameDay(e, inEnd) };
+    return { key: k, label: presetLabel(k), s: a, e, active: !!inStart && !!inEnd && sameDay(a, inStart) && sameDay(e, inEnd) };
   }),
 );
 
@@ -159,7 +156,7 @@ function moveMonths(n: number) {
     focus.value = d > hi.value ? hi.value : d < lo.value ? lo.value : d;
   }
 }
-const title = (m: Date) => `${m.getFullYear()}年${m.getMonth() + 1}月`;
+const title = (m: Date) => dateText("date.ym", m);
 
 // ---- keyboard focus (roving, shared across both grids)
 const focus = ref<Date>(inEnd ?? inStart ?? hi.value);
@@ -181,17 +178,17 @@ onMounted(() => {
 // ---- footer
 const footer = computed(() => {
   const s = dStart.value;
-  if (!s) return { text: "选择开始日期", muted: true };
+  if (!s) return { text: tx("period.pickStart"), muted: true };
   const e = picking.value ? hover.value : dEnd.value;
-  if (!e) return { text: `${periodLabel("custom", s, s)} – … · 选择结束日期`, muted: true };
+  if (!e) return { text: tx("period.pickEnd", { a: periodLabel("custom", s, s) }), muted: true };
   const [a, b] = s <= e ? [s, e] : [e, s];
-  return { text: `${periodLabel("custom", a, b)} · ${spanDays({ start: a, end: b })} 天`, muted: picking.value };
+  return { text: tn("period.rangeDays", spanDays({ start: a, end: b }), { range: periodLabel("custom", a, b) }), muted: picking.value };
 });
 </script>
 
 <template>
   <div ref="root" class="rp" :class="{ narrow }">
-    <div v-if="presets.length" class="pre" role="group" aria-label="快速选择">
+    <div v-if="presets.length" class="pre" role="group" :aria-label="tx('period.quick')">
       <Button
         v-for="p in presetList"
         :key="p.key"
@@ -205,9 +202,9 @@ const footer = computed(() => {
     </div>
     <div class="cal">
       <div class="hd">
-        <IconButton icon="left" size="sm" title="上个月" :disabled="!canPrev" @click="moveMonths(-1)" />
+        <IconButton icon="left" size="sm" :title="tx('ui.month.prev')" :disabled="!canPrev" @click="moveMonths(-1)" />
         <span v-for="m in months" :key="m.getTime()" class="t tnum">{{ title(m) }}</span>
-        <IconButton icon="right" size="sm" title="下个月" :disabled="!canNext" @click="moveMonths(1)" />
+        <IconButton icon="right" size="sm" :title="tx('ui.month.next')" :disabled="!canNext" @click="moveMonths(1)" />
       </div>
       <div class="grids">
         <MonthGrid
@@ -229,7 +226,7 @@ const footer = computed(() => {
       </div>
       <div class="ft">
         <span class="sum tnum" :class="{ muted: footer.muted }" aria-live="polite">{{ footer.text }}</span>
-        <Button v-if="cancelable" size="sm" variant="ghost" @click="emit('cancel')">取消</Button>
+        <Button v-if="cancelable" size="sm" variant="ghost" @click="emit('cancel')">{{ tx('common.cancel') }}</Button>
       </div>
     </div>
   </div>

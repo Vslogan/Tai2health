@@ -1,18 +1,17 @@
 <script setup lang="ts">
-// A 屏幕时间 area (design/13 §8.3 A). Linear segments (no smoothing, so nothing overshoots), fixed left gutter so the
-// HTML strip under the plot lines up with the hour bands.
-//   hourly: apps per clock hour (y fixed 0–60m), web drawn INSIDE the apps area (subset, never stacked), the previous
-//           day as a thin dashed muted line, and under the hour axis a row of each hour's leading app ICON (identity
-//           comes from the icon, never a colour key): consecutive hours with the same leader merge into one run = one
-//           icon centred over a thin line in the app's icon colour. Narrow plots (cells < 14px) drop the icon on
-//           1-hour runs (the line stays); hovering a run shows that hour's top apps, clicking opens the hour.
-//   daily:  totals per day (no-record days are gaps), the previous equal range dashed, faint weekend bands, and the
-//           average as a short tick on the y axis only (no line across the plot).
+// A 屏幕时间: one bar per hour / day / week / month, stacked by category (#441), so the height is the total and the colours
+// say what it went to. Fixed left gutter so the HTML strip under the plot lines up with the hour bands.
+//   hourly: y fixed 0–60m, and under the hour axis a row of each hour's leading app ICON (identity comes from the icon,
+//           never a colour key): consecutive hours with the same leader merge into one run = one icon centred over a thin
+//           line in the app's icon colour. Narrow plots (cells < 14px) drop the icon on 1-hour runs (the line stays);
+//           hovering a run shows that hour's top apps, clicking opens the hour.
+//   others: faint weekend bands behind days, and the average as a short tick between the y labels and the bars (no line across the plot).
 import { computed, ref } from "vue";
 import Chart from "../Chart.vue";
 import AppIcon from "../AppIcon.vue";
 import { useSize } from "./useSize";
-import { ANIM, GRID_DASH, TICK_FS, alpha, areaFill, cssColor, durAxis, durShort, hideTip, hourRange, showTip, sparseInterval, tip, tipRow, tipTitle, tokens, type CalloutFn } from "../../lib/charts";
+import { ANIM, GRID_DASH, TICK_FS, alpha, cssColor, durAxis, durShort, hideTip, hourRange, showTip, sparseInterval, tip, tipRow, tipTitle, tokens, type CalloutFn } from "../../lib/charts";
+import { corner } from "../../lib/corners";
 
 /** the leading app of one clock hour (hourly strip) */
 export interface StripApp {
@@ -26,14 +25,10 @@ export interface StripApp {
 
 const props = withDefaults(
   defineProps<{
-    kind: "hour" | "day";
+    hourly?: boolean;
     labels: string[];
-    /** primary values (seconds); null = gap / future */
-    apps: (number | null)[];
-    /** web seconds (hourly only); hidden when all 0 */
-    web?: (number | null)[];
-    /** previous day / range (dashed) */
-    prev?: (number | null)[];
+    /** the parts of the bars, bottom to top; `values` = seconds per bar */
+    layers: { id: number; name: string; color: string; values: number[] }[];
     /** daily: average tick on the y axis (seconds) */
     avg?: number;
     /** daily: indices to shade (weekends) */
@@ -46,7 +41,7 @@ const props = withDefaults(
     height: number;
     emptyText?: string;
   }>(),
-  { web: () => [], prev: () => [], avg: 0, shade: () => [], strip: () => [], emptyText: "这段时间没有记录" },
+  { avg: 0, shade: () => [], strip: () => [] },
 );
 const emit = defineEmits<{ pick: [index: number] }>();
 
@@ -54,8 +49,7 @@ const LEFT = 32;
 const RIGHT = 6;
 /** icon row height under the hour labels (icon + 2px gap + 1.5px line) */
 const STRIP_H = 18;
-const hourly = computed(() => props.kind === "hour");
-const showStrip = computed(() => hourly.value && props.strip.some(Boolean));
+const showStrip = computed(() => props.hourly && props.strip.some(Boolean));
 const root = ref<HTMLElement>();
 const { w: boxW } = useSize(root);
 const cellW = computed(() => (boxW.value - LEFT - RIGHT) / 24);
@@ -89,8 +83,7 @@ function onRunClick(ev: MouseEvent, r: { start: number; end: number }) {
   hideTip();
   emit("pick", runHour(ev, r));
 }
-const empty = computed(() => !props.apps.some((v) => (v ?? 0) > 0) && !props.prev.some((v) => (v ?? 0) > 0));
-const hasWeb = computed(() => props.web.some((v) => (v ?? 0) > 0));
+const totals = computed(() => props.labels.map((_, i) => props.layers.reduce((s, l) => s + l.values[i], 0)));
 const n = computed(() => props.labels.length);
 
 function runs(idx: number[]): [number, number][] {
@@ -106,71 +99,31 @@ function runs(idx: number[]): [number, number][] {
 
 const option = computed(() => {
   const t = tokens();
-  const c1 = cssColor("var(--chart-1)");
-  const c2 = cssColor("var(--chart-2)");
-  const muted = t.avg;
-  const peak = Math.max(60, ...props.apps.map((v) => v ?? 0), ...props.prev.map((v) => v ?? 0));
-  const ax = hourly.value
+  const ax = props.hourly
     ? { type: "value" as const, max: 3600, interval: 1800, axisLabel: { formatter: (v: number) => (v ? `${v / 60}m` : "0") } }
-    : durAxis(peak);
-  const base = {
-    type: "line",
-    symbol: "circle",
-    symbolSize: 5,
-    showSymbol: false,
-    smooth: false,
-    connectNulls: false,
+    : durAxis(Math.max(60, ...totals.value));
+  // only the uppermost part of a bar has round corners
+  const top = props.labels.map((_, i) => props.layers.reduce((k, l, j) => (l.values[i] > 0 ? j : k), -1));
+  const many = n.value > 40;
+  const r = corner(many ? 1 : 3);
+  const shade = runs(props.shade);
+  const series = props.layers.map((l, j) => ({
+    id: `c${l.id}`,
+    name: l.name,
+    type: "bar",
+    stack: "cats",
+    barWidth: many ? "80%" : "62%",
+    barMaxWidth: 40,
+    itemStyle: { color: cssColor(l.color), borderRadius: 0 },
+    data: l.values.map((v, i) => (top[i] === j ? { value: v, itemStyle: { borderRadius: [r, r, 0, 0] } } : v)),
     emphasis: { disabled: true },
     animationDuration: ANIM.enter,
     animationEasing: ANIM.easing,
-  };
-  const shadeRuns = hourly.value ? [] : runs(props.shade);
-  const series: any[] = [
-    {
-      ...base,
-      id: "apps",
-      name: "应用",
-      data: props.apps,
-      lineStyle: { width: 2, color: c1, join: "round" },
-      itemStyle: { color: c1, borderColor: t.card, borderWidth: 1 },
-      areaStyle: { opacity: 1, color: areaFill(c1, 0.26) },
-      z: 3,
-      ...(shadeRuns.length
-        ? {
-            markArea: {
-              silent: true,
-              animation: false,
-              itemStyle: { color: alpha(t.fg, 0.04) },
-              // category bounds snap to indices: a one-day run (window edge) borrows its neighbour
-              data: shadeRuns.map(([a, b]) => (a === b ? (a > 0 ? [a - 1, a] : [a, Math.min(n.value - 1, a + 1)]) : [a, b]).map((x) => ({ xAxis: x }))),
-            },
-          }
-        : {}),
-    },
-  ];
-  if (hourly.value && hasWeb.value)
-    series.push({
-      ...base,
-      id: "web",
-      name: "网页",
-      data: props.web,
-      lineStyle: { width: 1, color: alpha(c2, 0.9) },
-      itemStyle: { color: c2 },
-      areaStyle: { opacity: 1, color: areaFill(c2, 0.35) },
-      z: 4,
-      silent: true,
-    });
-  if (props.prev.some((v) => (v ?? 0) > 0))
-    series.push({
-      ...base,
-      id: "prev",
-      name: "对比",
-      data: props.prev,
-      silent: true,
-      lineStyle: { width: 1.25, color: alpha(muted, 0.9), type: [4, 3] },
-      itemStyle: { color: muted },
-      z: 2,
-    });
+    ...(!j && shade.length
+      ? { markArea: { silent: true, animation: false, itemStyle: { color: alpha(t.fg, 0.04) }, data: shade.map((run) => run.map((x) => ({ xAxis: x }))) } }
+      : {}),
+  }));
+  const tick = props.avg > 0;
   const yAxes: any[] = [
     {
       ...ax,
@@ -181,9 +134,8 @@ const option = computed(() => {
       splitLine: { show: true, lineStyle: { color: t.grid, width: 1, type: GRID_DASH } },
       axisLabel: { ...ax.axisLabel, color: t.muted, fontSize: TICK_FS, margin: 6 },
     },
-  ];
-  if (!hourly.value && props.avg > 0)
-    yAxes.push({
+    // always there, or a chart without an average would keep the tick of the one before
+    {
       type: "value",
       min: 0,
       max: ax.max,
@@ -191,17 +143,18 @@ const option = computed(() => {
       axisLine: { show: false },
       splitLine: { show: false },
       axisLabel: { show: false },
-      axisTick: { show: true, inside: true, length: 6, customValues: [props.avg], lineStyle: { color: muted, width: 2 } },
-    });
+      axisTick: { show: tick, length: 4, customValues: tick ? [props.avg] : [], lineStyle: { color: t.avg, width: 2 } },
+    },
+  ];
   return {
     grid: { left: LEFT, right: RIGHT, top: 6, bottom: showStrip.value ? 20 + STRIP_H : 18, containLabel: false },
     xAxis: {
       type: "category",
-      boundaryGap: hourly.value,
       data: props.labels,
-      axisTick: { show: false },
+      // the weekend bands end at the ticks: one per bar
+      axisTick: { show: false, interval: 0 },
       axisLine: { show: false },
-      axisLabel: { color: t.muted, fontSize: TICK_FS, margin: 6, interval: sparseInterval(n.value, hourly.value ? "hour" : "auto", 6), hideOverlap: true },
+      axisLabel: { color: t.muted, fontSize: TICK_FS, margin: 6, interval: sparseInterval(n.value, props.hourly ? "hour" : "auto", 7), hideOverlap: true },
     },
     yAxis: yAxes,
     series,
@@ -211,7 +164,7 @@ const option = computed(() => {
 
 <template>
   <div ref="root" class="sc" :style="{ height: height + 'px' }">
-    <Chart :option="option" :height="height" :empty="empty" :empty-text="emptyText" :callout="callout" axis-click @axisclick="(i: number) => emit('pick', i)" />
+    <Chart :option="option" :height="height" :empty="!totals.some((v) => v > 0)" :empty-text="emptyText" :callout="callout" axis-click @axisclick="(i: number) => emit('pick', i)" />
     <div v-if="showStrip && cellW > 0" class="strip" :style="{ left: LEFT + 'px', right: RIGHT + 'px', height: STRIP_H + 'px' }" @mouseleave="hideTip">
       <div
         v-for="r in stripRuns"

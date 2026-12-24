@@ -53,7 +53,6 @@ export interface FocusBlock {
 export interface CategoryAppLink { categoryId: number; app: App; seconds: number }
 
 /** 24 entries, zero-filled. visits = number of browse-log rows starting in that hour. */
-export interface WebHour { hour: number; visits: number; seconds: number }
 
 /** Fixed buckets in this order: <10s, 10-30s, 30s-1m, 1-3m, 3-10m, 10-30m, >=30m. */
 export interface DurationBucket { label: string; minSec: number; maxSec: number | null; count: number; seconds: number }
@@ -96,7 +95,6 @@ export const insights = {
   categoryApps: (start: string, end: string, perCategory: number) =>
     invoke<CategoryAppLink[]>("insight_category_apps", { start, end, perCategory }),
 
-  webHours: (start: string, end: string) => invoke<WebHour[]>("insight_web_hours", { start, end }),
   webDurationHistogram: (start: string, end: string) => invoke<DurationBucket[]>("insight_web_duration_hist", { start, end }),
   topPages: (start: string, end: string, limit: number) => invoke<TopPage[]>("insight_top_pages", { start, end, limit }),
   webCoverage: (start: string, end: string) => invoke<WebCoverage>("insight_web_coverage", { start, end }),

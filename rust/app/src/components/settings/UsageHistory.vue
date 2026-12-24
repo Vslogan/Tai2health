@@ -9,6 +9,8 @@
 // Colours are read through tokens() (themeTick) → the chart re-themes live on every palette roll.
 import { computed } from "vue";
 import type { EChartsCoreOption } from "echarts/core";
+import { t as tx, tn } from "../../i18n";
+import { dateText, num } from "../../i18n/fmt";
 import Chart from "../Chart.vue";
 import RadialBarChart from "../charts/RadialBarChart.vue";
 import { Skeleton } from "../ui";
@@ -44,10 +46,10 @@ const span = computed(() => {
   return Math.max(1, Math.round((t.getTime() - f.getTime()) / 86400000) + 1);
 });
 const coverage = computed(() => (span.value ? Math.min(100, Math.round((props.recorded / span.value) * 100)) : 0));
-const radial = computed(() => [{ key: "rec", label: "有记录", value: props.recorded, color: "var(--chart-2)" }]);
+const radial = computed(() => [{ key: "rec", label: tx("set.hist.recorded"), value: props.recorded, color: "var(--chart-2)" }]);
 
-const label = (m: string) => `${m.slice(2, 4)}/${m.slice(5, 7)}`;
-const title = (m: string) => `${m.slice(0, 4)}年${Number(m.slice(5, 7))}月`;
+const label = (m: string) => dateText("date.ymShort", m);
+const title = (m: string) => dateText("date.ym", m);
 
 const option = computed<EChartsCoreOption>(() => {
   const t = tokens();
@@ -106,17 +108,17 @@ const option = computed<EChartsCoreOption>(() => {
         if (!m) return "";
         return tip(
           tipTitle(title(m.month)),
-          tipRow(app, "应用", dur(m.app, true)),
-          hasWeb.value && tipRow(web, "网站", dur(m.web, true)),
+          tipRow(app, tx("common.apps"), dur(m.app, true)),
+          hasWeb.value && tipRow(web, tx("common.sites"), dur(m.web, true)),
         );
       },
     },
     series: [
       {
-        ...line("app", "应用", app, ms.map((m) => m.app), 2, 0.22),
+        ...line("app", tx("common.apps"), app, ms.map((m) => m.app), 2, 0.22),
         markArea: bands.length ? { silent: true, label: { show: false }, data: bands } : undefined,
       },
-      ...(hasWeb.value ? [line("web", "网站", web, ms.map((m) => m.web), 3, 0.3)] : []),
+      ...(hasWeb.value ? [line("web", tx("common.sites"), web, ms.map((m) => m.web), 3, 0.3)] : []),
     ],
   };
 });
@@ -126,46 +128,46 @@ const option = computed<EChartsCoreOption>(() => {
   <div class="uh">
     <div class="kpis">
       <div class="k">
-        <span class="kl"><i class="sq" style="background: var(--chart-2)" />记录天数</span>
+        <span class="kl"><i class="sq" style="background: var(--chart-2)" />{{ tx("set.hist.days") }}</span>
         <Skeleton v-if="loading" :width="44" :height="18" />
-        <span v-else class="kv tnum">{{ recorded.toLocaleString() }}<small>天</small></span>
-        <span class="ks tnum">{{ first ? `自 ${first}` : "—" }}</span>
+        <span v-else class="kv tnum">{{ num(recorded) }}<small>{{ tn("set.hist.unitDays", recorded) }}</small></span>
+        <span class="ks tnum">{{ first ? tx("set.hist.since", { date: dateText("date.iso", first) }) : "—" }}</span>
       </div>
       <div class="k">
-        <span class="kl"><i class="sq" style="background: var(--primary)" />应用</span>
+        <span class="kl"><i class="sq" style="background: var(--primary)" />{{ tx("common.apps") }}</span>
         <Skeleton v-if="loading" :width="52" :height="18" />
-        <span v-else class="kv tnum">{{ Math.round(totals.app / 3600).toLocaleString() }}<small>小时</small></span>
-        <span class="ks tnum">累计应用时长</span>
+        <span v-else class="kv tnum">{{ num(Math.round(totals.app / 3600)) }}<small>{{ tx("set.hist.unitHours") }}</small></span>
+        <span class="ks tnum">{{ tx("set.hist.appTotal") }}</span>
       </div>
       <div class="k">
-        <span class="kl"><i class="sq" style="background: var(--web)" />网站</span>
+        <span class="kl"><i class="sq" style="background: var(--web)" />{{ tx("common.sites") }}</span>
         <Skeleton v-if="loading" :width="52" :height="18" />
-        <span v-else class="kv tnum">{{ Math.round(totals.web / 3600).toLocaleString() }}<small>小时</small></span>
-        <span class="ks tnum">累计网页时长</span>
+        <span v-else class="kv tnum">{{ num(Math.round(totals.web / 3600)) }}<small>{{ tx("set.hist.unitHours") }}</small></span>
+        <span class="ks tnum">{{ tx("set.hist.siteTotal") }}</span>
       </div>
       <div class="k">
-        <span class="kl"><i class="sq" style="background: var(--chart-4)" />应用日均</span>
+        <span class="kl"><i class="sq" style="background: var(--chart-4)" />{{ tx("set.hist.appAvg") }}</span>
         <Skeleton v-if="loading" :width="52" :height="18" />
         <span v-else class="kv tnum">{{ durShort(avg) }}</span>
-        <span class="ks">按有记录的天</span>
+        <span class="ks">{{ tx("set.hist.avgNote") }}</span>
       </div>
     </div>
     <div class="body">
       <div class="plot">
         <div class="ph">
-          <span class="pt">按月</span>
+          <span class="pt">{{ tx("set.hist.byMonth") }}</span>
           <span class="lg">
-            <span><i style="background: var(--primary)" />应用</span>
-            <span v-if="hasWeb"><i style="background: var(--web)" />网站</span>
+            <span><i style="background: var(--primary)" />{{ tx("common.apps") }}</span>
+            <span v-if="hasWeb"><i style="background: var(--web)" />{{ tx("common.sites") }}</span>
           </span>
         </div>
         <Skeleton v-if="loading" :height="height" />
-        <Chart v-else :option="option" :height="height" :empty="empty" empty-text="还没有记录" />
+        <Chart v-else :option="option" :height="height" :empty="empty" :empty-text="tx('common.noneYet')" />
       </div>
       <div class="cov">
-        <span class="pt">记录覆盖</span>
+        <span class="pt">{{ tx("set.hist.coverage") }}</span>
         <div class="rad">
-          <Skeleton v-if="loading" :width="96" :height="96" :radius="48" />
+          <Skeleton v-if="loading" circle :height="96" />
           <RadialBarChart
             v-else
             :data="radial"
@@ -173,11 +175,11 @@ const option = computed<EChartsCoreOption>(() => {
             :thickness="16"
             :size="104"
             :center-value="`${coverage}%`"
-            center-label="有记录"
-            :format="(v: number) => `${v} 天`"
+            :center-label="tx('set.hist.recorded')"
+            :format="(v: number) => tn('common.nDays', v)"
           />
         </div>
-        <span class="cs tnum">{{ loading ? "" : `${recorded} / ${span} 天` }}</span>
+        <span class="cs tnum">{{ loading ? "" : `${recorded} / ${tn("common.nDays", span)}` }}</span>
       </div>
     </div>
   </div>

@@ -9,6 +9,7 @@
 //   full sentence + full tag + visual → short tag → no visual → short sentence + full tag + visual → short tag → no visual
 // so the full plain sentence is kept as long as possible and nothing is ever cut.
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { t as tx } from "../../i18n";
 import { Skeleton } from "../ui";
 import InsightLine from "./InsightLine.vue";
 import type { Insight, InsightResult } from "./insights";
@@ -107,7 +108,7 @@ watch([() => props.result, small, W], fit);
     <template v-if="!result">
       <Skeleton v-for="k in Math.max(5, limit || 6)" :key="k" :height="12" :radius="4" class="ib-sk" />
     </template>
-    <div v-else-if="result.young != null" class="ib-none">再用几天，就能看出你平时的习惯了</div>
+    <div v-else-if="result.young != null" class="ib-none">{{ tx("ov.insights.young") }}</div>
     <div v-else-if="!groups.length" class="ib-none">{{ emptyText }}</div>
     <div v-else class="il">
       <template v-for="(g, gi) in groups" :key="g.group">

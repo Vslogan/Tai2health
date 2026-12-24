@@ -9,9 +9,10 @@
 // totals, rolling 7-day app totals (live morning), site trends, per-app hour profiles — everything the 洞察 templates need
 // and no card shows. Results for ranges that end before today are cached.
 import { shallowReactive } from "vue";
-import { api, type AppUsage, type Bucket, type CategoryTotal, type SiteUsage, type Summary, type WebSummary } from "../../lib/api";
-import { insights, type AppTrend, type NewApp, type SiteHourRow, type SiteTrend, type WebHour } from "../../lib/insights";
+import { api, dataGen, type AppUsage, type Bucket, type CategoryTotal, type SiteAppUsage, type SiteUsage, type Summary, type WebSummary, type WindowUsage } from "../../lib/api";
+import { insights, type AppTrend, type NewApp, type SiteHourRow, type SiteTrend } from "../../lib/insights";
 import { state } from "../../lib/store";
+import { lang } from "../../i18n";
 import { parseYmd, ymd } from "../../lib/time";
 import { dayDiff, daysBetween, hourly, lenOf, sd, soFar, sum, windowStarts, type CRange } from "./data";
 
@@ -38,13 +39,13 @@ export function registerCacheClear(f: () => void) {
 }
 let statsKey = "";
 /**
- * Past-day caches hold numbers computed with the statistics rule (「统计里不算已忽略的应用」 + the ignore list).
- * When that changes anywhere (Settings, 明细 …), drop them all before the next lookup. Call at the top of every
- * cached lookup.
+ * Past-day caches hold numbers computed with the statistics rule (「统计里不算已忽略的应用」 + the ignore list), and a few
+ * names in the language of the time. When either changes anywhere (Settings, 明细 …), or records were deleted or moved to
+ * another category, drop them all before the next lookup. Call at the top of every cached lookup.
  */
 export function checkStatsKey() {
   const c = state.config;
-  const k = JSON.stringify([c?.General.HideIgnoredInStats, c?.Behavior.IgnoreProcessList]);
+  const k = JSON.stringify([lang.value, dataGen.value, c?.General.HideIgnoredInStats, c?.Behavior.IgnoreProcessList]);
   if (k !== statsKey) {
     statsKey = k;
     clearCaches();
@@ -73,24 +74,23 @@ async function hoursFor(days: string[], today: string): Promise<Map<string, numb
   return new Map(list.map((d, i) => [d, arr[i]]));
 }
 
-// ------------------------------------------------------------------ lazy "top apps" for tooltips (hour or day)
+// ------------------------------------------------------------------ lazy "top apps" for tooltips
 /** Resolved lookups (reactive: a tooltip that read a missing key re-renders when it lands). */
 const topDone = shallowReactive(new Map<string, AppUsage[]>());
 /** In-flight keys (not reactive, so a getter can start a fetch from inside a render / effect). */
 const topPending = new Set<string>();
 /**
- * Top apps of one clock hour (`hour` 0..23) or of a whole day (`hour` null), for tooltips. Returns the cached list, or
+ * Top apps of one clock hour (`hour` 0..23), for tooltips. Returns the cached list, or
  * null while it loads (the fetch starts on the first call; reading `topDone` makes the caller reactive to the result).
  */
-export function topAppsAt(date: string, hour: number | null, n = 3): AppUsage[] | null {
+export function topAppsAt(date: string, hour: number, n = 3): AppUsage[] | null {
   checkStatsKey();
-  const key = hour == null ? date : `${date} ${pad2(hour)}`;
+  const key = `${date} ${pad2(hour)}`;
   const hit = topDone.get(key);
   if (hit) return hit.slice(0, n);
   if (!topPending.has(key)) {
     topPending.add(key);
-    const p = hour == null ? api.appUsage(date, date, 8) : api.appUsageInHour(`${key}:00:00`);
-    settle(p, [] as AppUsage[]).then((r) => {
+    settle(api.appUsageInHour(`${key}:00:00`), [] as AppUsage[]).then((r) => {
       topPending.delete(key);
       if (topDone.size > 400) topDone.clear();
       topDone.set(key, r.filter((x) => x.seconds > 0));
@@ -146,6 +146,10 @@ export interface BData {
   /** previous comparable period per app id (live day: yesterday scaled to the same time of day) */
   prevApps: Map<number, number>;
   catTotals: CategoryTotal[];
+  /** websites counted in app categories and what they took out of the browsers; null = there are none */
+  siteShare: SiteAppUsage | null;
+  /** the same for windows counted in other categories than their app */
+  windowShare: WindowUsage | null;
   /** previous comparable period per category id (same scaling as prevApps) */
   prevCats: Map<number, number>;
   /** 1 in the day view; recorded (non-empty) elapsed days in the week / range view */
@@ -173,8 +177,6 @@ export interface BData {
    *  visits (one siteHourMatrix call instead of one pageVisits call per site): visits / pages are 0, topPages empty. */
     sites: SiteRow[];
     fallback: boolean;
-    /** day view: web seconds per clock hour */
-    hours: number[];
     /** daily web seconds over the 180 days ending refDay */
     daily: Map<string, number>;
   } | null;
@@ -204,7 +206,7 @@ export async function loadBento(r: CRange, webEnabled: boolean): Promise<BData> 
   const prevDays = range ? [] : daysBetween(r.prevStart, r.prevEnd);
   const hourDays = range ? (r.live ? [r.today] : []) : [...r.elapsed, sd(r.refDay, 1), ...prevDays];
 
-  const [summary, apps, catTotals, prevCatsArr, dailyB, hourMap, newApps, prevAppsArr, trends] = await Promise.all([
+  const [summary, apps, catTotals, prevCatsArr, dailyB, hourMap, newApps, prevAppsArr, trends, siteShare, windowShare] = await Promise.all([
     api.appSummary(r.start, r.refDay, r.prevStart, r.prevEnd),
     settle(api.appUsage(r.start, r.refDay, 80), [] as AppUsage[]),
     settle(api.categoryTotals(r.start, r.refDay), [] as CategoryTotal[]),
@@ -214,6 +216,8 @@ export async function loadBento(r: CRange, webEnabled: boolean): Promise<BData> 
     settle(insights.newApps(r.start, r.refDay), [] as NewApp[]),
     settle(api.appUsage(r.prevStart, r.prevEnd, 300), [] as AppUsage[]),
     settle(insights.appTrends(trendStart, r.refDay, 40), [] as AppTrend[]),
+    settle(state.siteAppCats.size ? api.siteAppUsage(r.start, r.refDay) : null, null as SiteAppUsage | null),
+    settle(state.windowRules.length ? api.windowUsage(r.start, r.refDay) : null, null as WindowUsage | null),
   ]);
   const hoursOf = (d: string) => hourMap.get(d) ?? zero24();
   const daily = byDay(dailyB);
@@ -225,15 +229,12 @@ export async function loadBento(r: CRange, webEnabled: boolean): Promise<BData> 
 
   let webOut: BData["web"] = null;
   if (webEnabled) {
-    const [s, sitesRaw, wh, wd, wy] = await Promise.all([
+    const [s, sitesRaw, wd, wy] = await Promise.all([
       settle(api.webSummary(r.start, r.refDay, r.prevStart, r.prevEnd), null as WebSummary | null),
       settle(api.siteUsage(r.start, r.refDay, 18), [] as SiteUsage[]),
-      settle(day ? insights.webHours(r.start, r.refDay) : null, [] as WebHour[]),
       settle(api.webSeries("day", sd(r.refDay, -179), r.refDay), [] as Bucket[]),
       settle(liveDay ? api.webSeries("hour", r.prevStart, r.prevStart).then(hourly) : null, null as number[] | null),
     ]);
-    const wHours = zero24();
-    for (const x of wh) if (x.hour >= 0 && x.hour < 24) wHours[x.hour] += x.seconds;
     let sites0 = sitesRaw.filter((x) => x.seconds > 0);
     let fallback = false;
     let vs = r.start;
@@ -264,9 +265,7 @@ export async function loadBento(r: CRange, webEnabled: boolean): Promise<BData> 
       return [...m.entries()].sort((p, q) => q[1] - p[1]).slice(0, 4).map(([title, seconds]) => ({ title, seconds }));
     };
     const sites: SiteRow[] = sites0.map((x, i) => ({ ...x, visits: visits[i].length, pages: new Set(visits[i].map((v) => v.url)).size, topPages: topPagesOf(x, visits[i]), hours: matrix ? matrix.get(x.site.id) ?? zero24() : hoursOfVisits(visits[i]) }));
-    // web is a subset of browser time: never more per hour than the apps recorded in that hour
-    const capped = day ? wHours.map((v, h) => Math.min(v, dayH[h])) : wHours;
-    webOut = { summary: s, prevSoFar: wy ? Math.round(soFar(wy)) : null, sites, fallback, hours: capped, daily: byDay(wd) };
+    webOut = { summary: s, prevSoFar: wy ? Math.round(soFar(wy)) : null, sites, fallback, daily: byDay(wd) };
   }
 
   const yh = liveDay ? hourMap.get(r.prevStart) : null;
@@ -282,6 +281,8 @@ export async function loadBento(r: CRange, webEnabled: boolean): Promise<BData> 
     apps: apps.filter((a) => a.seconds > 0),
     prevApps,
     catTotals,
+    siteShare,
+    windowShare,
     prevCats,
     n: nData,
     hours: dayH,

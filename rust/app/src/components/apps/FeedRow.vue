@@ -2,10 +2,11 @@
 // One row of the 明细 list's hour-grouped feed (design 14 §13), apps and pages alike (28 px):
 //   checkbox (hover / selection mode) · icon · main text · muted second text · [apps: 分类 dot + name] · seconds.
 // Click = open (the parent decides where), Ctrl/Shift-click or the checkbox = select, right-click = menu.
+import { t } from "../../i18n";
 import { dur } from "../../lib/time";
 import AppIcon from "../AppIcon.vue";
 import Icon from "../Icon.vue";
-import type { CatLook } from "./listCols";
+import { cellName, type CatLook } from "./listCols";
 
 defineProps<{
   icon: string;
@@ -53,9 +54,9 @@ function onClick(e: MouseEvent) {
     <span class="tt">{{ title }}</span>
     <span v-if="sub" class="sub">{{ sub }}</span>
     <span class="sp" />
-    <span v-if="look" class="cat" title="改分类" @click.stop="emit('cat', $event.currentTarget as HTMLElement)">
+    <span v-if="look" class="cat" :title="t('menu.list.category')" @click.stop="emit('cat', $event.currentTarget as HTMLElement)">
       <i class="dot" :class="{ none: look.color === null }" :style="look.color ? { background: look.color } : undefined" />
-      <span class="cn" :class="{ unc: look.id === 0 }">{{ look.name }}</span>
+      <span class="cn" :class="{ unc: look.id === 0 }">{{ cellName(look) }}</span>
     </span>
     <span class="du tnum">{{ dur(secs, true) }}</span>
   </div>
@@ -99,7 +100,7 @@ function onClick(e: MouseEvent) {
   place-items: center;
   width: 14px;
   height: 14px;
-  border-radius: 4px;
+  border-radius: min(4px, 35%); /* never as round as a radio button */
   box-shadow: inset 0 0 0 1px var(--subtle-foreground);
   color: var(--btn-primary-foreground);
   opacity: 0;

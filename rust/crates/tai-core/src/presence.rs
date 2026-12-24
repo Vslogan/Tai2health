@@ -291,8 +291,9 @@ struct LiveState {
     updated: Option<Instant>,
     /// 连续没拍成的次数：放弃这一轮空闲检测用（见 [`Live::observe`]）。
     fails: u32,
-    /// 最近一次标定抓拍：`(宽, 高, PNG 字节)`。只在内存里，拍下一张时覆盖，关掉功能即清空。
-    shot: Option<(u32, u32, Vec<u8>)>,
+    /// 最近一次标定抓拍：`(宽, 高, PNG 字节, 第几次抓拍请求)`。只在内存里，拍下一张时覆盖，关掉功能即清空。
+    /// 带上序号是为了让 `presence_snapshot` 能认出「这是不是我这一帧」：否则上一张会冒充新的。
+    shot: Option<(u32, u32, Vec<u8>, usize)>,
 }
 
 /// 设置页 / 诊断看到的在座检测状态。
@@ -420,16 +421,21 @@ impl Live {
         self.state.lock().mode = mode.to_string();
     }
 
-    /// 记下这一帧给设置页画标定框用（内存里的缩略 PNG，**不写盘**）。
-    pub fn set_shot(&self, frame: &Frame) {
+    /// 记下这一帧给设置页画标定框用（内存里的缩略 PNG，**不写盘**）。`seq` = 这是第几次抓拍请求拍的。
+    pub fn set_shot(&self, frame: &Frame, seq: usize) {
         let (w, h, rgba) = preview_rgba(frame, PREVIEW_W);
         let png = encode_png(w, h, &rgba);
-        self.state.lock().shot = if png.is_empty() { None } else { Some((w, h, png)) };
+        self.state.lock().shot = if png.is_empty() { None } else { Some((w, h, png, seq)) };
     }
 
     /// 取内存里的标定底图（下一次抓拍覆盖，功能关掉即清空）。
-    pub fn shot(&self) -> Option<(u32, u32, Vec<u8>)> {
+    pub fn shot(&self) -> Option<(u32, u32, Vec<u8>, usize)> {
         self.state.lock().shot.clone()
+    }
+
+    /// 丢掉内存里那张底图（设置页重开时先清一次，免得把旧的当新的）。
+    pub fn clear_shot(&self) {
+        self.state.lock().shot = None;
     }
 
     /// 记录一帧的判定（摄像头线程调用），返回是否已确认无人。
@@ -583,14 +589,29 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
     #[cfg(windows)]
     {
         crate::win::com_init();
+        let mut cleaned = false;
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(POLL);
             let cfg = shared.config.read().presence.clone();
+            // 关掉调试落盘之后清一次遗留的图（`cleaned` 免得每 300ms 就 stat 一遍）。
+            if !cfg.debug_frame && !cleaned {
+                remove_debug_frame(&shared.data_dir);
+                cleaned = true;
+            } else if cfg.debug_frame {
+                cleaned = false;
+            }
             let want = live.take_want();
-            let snap = live.snapshot_pending();
+            // 本轮负责的是「此刻已经登记下的」那些请求；拍摄期间新按下的按钮由下一轮处理，
+            // 免得一次抓拍被当成两次请求交差（设置页就会拿到上一张当新的）。
+            let snap_seq = live.snap_seq_load();
+            let snap = live.snapshot_done_seq() < snap_seq;
             if !cfg.is_enabled {
                 live.reset();
                 live.set_camera_on(false);
+                if !cleaned {
+                    remove_debug_frame(&shared.data_dir);
+                    cleaned = true;
+                }
                 continue;
             }
             // 没人要结果就根本不碰设备：这是「不独占摄像头」的关键。
@@ -604,7 +625,10 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
                 let (feat, cells) = measure(&frame, &cfg, if prev.is_empty() { None } else { Some(&prev) });
                 if snap {
                     live.note_measure(feat, cells.clone());
-                    live.set_shot(&frame);
+                    live.set_shot(&frame, snap_seq);
+                    if cfg.debug_frame {
+                        write_debug_frame(&shared.data_dir, &frame);
+                    }
                 }
                 if want {
                     let absent = live.note_frame(&cfg, feat, cells, Local::now().naive_local());
@@ -617,7 +641,8 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
                 }
             }
             if snap {
-                live.snapshot_finish(live.snap_seq_load());
+                // 只结本轮这一号：新登记的请求继续等下一帧。
+                live.snapshot_finish(snap_seq);
             }
         }
         live.set_camera_on(false);
@@ -630,6 +655,40 @@ fn run(shared: Arc<crate::tracker::Shared>, stop: Arc<AtomicBool>) {
         }
     }
     log::info!("presence watcher stopped");
+}
+
+/// 调试用（`Presence.DebugFrame` 开着才有）：把最近一次抓到的**完整尺寸**画面留在 `Data\Presence\last-frame.png`。
+///
+/// 只有这一张、每次覆盖、永远只有最新的一帧 —— 排查「判错了」时它比任何日志都直白。
+/// 关掉开关或关掉功能就走 [`remove_debug_frame`] 删掉，不留在磁盘上。
+pub fn debug_frame_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("Presence").join("last-frame.png")
+}
+
+/// 原子写：先写 `.tmp` 再改名，免得读的时候拿到半个文件。
+fn write_debug_frame(data_dir: &std::path::Path, frame: &Frame) {
+    let png = encode_png(frame.width, frame.height, &frame.rgba);
+    if png.is_empty() {
+        return;
+    }
+    let to = debug_frame_path(data_dir);
+    let _ = std::fs::create_dir_all(to.parent().unwrap_or(data_dir));
+    let tmp = to.with_extension("png.tmp");
+    if std::fs::write(&tmp, &png).is_ok() && std::fs::rename(&tmp, &to).is_ok() {
+        log::debug!("presence: 调试帧已写入 {}（{}×{}）", to.display(), frame.width, frame.height);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 关掉功能 / 关掉开关：把留下的那张删掉。
+pub fn remove_debug_frame(data_dir: &std::path::Path) {
+    let p = debug_frame_path(data_dir);
+    if p.exists() {
+        let _ = std::fs::remove_file(&p);
+        log::debug!("presence: 调试帧已删除");
+    }
+    let _ = std::fs::remove_dir(p.parent().unwrap_or(data_dir));
 }
 
 /// 拍一张：开设备 → 热身 → 留最后一帧 → 关设备。失败返回 `None`（原因已写进 [`Live`]）。
@@ -760,15 +819,18 @@ mod tests {
         assert_eq!((bw, bh), (PREVIEW_W, 360), "超过上限要缩，比例不变");
     }
 
-    /// 照片不落地：底图只在 `Live` 里存着，功能关掉（`reset`）就必须没有。
+    /// 照片不落地：底图只在 `Live` 里存着，功能关掉（`reset`）就必须没有；序号用来认「是不是我这一帧」。
     #[test]
     fn shot_stays_in_memory_and_dies_on_reset() {
         let live = Live::new();
         let f = Frame::new(2, 2, vec![9u8; 2 * 2 * 4]).unwrap();
-        live.set_shot(&f);
-        let (w, h, png) = live.shot().expect("抓拍后应有底图");
-        assert_eq!((w, h), (2, 2));
+        live.set_shot(&f, 7);
+        let (w, h, png, seq) = live.shot().expect("抓拍后应有底图");
+        assert_eq!((w, h, seq), (2, 2, 7), "底图要记住自己是第几次抓拍拍的");
         assert!(!png.is_empty());
+        live.clear_shot();
+        assert!(live.shot().is_none(), "clear_shot 之后要没有");
+        live.set_shot(&f, 9);
         live.reset();
         assert!(live.shot().is_none(), "关掉功能不该在进程里留着照片");
     }

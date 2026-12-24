@@ -2,7 +2,9 @@
 // Row 1 of the Apps-page list (design 14 §2.2, mocks final.png / final_cat.png / final_sort.png / final_filter.png):
 // tabs `应用 601 | 网站 7790` · search (fixed width) · spacer · 分类 ▾ (chip `分类：未分类 ×` when set) · 排序 最近使用 ▾ · ⋯ (slot).
 // Ctrl F focuses the search (no hint shown). < 1200: 排序 shows a sort icon instead of the word; the chip just the name.
+// English at the narrowest: no counts in the tabs, and sorting is the icon alone.
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { lang, t } from "../../i18n";
 import { SORT_MENU, naturalDir, sortLabel, type CatalogTab, type SortState } from "../../lib/catalog";
 import type { Sel } from "../../lib/time";
 import Icon from "../Icon.vue";
@@ -25,12 +27,15 @@ const q = defineModel<string>("q", { required: true });
 const cat = defineModel<number | null>("cat", { required: true });
 const sort = defineModel<SortState>("sort", { required: true });
 
+const tight = computed(() => props.tier === "narrow" && !lang.value.startsWith("zh"));
 const tabOpts = computed(() => [
-  { value: "apps" as const, label: "应用", count: props.counts.apps ?? undefined },
-  { value: "sites" as const, label: "网站", count: props.counts.sites ?? undefined },
+  { value: "apps" as const, label: t("common.apps"), count: tight.value ? undefined : (props.counts.apps ?? undefined) },
+  { value: "sites" as const, label: t("common.sites"), count: tight.value ? undefined : (props.counts.sites ?? undefined) },
 ]);
 const searchW = computed(() => (props.tier === "wide" ? 360 : props.tier === "narrow" ? 124 : 176));
-const catName = computed(() => (cat.value === null ? "" : (props.cats.find((c) => c.id === cat.value)?.name ?? "未分类")));
+/** an icon for the word 排序, only the name in the chip */
+const short = computed(() => props.tier === "narrow" || (props.tier === "mid" && !lang.value.startsWith("zh")));
+const catName = computed(() => (cat.value === null ? "" : (props.cats.find((c) => c.id === cat.value)?.name ?? t("cat.uncategorized"))));
 const sortText = computed(() => sortLabel(sort.value.key, props.sel));
 
 const catOpen = ref(false);
@@ -59,29 +64,29 @@ defineExpose({ focusSearch: () => search.value?.focus() });
 <template>
   <div class="lh">
     <Tabs v-model="tab" :options="tabOpts" class="tb" />
-    <SearchInput ref="search" v-model="q" placeholder="搜索" size="sm" :width="searchW" class="srch" />
+    <SearchInput ref="search" v-model="q" :placeholder="t('apps.search')" size="sm" :width="searchW" class="srch" />
     <span class="sp" />
 
     <Popover v-model:open="catOpen" placement="bottom" align="start" :offset="4">
       <template #trigger="{ toggle }">
         <span v-if="cat !== null" class="dd on">
-          <button type="button" class="ddl" :title="'分类：' + catName" @click="toggle">
-            <template v-if="tier !== 'narrow'">分类：</template><b>{{ catName }}</b>
+          <button type="button" class="ddl" :title="t('apps.cat.label') + catName" @click="toggle">
+            <template v-if="!short">{{ t("apps.cat.label") }}</template><b>{{ catName }}</b>
           </button>
-          <button type="button" class="x" title="清除分类" aria-label="清除分类" @click="cat = null"><Icon name="x" :size="10" :stroke="2.4" /></button>
+          <button type="button" class="x" :title="t('apps.cat.clear')" :aria-label="t('apps.cat.clear')" @click="cat = null"><Icon name="x" :size="10" :stroke="2.4" /></button>
         </span>
-        <button v-else type="button" class="dd" :class="{ open: catOpen }" @click="toggle">分类<Icon name="down" :size="10" :stroke="2.2" /></button>
+        <button v-else type="button" class="dd" :class="{ open: catOpen }" @click="toggle">{{ t("common.category") }}<Icon name="down" :size="10" :stroke="2.2" /></button>
       </template>
       <CatPicker :cats="cats" :current="cat" :counts="catCounts" all-entry :all-count="allCount" @pick="pickCat" />
     </Popover>
 
     <Popover v-model:open="sortOpen" placement="bottom" align="end" :offset="4">
       <template #trigger="{ toggle }">
-        <button type="button" class="dd" :class="{ open: sortOpen }" :title="'排序：' + sortText" @click="toggle">
-          <svg v-if="tier === 'narrow'" class="si" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+        <button type="button" class="dd" :class="{ open: sortOpen }" :title="t('apps.sort.is', { sort: sortText })" @click="toggle">
+          <svg v-if="short" class="si" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
             <path d="M7 4v16M3 16l4 4 4-4M14 6h7M14 12h5M14 18h3" />
           </svg>
-          <template v-else>排序 </template><b>{{ sortText }}</b><Icon name="down" :size="10" :stroke="2.2" />
+          <template v-else>{{ t("apps.sort.label") }} </template><b v-if="!tight">{{ sortText }}</b><Icon name="down" :size="10" :stroke="2.2" />
         </button>
       </template>
       <div class="sm" role="menu">
@@ -119,7 +124,7 @@ defineExpose({ focusSearch: () => search.value?.focus() });
 }
 .srch {
   margin-left: 8px;
-  flex: 0 1 auto;
+  flex: 0 100 auto; /* gives way before the buttons */
   min-width: 72px;
   height: 26px;
 }
@@ -128,7 +133,8 @@ defineExpose({ focusSearch: () => search.value?.focus() });
   min-width: 0;
 }
 .dd {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   height: 26px;
   padding: 0 7px 0 9px;
   border-radius: 6px;
@@ -169,6 +175,7 @@ defineExpose({ focusSearch: () => search.value?.focus() });
 }
 .ddl {
   display: inline-flex;
+  white-space: pre; /* the space after "Category:" */
   align-items: center;
   min-width: 0;
   color: var(--muted-foreground);

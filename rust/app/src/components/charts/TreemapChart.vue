@@ -33,6 +33,7 @@ export const REST_ID = "__rest";
  * Emits: select(id)   hover(id | null)   menu({ id, event })   (select(REST_ID) for the merged tile)
  */
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { t, tn } from "../../i18n";
 import AppIcon from "../AppIcon.vue";
 import Icon from "../Icon.vue";
 import {
@@ -65,11 +66,12 @@ const props = withDefaults(
     emptyText?: string;
     restLabel?: (n: number) => string;
   }>(),
-  { valueLabel: "时长", minLabelArea: 2600, height: "100%", emptyText: "这段时间没有记录" },
+  { minLabelArea: 2600, height: "100%" },
 );
 const emit = defineEmits<{ select: [id: string | number]; hover: [id: string | number | null]; menu: [p: { id: string | number; event: MouseEvent }] }>();
 
 const fmt = (v: number) => (props.format ? props.format(v) : durShort(v));
+const valueName = () => props.valueLabel ?? t("common.duration");
 /** keep the caller's index (default colour by rank), largest first */
 const list = computed(() =>
   props.items
@@ -185,7 +187,7 @@ const laid = computed(() => {
     const items: { d: TreemapItem; i: number; rest?: TreemapItem[] }[] = all.slice(0, keep);
     if (keep < all.length) {
       const rest = all.slice(keep).map((x) => x.d);
-      items.push({ d: { id: REST_ID, name: props.restLabel ? props.restLabel(rest.length) : `其他 ${rest.length} 个`, value: rest.reduce((a, x) => a + x.value, 0), color: "var(--muted-foreground)" }, i: -1, rest });
+      items.push({ d: { id: REST_ID, name: props.restLabel ? props.restLabel(rest.length) : tn("chart.nOthers", rest.length), value: rest.reduce((a, x) => a + x.value, 0), color: "var(--muted-foreground)" }, i: -1, rest });
     }
     const rects = layout(items);
     last = { items, rects };
@@ -266,14 +268,14 @@ function onMove(ev: MouseEvent, tl: (typeof tiles.value)[number]) {
     emit("hover", d.id);
   }
   if (tl.rest) {
-    showTip(ev, tip(tipIconTitle(d.name, undefined), tipRow(null, props.valueLabel, fmt(d.value)), ...tl.rest.slice(0, 8).map((x) => tipRow(null, x.name, fmt(x.value), { icon: x.icon, kind: x.kind })), tl.rest.length > 8 ? tipRow(null, `还有 ${tl.rest.length - 8} 个`, "") : ""));
+    showTip(ev, tip(tipIconTitle(d.name, undefined), tipRow(null, valueName(), fmt(d.value)), ...tl.rest.slice(0, 8).map((x) => tipRow(null, x.name, fmt(x.value), { icon: x.icon, kind: x.kind })), tl.rest.length > 8 ? tipRow(null, t("chart.nMore", { n: tl.rest.length - 8 }), "") : ""));
     return;
   }
   showTip(
     ev,
     tip(
       tipIconTitle(d.name, d.icon, d.kind),
-      tipRow(tl.style["--c"], props.valueLabel, fmt(d.value)),
+      tipRow(tl.style["--c"], valueName(), fmt(d.value)),
       ...(d.tip ?? []).map((r) => tipRow(r.color ?? null, r.label, r.value, { icon: r.icon, kind: r.kind })),
     ),
   );
@@ -289,7 +291,7 @@ function onLeave() {
   <div ref="box" class="tm" :style="{ height: typeof height === 'number' ? height + 'px' : height }" @contextmenu.prevent>
     <div v-if="empty" class="tm-empty">
       <Icon v-if="H >= 72" name="chart" :size="16" class="ce-ic" />
-      <span>{{ emptyText }}</span>
+      <span>{{ emptyText ?? t('common.noRecords') }}</span>
     </div>
     <div v-else class="tm-plot" @mouseleave="onLeave">
       <button
@@ -330,7 +332,7 @@ function onLeave() {
           <svg :height="tl.strip.h" width="100%" :viewBox="`0 0 240 ${tl.strip.h}`" preserveAspectRatio="none" aria-hidden="true">
             <rect v-for="(b, j) in tl.strip.bars" :key="j" :x="j * 10 + 1" :y="tl.strip.h - Math.max(b, 1)" width="8" :height="Math.max(b, 1)" rx="1" :class="b > 0 ? 'on' : 'off'" />
           </svg>
-          <span class="wx tnum"><span>0</span><span>12</span><span>24 点</span></span>
+          <span class="wx tnum"><span>0</span><span>12</span><span>{{ t('clock.h', { h: 24 }) }}</span></span>
         </span>
       </button>
     </div>

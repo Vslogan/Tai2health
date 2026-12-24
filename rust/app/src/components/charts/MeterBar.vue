@@ -16,6 +16,7 @@
  *   title?: string                native tooltip
  */
 import { computed } from "vue";
+import { corner } from "../../lib/corners";
 
 const props = withDefaults(
   defineProps<{
@@ -40,7 +41,7 @@ const segs = computed(() =>
 
 <template>
   <span class="mtr" :title="title">
-    <span class="mtr-tr" :class="{ track }" :style="{ height: height + 'px', borderRadius: Math.min(4, height / 2) + 'px' }">
+    <span class="mtr-tr" :class="{ track }" :style="{ height: height + 'px', borderRadius: corner(Math.min(4, height / 2)) + 'px' }">
       <template v-if="segs">
         <span v-for="(s, i) in segs" :key="i" class="mtr-f seg" :style="{ width: s.w + '%', background: s.color }" :title="s.label" />
       </template>

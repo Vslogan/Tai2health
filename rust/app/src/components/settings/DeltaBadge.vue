@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // shadcn dashboard-01 Δ badge (11-shadcn-bento): outline pill, trend arrow + signed %, neutral foreground.
-// delta: % change; null → "—" (nothing to compare with), 0 → "持平", undefined → nothing rendered.
+// delta: % change; null → "—" (nothing to compare with), 0 → 持平, undefined → nothing rendered.
 import { computed } from "vue";
+import { t } from "../../i18n";
 import Icon from "../Icon.vue";
 
 const props = defineProps<{ delta?: number | null; title?: string }>();
@@ -10,7 +11,7 @@ const text = computed(() => {
   const d = props.delta;
   if (d === null) return "—";
   if (d === undefined) return "";
-  if (d === 0) return "持平";
+  if (d === 0) return t("ui.delta.same");
   const a = Math.abs(d);
   return (d > 0 ? "+" : "−") + (a >= 1000 ? Math.round(a / 100) / 10 + "k" : a) + "%";
 });

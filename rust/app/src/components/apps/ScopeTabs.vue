@@ -2,6 +2,7 @@
 // Row 2 of the 明细 list (design 14 §2.2, §13): `今日 20 · 全部 · 很久没用 521` — text tabs, one click, single choice.
 // The used-in-period tab comes first and is the default (14 §13).
 // Active = foreground 600 + 2 px underline; counts 10.5 px subtle. 全部 carries no number (the total lives in the tab).
+import { t } from "../../i18n";
 import type { Scope } from "../../lib/catalog";
 
 defineProps<{ usedLabel: string; used: number; stale: number; /** counts of the previous period: hide them */ loading?: boolean }>();
@@ -13,9 +14,9 @@ const scope = defineModel<Scope>({ required: true });
     <button type="button" role="tab" :aria-selected="scope === 'used'" :class="{ on: scope === 'used' }" @click="scope = 'used'">
       {{ usedLabel }}<em class="tnum" :class="{ wait: loading }">{{ used }}</em>
     </button>
-    <button type="button" role="tab" :aria-selected="scope === 'all'" :class="{ on: scope === 'all' }" @click="scope = 'all'">全部</button>
+    <button type="button" role="tab" :aria-selected="scope === 'all'" :class="{ on: scope === 'all' }" @click="scope = 'all'">{{ t("common.all") }}</button>
     <button type="button" role="tab" :aria-selected="scope === 'stale'" :class="{ on: scope === 'stale' }" @click="scope = 'stale'">
-      很久没用<em class="tnum" :class="{ wait: loading }">{{ stale }}</em>
+      {{ t("apps.scope.stale") }}<em class="tnum" :class="{ wait: loading }">{{ stale }}</em>
     </button>
   </div>
 </template>

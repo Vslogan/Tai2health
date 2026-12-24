@@ -13,17 +13,46 @@ import {
   type CategoryYear,
   type DayTop,
   type ItemLine,
+  type SharedCatalog,
   type UncHint,
   type WebCategory,
 } from "./api";
+import { t as tx, tn } from "../i18n";
+import { dateRange, dateText } from "../i18n/fmt";
 import { siteName } from "./actions";
-import { catalogRange, durShort, loadCatalog, shortName, type CatalogItem, type CatalogRange } from "./catalog";
+import { appItem, catalogRange, durShort, loadCatalog, shortName, siteItem, type CatalogItem, type CatalogRange } from "./catalog";
 import { appCats, webCats } from "./charts";
-import { state } from "./store";
-import { addDays, isLiveRange, parseYmd, rangeOf, spanDays, today, ymd, type Sel } from "./time";
+import { nonePrev, periodIn, periodName, periodRef, prevName, prevRef } from "./period";
+import { loadSiteAppCats, state } from "./store";
+import { addDays, isLiveRange, parseYmd, rangeOf, rangeShort, today, ymd, type Sel } from "./time";
 
 export type { CatalogKind };
 export type AnyCategory = Category | WebCategory;
+
+// ------------------------------------------------------------------ websites in app categories (#400)
+// Among the members of an app category a website goes by a code instead of its id (same as tai-core site_share.rs), and
+// so do the windows of an app that count there, so one list of ids can hold them all. Only these functions know what a
+// code looks like.
+const CODE = 1_000_000_000;
+export const siteCode = (siteId: number) => -(CODE + siteId);
+/** The website of a code; null for an app id (and everything else). */
+export const codeSite = (id: number): number | null => (id < -CODE && id > -2 * CODE ? -id - CODE : null);
+/** The same in every category the app has windows in. */
+export const titleCode = (appId: number) => -(2 * CODE + appId);
+/** The app whose windows a code stands for. */
+export const codeTitle = (id: number): number | null => (id < -2 * CODE ? -id - 2 * CODE : null);
+/** Detail page of a member. */
+export function itemPath(kind: CatalogKind, id: number): string {
+  const site = codeSite(id);
+  return site !== null ? `/site/${site}` : `/${kind}/${codeTitle(id) ?? id}`;
+}
+/** The same with the period; for the windows of an app their list is opened. */
+export const itemLink = (kind: CatalogKind, id: number, query: Record<string, string>) => ({
+  path: itemPath(kind, id),
+  query: codeTitle(id) === null ? query : { ...query, card: "win" },
+});
+/** `Word 的窗口`. */
+export const windowsOf = (app: string) => tx("cat.windows", { app: shortName(app) });
 
 // ------------------------------------------------------------------ thresholds (16 §5 / §6 / §7)
 
@@ -61,13 +90,62 @@ export function catNamed(items: CatalogItem[]): CatalogItem[] {
 export async function loadCatCatalog(kind: CatalogKind, range: CatalogRange): Promise<CatalogItem[]> {
   return catNamed(await loadCatalog(kind, range));
 }
+/** The members of all categories of a kind. For apps: without the time that websites and windows took to their own
+ *  category, and those as rows of their own (`id` = `siteCode` / `titleCode`). */
+export async function loadCatItems(kind: CatalogKind, range: CatalogRange, monthsEnd = range.dataEnd): Promise<{ items: CatalogItem[]; shared: SharedCatalog | null }> {
+  if (kind === "site") return { items: await loadCatCatalog(kind, range), shared: null };
+  const { start, end, prevStart, prevEnd, prevCutHour, dataEnd } = range;
+  const shared = await api.appCatalogShared({ start, end, prevStart, prevEnd, prevCutHour, dataEnd, monthsEnd });
+  return { items: sharedItems(shared), shared };
+}
+export function sharedItems(s: SharedCatalog): CatalogItem[] {
+  const gave = new Map([...s.browsers, ...s.hosts].map((b) => [b.id, b]));
+  const hosts = new Set(s.hosts.map((h) => h.id));
+  const apps = s.items.map((r) => {
+    const it = appItem(r);
+    const b = gave.get(it.id);
+    if (!b) return it;
+    const less = (a: number, x: number) => Math.max(0, a - x);
+    return { ...it, period: less(it.period, b.period), prev: less(it.prev, b.prev), total: less(it.total, b.total), taken: { period: b.period, prev: b.prev, total: b.total, windows: hosts.has(it.id) } };
+  });
+  const sites = s.sites.map((x) => ({ ...siteItem({ ...x, days: 0, local: false, ignored: false, topTitle: "" }), id: siteCode(x.id), categoryId: x.catId }));
+  const by = new Map(apps.map((a) => [a.id, a]));
+  const windows = s.windows.flatMap((w): CatalogItem[] => {
+    const a = by.get(w.app);
+    if (!a) return [];
+    const { firstDay, lastDay, lastUsed, period, prev, total } = w;
+    return [{
+      kind: "app", id: titleCode(w.app), name: windowsOf(a.name), sub: tn("cat.nWindows", w.count), key: a.key, iconFile: a.iconFile, categoryId: w.catId,
+      firstDay, lastDay, lastUsed, days: 0, total, period, prev, hidden: false, ignored: false,
+    }];
+  });
+  return [...apps, ...catNamed(sites), ...windows];
+}
+/** Daily / monthly seconds per record, moved the same way. `cat`: the category on show, the only one whose windows are
+ *  put in (their code is the same in all of them). */
+export function shareSeries(of: Map<number, number[]>, shared: SharedCatalog | null, what: "d30" | "months", cat: number) {
+  if (!shared) return;
+  for (const b of [...shared.browsers, ...shared.hosts]) {
+    const own = of.get(b.id);
+    if (own) of.set(b.id, own.map((v, i) => Math.max(0, v - (b[what][i] ?? 0))));
+  }
+  for (const s of shared.sites) of.set(siteCode(s.id), s[what]);
+  for (const w of shared.windows) if (w.catId === cat) of.set(titleCode(w.app), w[what]);
+}
+/** `另有 2h 10m 算到了网站上` of a browser in the period, `… 算到了其他分类` of an app with windows there, else "". */
+export function takenText(items: CatalogItem[]): string {
+  const sum = (windows: boolean) => items.reduce((a, i) => a + (i.taken?.windows === windows ? i.taken.period : 0), 0);
+  const [web, win] = [sum(false), sum(true)];
+  return [web > 0 && tx("cat.taken", { dur: durShort(web) }), win > 0 && tx("cat.takenWin", { dur: durShort(win) })].filter(Boolean).join(" · ");
+}
 /** Items that count in the category totals: with 设置 › 行为 「统计里不算已忽略的应用」 on (default), ignored apps are
  *  left out like tai-core leaves them out of every total (the 明细 list keeps them). Sites are unaffected. */
 export function statsItems(items: CatalogItem[]): CatalogItem[] {
   return state.config?.General.HideIgnoredInStats === false ? items : items.filter((i) => i.kind !== "app" || !i.ignored);
 }
-/** Merge key of a catalogue item: the same display name tai-core merges by (apps: `item.name`; sites: `siteDisplay`). */
-export const itemKey = (it: CatalogItem) => nameKey(it.site ? siteDisplay(it.site) : it.name);
+/** Merge key of a catalogue item: the same display name tai-core merges by (apps: `item.name`; sites: `siteDisplay`).
+ *  A website in an app category, or windows, never share a row with an app of the same name. */
+export const itemKey = (it: CatalogItem) => (codeSite(it.id) !== null ? "s:" : codeTitle(it.id) !== null ? "w:" : "") + nameKey(it.site ? siteDisplay(it.site) : it.name);
 
 // ------------------------------------------------------------------ categories + colours
 
@@ -99,7 +177,7 @@ export function catInfos(kind: CatalogKind | "web"): CatInfo[] {
     color: HEX.test(c.color) ? (metas.get(c.id) ?? `var(--chart-${(i % 8) + 1})`) : `var(--chart-${(i % 8) + 1})`,
     cat: c,
   }));
-  out.push({ id: 0, name: "未分类", iconFile: "", color: "var(--chart-uncategorized)", cat: null });
+  out.push({ id: 0, name: tx("cat.uncategorized"), iconFile: "", color: "var(--chart-uncategorized)", cat: null });
   return out;
 }
 
@@ -113,107 +191,69 @@ export const catOfId = (id: number, known: Set<number>) => (id && known.has(id) 
 /** `AI 类` / `游戏类` / `python 类`: a space only after a Latin name (§6.1). */
 export function catNameWord(name: string): string {
   const last = name.codePointAt(name.length - 1) ?? 0;
-  return last && last < 0x2e80 ? `${name} 类` : `${name}类`;
+  return tx(last && last < 0x2e80 ? "cat.wordSp" : "cat.word", { name });
 }
 /** 应用 / 网站 noun of a kind. */
-export const itemNoun = (k: CatalogKind) => (k === "app" ? "应用" : "网站");
+export const itemNoun = (k: CatalogKind) => tx(k === "app" ? "common.app" : "common.site");
+/** 3 个应用 / 3 个网站. */
+export const nItems = (k: CatalogKind, n: number) => tn(k === "app" ? "common.nApps" : "common.nSites", n);
+/** `9 个应用 · 3 个网站 · 2 个应用的窗口`: websites in an app category and apps with windows there are named only when there
+ *  are some. */
+export const nMembers = (k: CatalogKind, n: number, sites: number, windows = 0, sep = " · ") =>
+  [n || !(sites + windows) ? nItems(k, n) : "", sites ? nItems("site", sites) : "", windows ? tn("cat.nWindowsOf", windows) : ""].filter(Boolean).join(sep);
+/** The same for a selection of rows. */
+export function nRows(k: CatalogKind, rows: { ids: number[] }[], sep = tx("common.listSep")): string {
+  const sites = rows.filter((r) => codeSite(r.ids[0]) !== null).length;
+  const windows = rows.filter((r) => codeTitle(r.ids[0]) !== null).length;
+  return nMembers(k, rows.length - sites - windows, sites, windows, sep);
+}
 
 // ------------------------------------------------------------------ period wording (§9)
 
 export interface CatWords {
+  period: Sel["period"];
   /** 本期词 PW: 今天 / 这天 / 本周 / 那周 / 本月 / 11 月 / 今年 / 2025 年 / 这 28 天. */
   pw: string;
-  /** PW in descriptions: a past week reads `12/7 那周`, otherwise = pw. */
-  pwLong: string;
+  /** The same inside a sentence: 本周 / this week. */
+  within: string;
   /** 上期词 (legend / facts): 昨天这时 / 前一天 / 上周这时 / 上一周 / 11 月同期 / 10 月 / 去年同期 / 2024 年 / 前 28 天. */
   prev: string;
-  /** 上期没用: 昨天没用 / 前一天没用 / 上周没用 / 上一周没用 / 11 月没用 / 10 月没用 / 去年没用 / 2024 年没用 / 之前没用. */
-  prevNone: string;
-  /** Top-bar tag: `本周 · 12/14–12/20` (narrow: dates only). */
+  /** Top-bar tag: `本周 · 12/14–12/20`. */
   tag: string;
-  tagNarrow: string;
   live: boolean;
 }
-const md = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
-
 /** §9 words for a selection. Ranges + cuts come from `catalogRange(sel)` (lib/catalog). */
 export function catWords(sel: Sel): CatWords {
   const r = rangeOf(sel.period, sel.anchor, sel.end);
-  const live = isLiveRange(r);
-  const pm = new Date(r.start.getFullYear(), r.start.getMonth() - 1, 1).getMonth() + 1;
-  const span = spanDays(r);
-  let pw: string, pwLong: string, prev: string, prevNone: string;
-  switch (sel.period) {
-    case "day":
-      pw = pwLong = live ? "今天" : "这天";
-      prev = live ? "昨天这时" : "前一天";
-      prevNone = live ? "昨天没用" : "前一天没用";
-      break;
-    case "week":
-      pw = live ? "本周" : "那周";
-      pwLong = live ? "本周" : `${md(r.start)} 那周`;
-      prev = live ? "上周这时" : "上一周";
-      prevNone = live ? "上周没用" : "上一周没用";
-      break;
-    case "month":
-      pw = pwLong = live ? "本月" : `${r.start.getMonth() + 1} 月`;
-      prev = live ? `${pm} 月同期` : `${pm} 月`;
-      prevNone = `${pm} 月没用`;
-      break;
-    case "year":
-      pw = pwLong = live ? "今年" : `${r.start.getFullYear()} 年`;
-      prev = live ? "去年同期" : `${r.start.getFullYear() - 1} 年`;
-      prevNone = live ? "去年没用" : `${r.start.getFullYear() - 1} 年没用`;
-      break;
-    case "custom":
-      pw = pwLong = `这 ${span} 天`;
-      prev = `前 ${span} 天`;
-      prevNone = "之前没用";
-      break;
-  }
-  const t = today();
-  const yr = r.start.getFullYear() !== t.getFullYear() || r.end.getFullYear() !== t.getFullYear();
-  const f = (d: Date) => (yr ? `${d.getFullYear()}/` : "") + md(d);
-  const dates = span === 1 ? f(r.start) : `${f(r.start)}–${f(r.end)}`;
-  return { pw, pwLong, prev, prevNone, tag: `${pw} · ${dates}`, tagNarrow: dates, live };
+  const p = periodRef(sel, "cat");
+  const pw = periodName(p);
+  return { period: sel.period, pw, within: periodIn(p), prev: prevName(prevRef(sel, "cat")), tag: `${pw} · ${rangeShort(r)}`, live: isLiveRange(r) };
 }
-/** §9 names: 本期词 / 上期词 / 上期没用. */
-export const catWord = (sel: Sel) => catWords(sel).pw;
-export const catPrevWord = (sel: Sel) => catWords(sel).prev;
-export const catPrevNone = (sel: Sel) => catWords(sel).prevNone;
 
 /** 比较词 of a ledger row (§2). `kind`: up = `--up` orange, down = muted, same = `--subtle`, none = nothing. */
 export interface CmpWord { text: string; kind: "up" | "down" | "same" | "none"; ratio: string }
 export function cmpWord(cur: number, prev: number, sel: Sel): CmpWord {
+  const less = (s: number): CmpWord => ({ text: tx("cmp.cell.less", { dur: durShort(s) }), kind: "down", ratio: "" });
   if (cur <= 0 && prev <= 0) return { text: "", kind: "none", ratio: "" };
-  if (prev <= 0) return { text: catPrevNone(sel), kind: "up", ratio: "" };
-  if (cur <= 0) return { text: `少 ${durShort(prev)}`, kind: "down", ratio: "" };
+  if (prev <= 0) return { text: nonePrev(sel, "cat"), kind: "up", ratio: "" };
+  if (cur <= 0) return less(prev);
   const d = cur - prev;
-  if (Math.abs(d) < 15 * 60 && Math.abs(d) < 0.1 * prev) return { text: "差不多", kind: "same", ratio: "" };
-  const ratio = cur >= 2 * prev && prev >= 600 ? `(${(cur / prev).toFixed(1)} 倍)` : "";
-  return d > 0 ? { text: `多 ${durShort(d)}`, kind: "up", ratio } : { text: `少 ${durShort(-d)}`, kind: "down", ratio: "" };
+  if (Math.abs(d) < 15 * 60 && Math.abs(d) < 0.1 * prev) return { text: tx("cmp.cell.same"), kind: "same", ratio: "" };
+  if (d <= 0) return less(-d);
+  return { text: tx("cmp.cell.more", { dur: durShort(d) }), kind: "up", ratio: cur >= 2 * prev && prev >= 600 ? tx("cmp.cell.ratio", { n: (cur / prev).toFixed(1) }) : "" };
 }
 
+/** `12/6` this year, `2025/11` before. */
+const dayOrMonth = (day: string, now: Date) => dateText(+day.slice(0, 4) === now.getFullYear() ? "date.mdNum" : "date.ymNum", day);
 /** `上次 12/6` / `上次 2025/11` / `没用过` (§2 unused grid). `day` "" = never. */
-export function lastText(day: string, now: Date = today()): string {
-  if (!day) return "没用过";
-  const d = parseYmd(day);
-  return d.getFullYear() === now.getFullYear() ? `上次 ${md(d)}` : `上次 ${d.getFullYear()}/${d.getMonth() + 1}`;
-}
+export const lastText = (day: string, now: Date = today()): string => (day ? tx("cat.last", { date: dayOrMonth(day, now) }) : tx("cat.never"));
 /** `11/22 起` / `2025/12 起` (§3.2). */
-export function sinceText(day: string, now: Date = today()): string {
-  if (!day) return "";
-  const d = parseYmd(day);
-  return d.getFullYear() === now.getFullYear() ? `${md(d)} 起` : `${d.getFullYear()}/${d.getMonth() + 1} 起`;
-}
+export const sinceText = (day: string, now: Date = today()): string => (day ? tx("cat.since", { date: dayOrMonth(day, now) }) : "");
 /** 最近用 (§8.3): 今天 / 昨天 / M/D / YYYY/M. */
 export function recentText(day: string, now: Date = today()): string {
   if (!day) return "—";
-  const d = parseYmd(day);
-  const n = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - d.getTime()) / 86400000);
-  if (n <= 0) return "今天";
-  if (n === 1) return "昨天";
-  return d.getFullYear() === now.getFullYear() ? md(d) : `${d.getFullYear()}/${d.getMonth() + 1}`;
+  const n = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - parseYmd(day).getTime()) / 86400000);
+  return n <= 0 ? tx("date.today") : n === 1 ? tx("date.yesterday") : dayOrMonth(day, now);
 }
 /** Hours for chart labels: `8.4h` (< 10 h one decimal), `679h`, `45m`, `0`. Same as the mocks' `hf`. */
 export function hoursText(sec: number): string {
@@ -229,6 +269,8 @@ export function hoursText(sec: number): string {
 /** One row of a category: an item merged by display name from catalogue rows (period sums). */
 export interface CatMember {
   key: string;
+  /** "site" also for a website in an app category (its ids are codes then). */
+  kind: CatalogKind;
   /** Biggest record first (all time). */
   ids: number[];
   name: string;
@@ -246,7 +288,8 @@ export interface CatMember {
   items: CatalogItem[];
 }
 /** One ledger row: a category (or 未分类) with its period sums. `members` counts every record filed there (from the
- *  timeline, used or not); `rows` are the merged items with any time ever, biggest in the period first. */
+ *  timeline, used or not), `sites` the websites and `windows` the other apps' windows counted in an app category; `rows`
+ *  are the merged items with any time ever, biggest in the period first. */
 export interface CatRow {
   info: CatInfo;
   id: number;
@@ -254,6 +297,8 @@ export interface CatRow {
   prev: number;
   total: number;
   members: number;
+  sites: number;
+  windows: number;
   rows: CatMember[];
   used: number;
   /** Last day with any time ("" = never). */
@@ -287,6 +332,7 @@ export function mergeItems(items: CatalogItem[], known: Set<number>): CatMember[
     const big = v[0];
     out.push({
       key,
+      kind: big.kind,
       ids: v.map((x) => x.id),
       name: big.name,
       short: shortName(big.name),
@@ -322,13 +368,17 @@ export function groupCatalog(kind: CatalogKind, items: CatalogItem[], timeline: 
     const merged = mergeItems(its, known).map((m) => ({ ...m, cat: info.id }));
     merged.sort((a, b) => b.period - a.period || b.total - a.total || a.ids[0] - b.ids[0]);
     const line = lines.get(info.id);
+    const sites = its.filter((x) => codeSite(x.id) !== null).length;
+    const windows = its.filter((x) => codeTitle(x.id) !== null).length;
     return {
       info,
       id: info.id,
       period: its.reduce((s, x) => s + x.period, 0),
       prev: its.reduce((s, x) => s + x.prev, 0),
       total: its.reduce((s, x) => s + x.total, 0),
-      members: line?.members ?? its.length,
+      members: line?.members ?? its.length - sites - windows,
+      sites: line?.sites ?? sites,
+      windows: line?.windows ?? windows,
       rows: merged,
       used: merged.filter((m) => m.period > 0).length,
       lastAny: line?.lastAny ?? its.reduce((m, x) => (x.lastDay > m ? x.lastDay : m), ""),
@@ -345,8 +395,8 @@ export function groupCatalog(kind: CatalogKind, items: CatalogItem[], timeline: 
 /** Everything the main page's ledger / mekko / unc card need for one (kind, period). */
 export async function loadCatPage(kind: CatalogKind, sel: Sel): Promise<CatPage> {
   const range = catalogRange(sel);
-  const [all, timeline] = await Promise.all([loadCatCatalog(kind, range), api.categoryTimeline(kind, ymd(today()), 3600)]);
-  const items = statsItems(all);
+  const [all, timeline] = await Promise.all([loadCatItems(kind, range), api.categoryTimeline(kind, ymd(today()), 3600)]);
+  const items = statsItems(all.items);
   const rows = groupCatalog(kind, items, timeline);
   const period = rows.reduce((s, r) => s + r.period, 0);
   return {
@@ -392,6 +442,9 @@ export interface UncRow {
   first: string;
   last: string;
   hint: UncHint;
+  /** 从网站里加: what stands in the place of the hint, and the domain (for the search). */
+  note?: string;
+  domain?: string;
 }
 export interface Backlog {
   /** Used in the period, biggest first. */
@@ -461,11 +514,14 @@ export function hintWord(
   narrow = false,
   via?: string,
 ): string {
-  if (r.ids.length > 1) return `${r.ids.length} 个版本`;
+  if (r.ids.length > 1) return tn("cat.hint.versions", r.ids.length);
   const h = r.hint;
-  if (h.like) return narrow ? `像 ${catName(h.like.catId)}` : `像 ${catName(h.like.catId)} 里的 ${shortName(nameOf(h.like.exampleId))}`;
-  if (via) return `在 ${via} 目录下`;
-  if (h.same) return `${kind === "app" ? "同目录" : "同域名"}多在 ${catName(h.same.catId)}`;
+  if (h.like) {
+    const cat = catName(h.like.catId);
+    return narrow ? tx("cat.hint.likeCat", { cat }) : tx("cat.hint.like", { cat, name: shortName(nameOf(h.like.exampleId)) });
+  }
+  if (via) return tx("cat.hint.dir", { dir: via });
+  if (h.same) return tx(`cat.hint.same.${kind}`, { cat: catName(h.same.catId) });
   return "";
 }
 
@@ -544,10 +600,12 @@ export function trendMarks(kind: CatalogKind, tl: CategoryTimeline, win: { start
     .sort((a, b) => b.total - a.total);
   return { items, stop: stops[0] ?? null };
 }
-/** 近半年 sentence (§5 foot) as parts; the page joins `lead` and adds ` · 每月已归类 a%→b%` when it fits. */
-export function trendFoot(months: ShareMonth[], keys: number[], catName: (id: number) => string): { lead: string; covered: [number, number] } {
+/** 近半年 sentence (§5 foot) as parts; the page joins `lead` and adds ` · 每月已归类 a%→b%` when it fits.
+ *  Months before the first record say nothing about a change and are left out. */
+export function trendFoot(all: ShareMonth[], keys: number[], catName: (id: number) => string): { lead: string; covered: [number, number] } {
+  const months = all.slice(Math.max(0, all.findIndex((m) => m.total > 0)));
   const n = months.length;
-  const h = Math.max(3, Math.floor(n / 2));
+  const h = Math.max(1, Math.floor(n / 2));
   const share = (m: ShareMonth, k: number) => (m.total ? (m.by.get(k) ?? 0) / m.total : 0);
   const avg = (k: number, a: number, b: number) => months.slice(a, b).reduce((s, m) => s + share(m, k), 0) / Math.max(1, b - a);
   const ch = keys.map((k) => ({ k, a: avg(k, 0, h), b: avg(k, n - h, n) }));
@@ -555,13 +613,14 @@ export function trendFoot(months: ShareMonth[], keys: number[], catName: (id: nu
   const up = [...ch].sort((x, y) => y.b - y.a - (x.b - x.a))[0];
   const dn = [...ch].sort((x, y) => x.b - x.a - (y.b - y.a))[0];
   if (up && up.b - up.a >= 0.04) {
-    const r = up.b / Math.max(1e-6, up.a);
-    parts.push(`${catName(up.k)}占比` + (r >= 1.8 && r < 2.5 ? "翻倍" : r >= 2.5 ? `涨到 ${Math.round(r)} 倍` : `从 ${Math.round(up.a * 100)}% 涨到 ${Math.round(up.b * 100)}%`));
+    // from next to nothing, "n times" is a huge number without a meaning
+    const r = up.a >= 0.02 ? up.b / up.a : 0;
+    parts.push(tx(r >= 2.5 ? "cat.trend.times" : r >= 1.8 ? "cat.trend.double" : "cat.trend.up", { name: catName(up.k), n: Math.round(r), a: Math.round(up.a * 100), b: Math.round(up.b * 100) }));
   }
   if (dn && dn.a - dn.b >= 0.04)
-    parts.push(catName(dn.k) + (dn.b < 0.25 * dn.a ? "几乎没了" : `从 ${Math.round(dn.a * 100)}% 降到 ${Math.round(dn.b * 100)}%`));
+    parts.push(tx(dn.b < 0.25 * dn.a ? "cat.trend.gone" : "cat.trend.down", { name: catName(dn.k), a: Math.round(dn.a * 100), b: Math.round(dn.b * 100) }));
   const cov = (m: ShareMonth | undefined) => (m && m.total ? Math.round((1 - (m.by.get(0) ?? 0) / m.total) * 100) : 0);
-  return { lead: parts.length ? "近半年" + parts.join("，") : "各类占比一直差不多", covered: [cov(months[0]), cov(months[n - 1])] };
+  return { lead: parts.length ? tx("cat.trend.halfYear", { text: parts.join(tx("common.clauseSep")) }) : tx("cat.trend.same"), covered: [cov(months[0]), cov(months[n - 1])] };
 }
 
 // ------------------------------------------------------------------ 分类大事记 (§6)
@@ -614,15 +673,15 @@ export function detectEvents(kind: CatalogKind, tl: CategoryTimeline, catName: (
       out.push({
         kind: "cat_first", date: c.first, month: m, cat: c.id, item: null, series: c.months, weight: c.total, unc: false,
         topKey: nameKey(itemOf.get(c.topFirst)?.name ?? nameOf(c.topFirst)), ago: 0,
-        head: `开始有 ${cw}`,
-        ctx: `第一个是 ${short(c.topFirst)} · 当月 ${hoursText(c.months[monthIdx(tl.month0, m)] ?? 0)} · 到现在 ${hoursText(c.total)}`,
+        head: tx("cat.event.catFirst", { name: cw }),
+        ctx: tx("cat.event.catFirstNote", { name: short(c.topFirst), month: hoursText(c.months[monthIdx(tl.month0, m)] ?? 0), total: hoursText(c.total) }),
       });
     }
     const ago = daysDiff(c.last, tl.last);
     if (ago >= 30) {
       out.push({
         kind: "cat_last", date: c.last, month: c.last.slice(0, 7), cat: c.id, item: null, series: c.months, weight: c.total, unc: false,
-        topKey: "", ago, head: `${cw}最后一次`, ctx: `之后 ${ago} 天没再用 · 那天是 ${short(c.topLast)}`,
+        topKey: "", ago, head: tx("cat.event.catLast", { name: cw }), ctx: tx("cat.event.catLastNote", { n: ago, name: short(c.topLast) }),
       });
     }
   }
@@ -635,18 +694,20 @@ export function detectEvents(kind: CatalogKind, tl: CategoryTimeline, catName: (
       const fi = it.months.findIndex((v) => v >= 3600);
       const fm = fi >= 0 ? monthAt(tl.month0, fi) : it.first.slice(0, 7);
       const fv = it.months[monthIdx(tl.month0, fm)] ?? 0;
-      const where = it.allUnc ? "" : `归在 ${catName(cat)} · `;
+      const notes = [tx("cat.event.thatMonth", { dur: hoursText(fv) }), tx("cat.event.total", { dur: hoursText(it.total) })];
+      if (peakM !== fm) notes.splice(1, 0, tx("cat.event.most", { month: dateText("date.mSp", peakM), dur: hoursText(it.months[peakI]) }));
+      if (!it.allUnc) notes.unshift(tx("cat.event.in", { cat: catName(cat) }));
       out.push({
         kind: "item_new", date: `${fm}-01`, month: fm, cat, item: it, series: it.months, weight: it.total, unc: it.allUnc, topKey: nameKey(it.name), ago: 0,
-        head: `${nm} 来了` + (it.allUnc ? "，没归类" : ""),
-        ctx: `${where}当月 ${hoursText(fv)}` + (peakM !== fm ? ` · 最多 ${+peakM.slice(5)} 月 ${hoursText(it.months[peakI])}` : "") + ` · 一共 ${hoursText(it.total)}`,
+        head: tx(it.allUnc ? "cat.event.itemNewUnc" : "cat.event.itemNew", { name: nm }),
+        ctx: notes.join(" · "),
       });
     }
     if (it.total >= th.peak && daysDiff(it.last, tl.last) >= 30) {
       out.push({
         kind: "item_peak", date: `${peakM}-01`, month: peakM, cat, item: it, series: it.months, weight: it.total, unc: it.allUnc, topKey: nameKey(it.name), ago: 0,
-        head: `${nm} 用得最多的一个月`,
-        ctx: `${hoursText(it.months[peakI])} · ${cat ? catNameWord(catName(cat)) : "未分类"} · ${+it.last.slice(0, 4)}/${+it.last.slice(5, 7)} 之后就没用了`,
+        head: tx("cat.event.itemPeak", { name: nm }),
+        ctx: [hoursText(it.months[peakI]), cat ? catNameWord(catName(cat)) : tx("cat.uncategorized"), tx("cat.event.endedAfter", { date: dateText("date.ymNum", it.last) })].join(" · "),
       });
     }
   }
@@ -756,13 +817,12 @@ export function ledDays(days: HeatDay[]): { cat: number; days: number; secs: num
 export function dashedText(state: "pre" | "fut" | "gap", days: HeatDay[], y: CategoryYear, short = false): string {
   const own = days.filter((d) => d.state === state);
   if (!own.length) return "";
-  if (short) return state === "pre" ? "还没开始记录" : state === "fut" ? "还没到" : "没有网站记录";
-  const f = (s: string) => `${+s.slice(5, 7)}/${+s.slice(8, 10)}`;
-  if (state === "pre") return `${f(y.first)} 才开始记录`;
-  if (state === "gap") return `${f(y.last)} 之后没有网站记录`;
+  if (short) return tx(`cat.dash.${state}`);
+  if (state === "pre") return tx("cat.dash.preDate", { date: dateText("date.mdNum", y.first) });
+  if (state === "gap") return tx("cat.dash.gapDate", { date: dateText("date.mdNum", y.last) });
   const a = own[0].day;
   const b = own[own.length - 1].day;
-  return a === b ? `${f(a)} 还没到` : `${f(a)} – ${f(b)} 还没到`;
+  return tx("cat.dash.futDate", { date: a === b ? dateText("date.mdNum", a) : dateRange(a, b, "spaced", y.year) });
 }
 
 // ------------------------------------------------------------------ members page (§8)
@@ -814,11 +874,18 @@ export function hourFoot(cat: number[], all: number[]): { start: number | null; 
 
 /** `[(id, original category)]` of a move; undo = one batch call per original category. */
 export type MoveRecord = [number, number][];
+/** One step, also for apps together with websites. */
+async function assign(kind: CatalogKind, ids: number[], to: number): Promise<void> {
+  const sites = ids.map(codeSite).filter((x) => x !== null);
+  if (!sites.length) return api.setCategory(kind, ids, to);
+  await api.setAppCategoryMembers(ids.filter((id) => codeSite(id) === null), sites, to);
+  await loadSiteAppCats();
+}
 /** Move `ids` to `to` and return the undo record (the ids' categories before the move, from the catalogue rows /
  *  hints the page holds; `before(id)` must return the raw category id). */
 export async function moveTo(kind: CatalogKind, ids: number[], to: number, before: (id: number) => number): Promise<MoveRecord> {
   const rec: MoveRecord = ids.map((id) => [id, before(id)]);
-  await api.setCategory(kind, ids, to);
+  await assign(kind, ids, to);
   return rec;
 }
 export async function undoMove(kind: CatalogKind, rec: MoveRecord): Promise<void> {
@@ -828,5 +895,5 @@ export async function undoMove(kind: CatalogKind, rec: MoveRecord): Promise<void
     if (v) v.push(id);
     else by.set(c, [id]);
   }
-  for (const [c, ids] of by) await api.setCategory(kind, ids, c);
+  for (const [c, ids] of by) await assign(kind, ids, c);
 }

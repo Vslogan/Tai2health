@@ -5,17 +5,18 @@
 //   时段: weeks (columns, `heat`: 26 back from the period end, or the period's weeks) × hour of day (rows, 6 → 次日 5);
 //         equal shades next to each other in a row merge into ONE block (rounded outer corners only).
 import { computed, ref, watch } from "vue";
+import { t, tn } from "../../i18n";
+import { dateRange, dateText, weekdays } from "../../i18n/fmt";
 import type { DetailFacts, HeatWeek } from "../../lib/api";
 import { showTip, tip, tipRow, tipSub, tipTitle } from "../../lib/charts";
-import { dur, levels, md, verb, weekday, ymdShort, type DetailKind } from "../../lib/detail";
+import { dur, levels, md, weekday, ymdShort } from "../../lib/detail";
 import { parseYmd, rangeOf, today, ymd, type Sel } from "../../lib/time";
 import Segmented from "../ui/Segmented.vue";
 import DCard from "./DCard.vue";
 import Plot from "./Plot.vue";
-import { dark, mergedBlocks, mix, narrow, plusDays, tw, type Drill, type FootPart, type Sh } from "./geo";
+import { dark, mergedBlocks, mix, narrow, plusDays, say, tw, type Drill, type FootPart, type Sh } from "./geo";
 
 const props = defineProps<{
-  kind: DetailKind;
   sel: Sel;
   color: string;
   day0: string;
@@ -29,7 +30,6 @@ const emit = defineEmits<{ drill: [d: Drill] }>();
 const KEY = "tai.detail.heatMode";
 const mode = ref<"cal" | "hour">(localStorage.getItem(KEY) === "hour" ? "hour" : "cal");
 watch(mode, (m) => localStorage.setItem(KEY, m));
-const V = computed(() => verb(props.kind));
 const LV = [0, 24, 46, 70, 100];
 const fillOf = (lv: number) => (lv >= 4 ? props.color : mix(props.color, LV[lv] + (dark.value ? 8 : 0)));
 const period = computed(() => {
@@ -121,11 +121,12 @@ function calLayout(w: number, h: number): CalL {
     const dd = parseYmd(d);
     if (dd.getDate() === 1) {
       const lx = row === 0 ? x : x + cs; // month starts mid-week → label at its first full column
-      S.push({ t: "x", x: lx, y: oy + 10, s: `${dd.getMonth() + 1}月`, cls: "ax" });
+      S.push({ t: "x", x: lx, y: oy + 10, s: dateText("date.m", dd), cls: "ax" });
     }
   });
-  for (const [r, s] of [[0, "一"], [2, "三"], [4, "五"], [6, "日"]] as const)
-    S.push({ t: "x", x: ox, y: oy + HEADH + cs * (r + 0.5) + 3.5, s, cls: "ax" });
+  weekdays("narrow").forEach((s, r) => {
+    if (r % 2 === 0) S.push({ t: "x", x: ox, y: oy + HEADH + cs * (r + 0.5) + 3.5, s, cls: "ax" });
+  });
   if (box) {
     const b = box as { x0: number; x1: number; y0: number; y1: number };
     S.push({ t: "r", x: b.x0 - 0.5, y: b.y0 - 0.5, w: b.x1 - b.x0 + 1, h: b.y1 - b.y0 + 1, rx: 2.5, cls: "hl" });
@@ -158,7 +159,7 @@ function hourLayout(w: number, h: number): HourL {
   for (let r = 0; r < 24; r++) {
     const hh = (r + 6) % 24;
     const y = top + r * rh;
-    if (hh % 6 === 0) S.push({ t: "x", x: GL - 5, y: y + rh / 2 + 3.5, s: hh === 0 ? "次日 0" : `${hh} 点`, a: "end", cls: "ax" });
+    if (hh % 6 === 0) S.push({ t: "x", x: GL - 5, y: y + rh / 2 + 3.5, s: hh === 0 ? t("detail.axis.next") : t("clock.h", { h: hh }), a: "end", cls: "ax" });
     grid.push(W.map((x) => lv(x.hours[hh])));
   }
   // equal shades touching left/right AND up/down form one block (one fill, square inner corners, round outer ones);
@@ -178,7 +179,7 @@ function hourLayout(w: number, h: number): HourL {
     const m = Number(x.start.slice(5, 7));
     const d = Number(x.start.slice(8, 10));
     const xx = GL + i * cw;
-    const s = m === 1 || i === 0 ? `${x.start.slice(0, 4)}/${m}` : `${m}月`;
+    const s = dateText(m === 1 || i === 0 ? "date.ymNum" : "date.m", x.start);
     if (m !== lastM && (d <= 7 || i === 0) && xx >= lastX + 4) {
       S.push({ t: "x", x: xx, y: h - 2, s, cls: m === 1 ? "ax b" : "ax" });
       lastX = xx + tw(s, 10);
@@ -191,7 +192,7 @@ function hourLayout(w: number, h: number): HourL {
 // ------------------------------------------------------------------ words
 const calFoot = computed<FootPart[]>(() => {
   const f = props.facts;
-  if (!f.first) return [`还没${V.value}过`];
+  if (!f.first) return [t("detail.never.app")];
   const ds = yearDays.value.filter((x) => x.v >= 0);
   const used = ds.filter((x) => x.v > 0);
   const tot = used.reduce((a, x) => a + x.v, 0);
@@ -202,10 +203,10 @@ const calFoot = computed<FootPart[]>(() => {
     best = Math.max(best, run);
   }
   const top = used.reduce((m, x) => (x.v > m.v ? x : m), { d: "", v: 0 });
-  const out: FootPart[] = [`${year.value} 年${V.value}了 `, { b: String(used.length) }, ` 天，共 ${dur(tot)}`];
-  if (best > 1) out.push(`，最长连着 ${best} 天`);
-  if (top.v && !narrow.value) out.push(` · 最多 ${md(top.d)}，${dur(top.v)}`);
-  if (years.value.length > 1 && !narrow.value) out.push(` · 全部 ${f.span} 天里${V.value}了 ${f.days} 天`);
+  const out: FootPart[] = say(tn("detail.cal.foot.app", used.length, { y: year.value, dur: dur(tot) }));
+  if (best > 1) out.push(t("common.clauseSep") + t("detail.cal.streak", { days: tn("common.nDays", best) }));
+  if (top.v && !narrow.value) out.push(` · ${t("detail.cal.most", { date: md(top.d), dur: dur(top.v) })}`);
+  if (years.value.length > 1 && !narrow.value) out.push(` · ${t("detail.cal.all.app", { m: f.span, n: f.days })}`);
   return out;
 });
 const hourFoot = computed<FootPart[]>(() => {
@@ -214,7 +215,7 @@ const hourFoot = computed<FootPart[]>(() => {
   const prof = new Array(24).fill(0) as number[];
   for (const x of W) x.hours.forEach((v, i) => (prof[i] += v));
   const tot = prof.reduce((a, b) => a + b, 0);
-  if (!tot) return [`这 ${W.length} 周没${V.value}`];
+  if (!tot) return [tn("detail.hour.none.app", W.length)];
   const w3 = (h: number) => prof[h] + prof[(h + 1) % 24] + prof[(h + 2) % 24];
   let bh = 0;
   for (let h = 1; h < 24; h++) if (w3(h) > w3(bh)) bh = h;
@@ -222,24 +223,17 @@ const hourFoot = computed<FootPart[]>(() => {
   let bi = 0;
   W.forEach((x, i) => x.hours.forEach((v, j) => v > W[bw].hours[bi] && ((bw = i), (bi = j))));
   const used = W.filter((x) => x.hours.some((v) => v > 0)).length;
-  return [
-    `${W.length} 周里 ${used} 周${V.value}过，多在 `,
-    { b: `${bh}–${(bh + 3) % 24 || 24} 点` },
-    `（${Math.round((100 * w3(bh)) / tot)}%）`,
-    narrow.value ? "" : ` · 最多是 ${md(W[bw].start)} 那周 ${bi} 点，${dur(W[bw].hours[bi])}`,
-  ];
+  const out = say(tn("detail.hour.foot.app", W.length, { m: used, a: bh, b: (bh + 3) % 24 || 24, p: Math.round((100 * w3(bh)) / tot) }));
+  if (!narrow.value) out.push(` · ${t("detail.hour.most", { date: md(W[bw].start), h: bi, dur: dur(W[bw].hours[bi]) })}`);
+  return out;
 });
-const desc = computed(() =>
-  narrow.value
-    ? mode.value === "cal"
-      ? `一格 = 一天，越深越久 · 框 = ${periodWord.value}`
-      : `一列 = 一周，一行 = 一个钟点 · 框 = ${periodWord.value}`
-    : mode.value === "cal"
-    ? `一格 = 一天，越深${V.value}得越久（按它自己的四档） · 框 = ${periodWord.value}`
-    : `一列 = 一周，一行 = 一个钟点，越深${V.value}得越久 · 一样深的连成一块 · 框 = ${periodWord.value}`,
-);
-const periodWord = computed(() => (props.sel.period === "day" ? md(period.value.a) : props.sel.period === "week" ? "这周" : "这段时间"));
-const title = computed(() => (mode.value === "cal" ? `${year.value} 年每天${V.value}了多久` : `近 ${props.heat.length} 周几点在${V.value}`));
+const desc = computed(() => {
+  const period = periodWord.value;
+  if (narrow.value) return t(mode.value === "cal" ? "detail.cal.desc.short" : "detail.hour.desc.short", { period });
+  return t(mode.value === "cal" ? "detail.cal.desc.app" : "detail.hour.desc.app", { period });
+});
+const periodWord = computed(() => (props.sel.period === "day" ? md(period.value.a) : t(props.sel.period === "week" ? "detail.heat.week" : "detail.heat.span")));
+const title = computed(() => (mode.value === "cal" ? t("detail.cal.title.app", { y: year.value }) : t("detail.hour.title.app", { n: props.heat.length })));
 const yearOpts = computed(() => years.value.slice(-(narrow.value ? 3 : 5)).map((y) => ({ value: y, label: String(y) })));
 
 // ------------------------------------------------------------------ pointer
@@ -249,7 +243,7 @@ function calAt(L: CalL, x: number, y: number) {
 function onCalMove(L: CalL, x: number, y: number, ev: MouseEvent) {
   const c = calAt(L, x, y);
   if (!c) return;
-  showTip(ev, tip(tipTitle(`${ymdShort(c.d)} ${weekday(c.d)}`), tipRow(c.v ? props.color : null, `${V.value}了`, c.v ? dur(c.v) : `没${V.value}`, { strong: true }), tipSub("点一下看这天")));
+  showTip(ev, tip(tipTitle(t("detail.tip.day", { date: ymdShort(c.d), wd: weekday(c.d) })), tipRow(c.v ? props.color : null, t("detail.used.app"), c.v ? dur(c.v) : t("detail.notUsed.app"), { strong: true }), tipSub(t("detail.click.day"))));
 }
 function onCalTap(L: CalL, x: number, y: number) {
   const c = calAt(L, x, y);
@@ -268,11 +262,11 @@ function onHourMove(L: HourL, x: number, y: number, ev: MouseEvent) {
   showTip(
     ev,
     tip(
-      tipTitle(`${md(c.wk.start)}–${md(plusDays(c.wk.start, 6))} 那周 · ${c.hh}:00–${c.hh + 1}:00`),
-      tipRow(v ? props.color : null, "这周这个钟点", v ? dur(v) : `没${V.value}`, { strong: true }),
-      v > 0 && tipRow(null, "平均每天", dur(v / 7), { muted: true }),
-      tipRow(null, "这周一共", dur(c.wk.hours.reduce((a, b) => a + b, 0)), { muted: true }),
-      tipSub("点一下看这周"),
+      tipTitle(`${t("period.weekRange", { range: dateRange(c.wk.start, plusDays(c.wk.start, 6), "days") })} · ${c.hh}:00–${c.hh + 1}:00`),
+      tipRow(v ? props.color : null, t("detail.hour.tip.cell"), v ? dur(v) : t("detail.notUsed.app"), { strong: true }),
+      v > 0 && tipRow(null, t("apps.ridge.tip.day"), dur(v / 7), { muted: true }),
+      tipRow(null, t("detail.hour.tip.week"), dur(c.wk.hours.reduce((a, b) => a + b, 0)), { muted: true }),
+      tipSub(t("detail.click.week")),
     ),
   );
 }
@@ -284,15 +278,15 @@ function onHourTap(L: HourL, x: number, y: number) {
 
 <template>
   <DCard :desc="desc" :foot="mode === 'cal' ? calFoot : hourFoot" :busy="busy">
-    <template #title>{{ title }}</template>
+    <template #title><span>{{ title }}</span></template>
     <template #tools>
       <Segmented v-if="mode === 'cal' && yearOpts.length > 1" v-model="year" size="sm" :options="yearOpts" />
       <Segmented
         v-model="mode"
         size="sm"
         :options="[
-          { value: 'cal', label: '日历' },
-          { value: 'hour', label: '时段' },
+          { value: 'cal', label: t('detail.heat.cal') },
+          { value: 'hour', label: t('detail.heat.hour') },
         ]"
       />
     </template>

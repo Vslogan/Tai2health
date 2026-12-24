@@ -1,6 +1,8 @@
 // 明细 list (design 14 §13): the flat entry list the list card virtualises — table rows (optionally under 最近使用
 // dividers) or the hour-grouped feed (day header → hour header → rows, like the old 网站 page's history feed).
 import type { WebHistoryRow } from "../../lib/insights";
+import { t } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
 import { lastUsedBucket, normText, type CatalogItem } from "../../lib/catalog";
 import { dayTitle, pad2 } from "../web/webUtil";
 
@@ -39,11 +41,11 @@ export interface FeedIn {
  *  hour at 60 m (pages of one hour may overlap).
  *  `multiDay`: a day header above every day. `focusDay` (single-day period): that day carries no header (the context
  *  line names it); earlier days that follow get a faint `prior` header, and when the focus day has no rows at all a
- *  note row says so (`focusWord` = 今天 / 12/14). `partialLast`: more rows are still to be loaded → the last hour's
+ *  note row says so (`focusWord` = 今天 / 12/14, inside a sentence). `partialLast`: more rows are still to be loaded → the last hour's
  *  count gets a "+". `priorBefore`: days before it are the faint lead-in of a running period. */
 export function groupByHour(
   list: FeedIn[],
-  opt: { multiDay: boolean; partialLast: boolean; focusDay?: string; focusWord?: string; priorBefore?: string },
+  opt: { multiDay: boolean; partialLast: boolean; focusDay?: string; focusWord: string; priorBefore?: string },
 ): Entry[] {
   const out: Entry[] = [];
   let i = 0;
@@ -52,7 +54,7 @@ export function groupByHour(
   let dayIds = new Set<string>();
   const fd = opt.focusDay;
   if (fd && list.length && list[0].hour.slice(0, 10) !== fd)
-    out.push({ k: "note", key: "note" + fd, label: `${opt.focusWord ?? "这天"}还没有记录 · 下面是 ${shortDay(list[0].hour)}` });
+    out.push({ k: "note", key: "note" + fd, label: t("apps.feed.none", { period: opt.focusWord, date: dateText("date.mdNum", list[0].hour) }) });
   while (i < list.length) {
     const h = list[i].hour;
     let j = i;
@@ -82,7 +84,6 @@ export function groupByHour(
   }
   return out;
 }
-const shortDay = (h: string) => `${Number(h.slice(5, 7))}/${Number(h.slice(8, 10))}`;
 
 /** Feed summary of the rows inside [from, to] (days, "yyyy-MM-dd"): distinct items (apps) or rows (pages) and the
  *  capped hour total — the context line's "17 个网页 · 25m". */

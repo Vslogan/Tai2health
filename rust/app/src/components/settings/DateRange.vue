@@ -2,6 +2,7 @@
 // Two native date inputs styled like shadcn Input + quick range chips (muted Tabs track, white active pill).
 // Values are yyyy-MM-dd strings.
 import { computed } from "vue";
+import { t as tx } from "../../i18n";
 import { addMonths, ymd, today } from "../../lib/time";
 
 const start = defineModel<string>("start", { required: true });
@@ -13,10 +14,10 @@ const max = computed(() => ymd(today()));
 const invalid = computed(() => !!start.value && !!end.value && start.value > end.value);
 
 const QUICK = [
-  { key: "month", label: "本月" },
-  { key: "last", label: "上月" },
-  { key: "year", label: "今年" },
-  { key: "all", label: "全部" },
+  { key: "month", label: "period.name.thisMonth" },
+  { key: "last", label: "period.name.lastMonth" },
+  { key: "year", label: "period.name.thisYear" },
+  { key: "all", label: "period.all" },
 ] as const;
 type QKey = (typeof QUICK)[number]["key"];
 
@@ -61,10 +62,10 @@ function clamp(v: string): string {
         :class="{ invalid }"
         :min="MIN"
         :max="max"
-        title="开始日期"
+        :title="tx('set.range.start')"
         @change="start = clamp(($event.target as HTMLInputElement).value)"
       />
-      <span class="to">至</span>
+      <span class="to">{{ tx("set.range.to") }}</span>
       <input
         :value="end"
         type="date"
@@ -72,16 +73,16 @@ function clamp(v: string): string {
         :class="{ invalid }"
         :min="MIN"
         :max="max"
-        title="结束日期"
+        :title="tx('set.range.end')"
         @change="end = clamp(($event.target as HTMLInputElement).value)"
       />
       <slot />
     </div>
     <div v-if="quick || invalid" class="qrow">
-      <span v-if="invalid" class="err">开始日期不能晚于结束日期</span>
+      <span v-if="invalid" class="err">{{ tx("set.range.wrong") }}</span>
       <div v-if="quick" class="quick">
         <button v-for="q in QUICK" :key="q.key" type="button" class="qc" :class="{ on: activeQuick === q.key }" @click="pick(q.key)">
-          {{ q.label }}
+          {{ tx(q.label) }}
         </button>
       </div>
     </div>

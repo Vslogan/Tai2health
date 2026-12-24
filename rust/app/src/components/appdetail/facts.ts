@@ -1,35 +1,46 @@
 // 全部记录 rows of the identity card (vA gen.py ident()): plain key / value pairs over all history.
+import { t, th, tn } from "../../i18n";
+import { dateRange } from "../../i18n/fmt";
 import type { DetailFacts } from "../../lib/api";
-import { dur, md, relHour, ymdShort } from "../../lib/detail";
+import { esc } from "../../lib/charts";
+import { dur, relHour, ymdShort } from "../../lib/detail";
 
+/** `v` is HTML: `<b>` and `<span class="m">` (muted). */
 export interface Fact {
   k: string;
   v: string;
-  b?: string;
-  m?: string;
 }
+const bold = (s: string) => `<b>${esc(s)}</b>`;
+const muted = (s: string) => `<span class="m">${esc(s)}</span>`;
+/** 6 天 · 10/5–10/10, the part behind the dot muted. */
+const withNote = (v: string, note: string) => esc(v) + muted(` · ${note}`);
+
 /** `short` (narrow window): long muted tails shrink so the rows are never cut with "…". `linked` = all-time seconds
  *  credited through a 关联 group (not in 一共 or any total), shown as its own row when > 0. */
 export function identityFacts(f: DetailFacts, short = false, linked = 0): Fact[] {
-  const link: Fact[] = linked > 0 ? [{ k: "关联计时", v: dur(linked), m: short ? "" : " · 不算进总时长" }] : [];
-  if (!f.first) return [{ k: "一共", v: "还没用过" }, ...link];
   const rows: Fact[] = [];
-  const fh = Number(f.first.slice(11, 13));
-  rows.push({ k: "第一次用", v: ymdShort(f.first.slice(0, 10)), m: ` ${fh} 点` });
-  rows.push({ k: "最近一次", v: relHour(f.last) });
-  rows.push({ k: "一共", v: "", b: dur(f.total) });
-  rows.push(...link);
-  rows.push({ k: "用过", v: "", b: String(f.days), m: ` 天 / ${f.span} 天里` });
-  rows.push({ k: "用的那天平均", v: dur(f.avg) });
-  rows.push({ k: "全部记录里多在", v: `${f.peakHour}–${(f.peakHour + 3) % 24 || 24} 点`, m: ` · 占 ${Math.round(f.peakShare * 100)}%` });
-  if (f.bestSecs) rows.push({ k: "最多的一天", v: ymdShort(f.bestDay), m: ` · ${dur(f.bestSecs)}` });
+  const add = (k: string, v: string) => rows.push({ k, v });
+  const addLinked = () => linked > 0 && add(t("detail.fact.linked"), short ? esc(dur(linked)) : withNote(dur(linked), t("detail.fact.linkedNote")));
+  if (!f.first) {
+    add(t("apps.col.ever"), esc(t("detail.never.app")));
+    addLinked();
+    return rows;
+  }
+  add(t("detail.fact.first.app"), th("detail.fact.dateHour", { date: ymdShort(f.first.slice(0, 10)), h: Number(f.first.slice(11, 13)) }));
+  add(t("detail.fact.last.app"), esc(relHour(f.last)));
+  add(t("apps.col.ever"), bold(dur(f.total)));
+  addLinked();
+  add(t("detail.fact.days.app"), th("detail.fact.daysOf.app", { n: f.days, m: f.span }));
+  add(t("detail.fact.avg.app"), esc(dur(f.avg)));
+  add(t("detail.fact.usual"), th("detail.fact.usualAt", { a: f.peakHour, b: (f.peakHour + 3) % 24 || 24, p: Math.round(f.peakShare * 100) }));
+  if (f.bestSecs) add(t("detail.fact.best"), withNote(ymdShort(f.bestDay), dur(f.bestSecs)));
   const lr = f.longestRun;
-  rows.push(lr && lr.days > 1 ? { k: "最长连着用", v: `${lr.days} 天`, m: ` · ${md(lr.from)}–${md(lr.to)}` } : { k: "最长连着用", v: "没连着过" });
-  if (f.currentRun && f.currentRun.days > 1) rows.push({ k: "现在连着", v: `${f.currentRun.days} 天` });
+  add(t("detail.fact.longest.app"), lr && lr.days > 1 ? withNote(tn("common.nDays", lr.days), dateRange(lr.from, lr.to, "days")) : esc(t("detail.fact.noStreak")));
+  if (f.currentRun && f.currentRun.days > 1) add(t("detail.fact.current"), esc(tn("common.nDays", f.currentRun.days)));
   const g = f.longestGap;
-  if (g) rows.push({ k: "最长没打开", v: `${g.days} 天`, m: short ? ` · ${ymdShort(g.from)} 起` : ` · ${ymdShort(g.from)}–${md(g.to)} 之间` });
-  if (f.rank) rows.push({ k: `${f.rankYear} 年排`, v: "第 ", b: String(f.rank), m: short ? ` / ${f.ranked}` : ` / ${f.ranked} 个用过 1 分钟以上的` });
-  const w30 = (v: number) => (v <= 0 ? "没用" : v < 60 ? "几乎没用" : dur(v));
-  rows.push(f.last30 || f.prev30 ? { k: "近 30 天", v: w30(f.last30), m: ` · 再前 30 天 ${w30(f.prev30)}` } : { k: "近 30 天", v: "", m: "没用过" });
+  if (g) add(t("detail.fact.gap.app"), withNote(tn("common.nDays", g.days), short ? t("detail.fact.gapFrom", { date: ymdShort(g.from) }) : t("detail.fact.gapIn", { range: dateRange(g.from, g.to, "week") })));
+  if (f.rank) add(t("detail.fact.rank", { y: f.rankYear }), th(short ? "detail.fact.rankShort" : "detail.fact.rankOf.app", { n: f.rank, total: f.ranked }));
+  const w30 = (v: number) => (v <= 0 ? t("detail.notUsed.app") : v < 60 ? t("detail.fact.hardly.app") : dur(v));
+  add(tn("period.lastDays", 30), f.last30 || f.prev30 ? withNote(w30(f.last30), t("detail.fact.before30", { dur: w30(f.prev30) })) : muted(t("detail.fact.none30.app")));
   return rows;
 }

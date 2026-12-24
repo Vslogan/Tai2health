@@ -1,27 +1,48 @@
 //! Tauri shell around `tai-core`: window, tray, single instance, autostart,
 //! background tracker + browser websocket server, and IPC commands.
 
+mod backup;
 mod commands;
 mod detail;
 mod diagnostics;
+mod err;
 mod insight_app;
 mod insight_web;
+mod lang;
 mod legacy;
+#[cfg(windows)]
+mod live;
+#[cfg(not(windows))]
+mod live {
+    pub fn apply(_: &tauri::AppHandle) {}
+    pub fn restyle() {}
+    pub fn quit() {}
+}
+mod notify;
+mod page;
+mod tray;
+mod update;
+mod zoom;
+// 我们自己的两个模块：摄像头在座检测 + 健康提醒的外壳层。
+// 注意：健康提醒在 core 里叫 `health`（`tai_core::reminders` 是主仓库的使用时长提醒，别混）。
 mod presence;
-mod reminders;
+mod health;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
+use tai_core::i18n::tr;
 use tai_core::session::State as TrackState;
-use tai_core::reminders::Fired;
+use tai_core::health::Fired;
 use tai_core::tracker::{Shared, Status, Tracker};
 use tai_core::webserver::WebServer;
-use tai_core::{Config, Db};
+use tai_core::config::{Live, LivePatch};
+use tai_core::{diag, Config, Db};
 use tauri::http::{Request, Response, StatusCode};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::Wry;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
@@ -32,23 +53,40 @@ pub const SELF_START_ARG: &str = "--selfStart";
 pub struct AppState {
     pub shared: Arc<Shared>,
     pub config_path: PathBuf,
+    /// Held from reading the settings to storing the changed ones: several threads change them. Never wait for the main
+    /// thread (tray, window) with it.
+    pub config_write: Mutex<()>,
     pub tracker: Mutex<Option<Tracker>>,
     pub web: Mutex<Option<WebServer>>,
-    /// Tray "暂停记录 / 继续记录" item, relabelled when the pause state changes.
-    pub pause_item: Mutex<Option<MenuItem<Wry>>>,
+    pub tray_items: Mutex<Option<TrayItems>>,
     /// Last known main-window geometry, kept up to date from resize events (#392), so it can still be saved at
     /// `RunEvent::Exit` / system shutdown when the window can no longer be asked.
     pub geometry: Mutex<WindowGeometry>,
     /// Why the extension server is not running: None = running / switched off. Shown in Settings › 网站统计.
     pub web_error: Mutex<Option<WebError>>,
+    pub tray: Mutex<tray::TrayState>,
+    /// Start time of the previous run when it did not exit cleanly (crash, killed, power loss).
+    pub unclean_exit: OnceLock<String>,
+    pub backup: backup::Job,
     /// 摄像头在座检测线程（`Presence.IsEnabled` 开着才有）。
     pub presence: Mutex<Option<tai_core::presence::Watcher>>,
     /// 健康提醒的显示线程（总开关关掉时窗口会收掉，但线程一直在，开销可忽略）。
-    pub reminders: Mutex<Option<reminders::ReminderHost>>,
+    pub health: Mutex<Option<health::HealthHost>>,
     /// 低级键盘钩子（只有「连续打字」规则用；规则关了立刻摘掉）。
-    pub keys: Mutex<reminders::KeyWatchGuard>,
+    pub keys: Mutex<health::KeyWatchGuard>,
     /// 闹钟状态机（外壳每秒推一次；设置页也要读写它，所以放在共享里）。
     pub alarms: Arc<Mutex<tai_core::alarms::Engine>>,
+}
+
+/// The entries of the tray menu, which change with the pause state and the language.
+#[derive(Clone)]
+pub struct TrayItems {
+    open: MenuItem<Wry>,
+    pause: MenuItem<Wry>,
+    quiet: MenuItem<Wry>,
+    strip: CheckMenuItem<Wry>,
+    panel: CheckMenuItem<Wry>,
+    quit: MenuItem<Wry>,
 }
 
 /// Why the extension server could not start.
@@ -81,22 +119,95 @@ pub struct WindowGeometry {
 }
 
 pub const STATUS_EVENT: &str = "tai://status";
+/// Apps were merged or records imported: past days, categories and settings are not what the page has read.
+pub const CHANGED_EVENT: &str = "tai://changed";
+/// Payload: whether the main window can be seen (false = in the tray or minimized). lib/store.ts stops refreshing
+/// while it cannot (#335).
+const VISIBLE_EVENT: &str = "tai://visible";
+
+/// What the page was told last; a new one starts shown.
+static PAGE_SHOWN: AtomicBool = AtomicBool::new(true);
+
+/// Tell the page whether the window can be seen, and stop drawing it while it cannot: WebView2 does not notice that its
+/// window was hidden or minimized and would keep rendering (#335).
+fn set_page_shown(app: &AppHandle, shown: bool) {
+    if PAGE_SHOWN.swap(shown, Ordering::Relaxed) == shown {
+        return;
+    }
+    let Some(w) = app.get_webview_window("main") else { return };
+    let page: &tauri::Webview = w.as_ref();
+    if let Err(e) = if shown { page.show() } else { page.hide() } {
+        log::warn!("page shown {shown}: {e}");
+    }
+    let _ = app.emit(VISIBLE_EVENT, shown);
+    if !shown {
+        // Off the main thread: it waits for a running query.
+        let shared = app.state::<AppState>().shared.clone();
+        std::thread::spawn(move || shared.db.release_memory());
+    }
+}
 
 fn pause_label(paused: bool) -> &'static str {
-    if paused { "继续记录" } else { "暂停记录" }
+    tr(if paused { "rs.tray.resume" } else { "rs.tray.pause" })
 }
 
-fn tray_tooltip(paused: bool) -> &'static str {
-    if paused { "Tai · 已暂停" } else { "Tai" }
-}
-
-/// Reflect the pause state in the tray (menu label + tooltip). Safe from any thread.
-fn sync_tray_pause(app: &AppHandle, paused: bool) {
-    if let Some(item) = app.state::<AppState>().pause_item.lock().as_ref() {
-        let _ = item.set_text(pause_label(paused));
+/// Give the tray menu and the tooltip the texts for the current pause state and language. Safe from any thread.
+fn sync_tray(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    // set_text waits for the main thread, which may want the lock: work on a copy.
+    let items = st.tray_items.lock().clone();
+    if let Some(i) = items {
+        let _ = i.open.set_text(tr("rs.tray.open"));
+        let _ = i.pause.set_text(pause_label(st.shared.is_paused()));
+        let _ = i.strip.set_text(tr("rs.tray.strip"));
+        let _ = i.panel.set_text(tr("rs.tray.panel"));
+        let _ = i.quit.set_text(tr("rs.tray.quit"));
     }
-    if let Some(tray) = app.tray_by_id("tai") {
-        let _ = tray.set_tooltip(Some(tray_tooltip(paused)));
+    tray::refresh_tooltip(app);
+}
+
+/// Speak the language of the settings from now on. The page asks for it itself (lib/store.ts).
+pub fn apply_language(app: &AppHandle, config: &Config) {
+    if tai_core::i18n::set_lang(lang::pick(&config.general.language)) {
+        live::restyle();
+        // Off the main thread: the tooltip reads the database.
+        let h = app.clone();
+        std::thread::spawn(move || sync_tray(&h));
+    }
+}
+
+/// Payload: [`Live`].
+const LIVE_EVENT: &str = "tai://live";
+
+/// Change the switches of the live displays, from the settings page, the tray or a display's own menu.
+pub fn update_live(app: &AppHandle, patch: &LivePatch) -> anyhow::Result<Live> {
+    let st = app.state::<AppState>();
+    let (old, new) = {
+        let _w = st.config_write.lock();
+        let old = st.shared.config.read().clone();
+        let new = Config { live: old.live.patched(patch), ..old.clone() };
+        new.save(&st.config_path)?;
+        st.shared.set_config(new.clone());
+        (old, new)
+    };
+    let diff = new.switch_diff(&old);
+    if !diff.is_empty() {
+        log::info!("settings saved: {}", diff.join(", "));
+    }
+    let _ = app.emit(LIVE_EVENT, &new.live);
+    live::apply(app);
+    mark_tray(app);
+    Ok(new.live)
+}
+
+/// Give the tray entries of the live displays the marks of the settings. Waits for the main thread.
+fn mark_tray(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let items = st.tray_items.lock().clone();
+    if let Some(i) = items {
+        let now = st.shared.config.read().live.clone();
+        let _ = i.strip.set_checked(now.strip);
+        let _ = i.panel.set_checked(now.panel);
     }
 }
 
@@ -106,7 +217,7 @@ pub fn apply_paused(app: &AppHandle, paused: bool) -> Status {
     let shared = app.state::<AppState>().shared.clone();
     if shared.set_paused(paused) {
         log::info!("recording {}", if paused { "paused" } else { "resumed" });
-        sync_tray_pause(app, paused);
+        sync_tray(app);
     }
     // The tracker wakes within ~100 ms of the toggle; allow up to 2 s.
     for _ in 0..40 {
@@ -146,10 +257,18 @@ fn root_dir() -> PathBuf {
 }
 
 pub fn show_main_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
+    let window = app.get_webview_window("main");
+    if window.is_none() {
+        page::open_again(app);
+    }
+    if let Some(w) = window {
+        page::revive(&w);
+        // Before the window, so it does not open empty; and again after it, in case a resize on the way hid the page.
+        set_page_shown(app, true);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        set_page_shown(app, true);
     }
 }
 
@@ -314,20 +433,31 @@ pub fn run() {
     let root = root_dir();
     diagnostics::init_log(&root);
     log::info!("Tai {} starting, root {}", env!("CARGO_PKG_VERSION"), root.display());
+    diagnostics::enable_crash_restart();
+    notify::init();
 
     let config_path = root.join("Data").join("AppConfig.json");
-    let config = Config::load(&config_path).unwrap_or_else(|e| {
+    let loaded = Config::load(&config_path);
+    let config_ok = loaded.is_ok();
+    let config = loaded.unwrap_or_else(|e| {
         log::error!("config load: {e:#}");
         Config::default()
     });
+    // Before the database: a failure to open it is shown to the user.
+    tai_core::i18n::set_lang(lang::pick(&config.general.language));
     diagnostics::apply_level(&config);
     let self_start = std::env::args().any(|a| a == SELF_START_ARG);
     diagnostics::log_startup(&config, self_start);
+    // Tauri would only panic: it makes the window when it is running already.
+    if let Err(e) = tauri::webview_version() {
+        let err = format!("{e}\n\nWebView2: https://go.microsoft.com/fwlink/p/?LinkId=2124703");
+        diagnostics::fatal(&root, "no WebView2", "rs.fatal.window", &err);
+    }
     let db_path = root.join("Data").join("data.db");
     let db = match Db::open(&db_path) {
         Ok(db) => Arc::new(db),
         // L10: a message box with the reason and the log folder instead of a silent exit.
-        Err(e) => diagnostics::fatal(&root, "数据库打不开", &format!("{e:#}")),
+        Err(e) => diagnostics::fatal(&root, "cannot open the database", "rs.fatal.db", &format!("{e:#}")),
     };
     let shared = Shared::new(db, root.clone(), config);
     let icon_root = root.clone();
@@ -340,23 +470,30 @@ pub fn run() {
         .manage(AppState {
             shared: shared.clone(),
             config_path,
+            config_write: Mutex::new(()),
             tracker: Mutex::new(None),
             web: Mutex::new(None),
-            pause_item: Mutex::new(None),
+            tray_items: Mutex::new(None),
             geometry: Mutex::new(WindowGeometry::default()),
             web_error: Mutex::new(None),
+            tray: Mutex::default(),
+            unclean_exit: OnceLock::new(),
+            backup: backup::Job::new(&root),
             presence: Mutex::new(None),
-            reminders: Mutex::new(None),
-            keys: Mutex::new(reminders::KeyWatchGuard::default()),
+            health: Mutex::new(None),
+            keys: Mutex::new(health::KeyWatchGuard::default()),
             alarms: Arc::new(Mutex::new(tai_core::alarms::Engine::default())),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            // Here and not earlier: a second instance has already exited, it must not touch the marker.
+            diagnostics::mark_running(&handle);
 
             // Push "data changed" to the UI (throttled by the tracker's write cadence).
             let h2 = handle.clone();
             *shared.on_update.lock() = Some(Box::new(move || {
                 let _ = h2.emit("tai://updated", ());
+                tray::refresh_tooltip(&h2);
             }));
             // Push tracker status changes (state / foreground app / paused) to the UI.
             let h3 = handle.clone();
@@ -371,35 +508,51 @@ pub fn run() {
                     w.broadcast(msg);
                 }
             }));
+            let h5 = handle.clone();
+            *shared.on_reminder.lock() = Some(Box::new(move |n| notify::show(&h5, n)));
 
             let cfg = shared.config.read().clone();
+            // Before anything is recorded.
+            shared.db.set_host(&tai_core::ledger::host_id(&shared.data_dir));
+            tai_core::legacy::clean_tmp(&shared.data_dir);
+            if let Err(e) = shared.db.ensure_segment(chrono::Local::now().date_naive(), false) {
+                log::error!("record sources: {e:#}");
+            }
             *app.state::<AppState>().tracker.lock() = Some(Tracker::start(shared.clone()));
             apply_web_server(&handle, cfg.general.is_web_enabled && !is_sandbox());
             presence::apply(&handle, cfg.presence.is_enabled);
 
             // 健康提醒：core 觉得该说了，就交给这条线程去显示（只是塞队列，跟踪线程一秒都不卡）。
-            let host = reminders::ReminderHost::start(&handle);
+            let host = health::HealthHost::start(&handle);
             let h5 = host.clone();
-            *shared.on_reminder.lock() = Some(Box::new(move |f: &Fired| h5.show(f.clone())));
-            *app.state::<AppState>().reminders.lock() = Some(host);
+            *shared.on_health.lock() = Some(Box::new(move |f: &Fired| h5.show(f.clone())));
+            *app.state::<AppState>().health.lock() = Some(host);
             // 「连续打字」开着才装键盘钩子，关掉立刻摘。
-            reminders::apply_keys(&handle, cfg.reminders.wants_keys());
+            health::apply_keys(&handle, cfg.health.wants_keys());
 
-            // Keep the OS autostart entry in sync with the setting (logged either way).
-            diagnostics::check_autostart(&handle, cfg.general.is_startatboot);
+            // Keep the OS autostart entry in sync with the setting (logged either way). Not with stand-in defaults: they
+            // are not the user's choice, and following Task Manager would save them over the unread file.
+            if config_ok {
+                diagnostics::check_autostart(&handle, cfg.general.is_startatboot);
+            } else {
+                log::warn!("autostart: settings were not loaded; not checked");
+            }
             diagnostics::start_tracker_watchdog(handle.clone());
+            page::watch(&handle);
 
             // Tray.
             let paused = shared.is_paused();
-            let open_i = MenuItem::with_id(app, "open", "主界面", true, None::<&str>)?;
+            let open_i = MenuItem::with_id(app, "open", tr("rs.tray.open"), true, None::<&str>)?;
             let pause_i = MenuItem::with_id(app, "pause", pause_label(paused), true, None::<&str>)?;
             let quiet_i = MenuItem::with_id(app, "quiet", "安静 10 分钟", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_i, &pause_i, &quiet_i, &quit_i])?;
-            *app.state::<AppState>().pause_item.lock() = Some(pause_i);
-            TrayIconBuilder::with_id("tai")
-                .icon(app.default_window_icon().cloned().expect("window icon"))
-                .tooltip(tray_tooltip(paused))
+            let strip_i = CheckMenuItem::with_id(app, "strip", tr("rs.tray.strip"), true, cfg.live.strip, None::<&str>)?;
+            let panel_i = CheckMenuItem::with_id(app, "panel", tr("rs.tray.panel"), true, cfg.live.panel, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", tr("rs.tray.quit"), true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_i, &pause_i, &quiet_i, &strip_i, &panel_i, &quit_i])?;
+            *app.state::<AppState>().tray_items.lock() = Some(TrayItems { open: open_i, pause: pause_i, quiet: quiet_i, strip: strip_i, panel: panel_i, quit: quit_i });
+            TrayIconBuilder::with_id(tray::TRAY_ID)
+                .icon(tray::first_icon(&handle))
+                .tooltip("Tai")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
@@ -418,13 +571,30 @@ pub fn run() {
                         let t = chrono::Local::now().naive_local();
                         let shared = st.shared.clone();
                         // 先把句柄取出来再放开 `st`：`if let` 的临时量会活到整个分支结束，
-                        // 直接把 `st.reminders.lock().clone()` 写进 `if let` 会让借用的守卫活过 `st` 本身（E0597）。
-                        let host = st.reminders.lock().clone();
+                        // 直接把 `st.health.lock().clone()` 写进 `if let` 会让借用的守卫活过 `st` 本身（E0597）。
+                        let host = st.health.lock().clone();
                         drop(st);
-                        shared.reminders.lock().hush_all(t, 10);
+                        shared.health.lock().hush_all(t, 10);
                         if let Some(h) = host {
                             h.hide();
                         }
+                    }
+                    id @ ("strip" | "panel") => {
+                        // Off the main thread: it writes a file, and setting the mark waits for the main thread.
+                        let (h, strip) = (app.clone(), id == "strip");
+                        std::thread::spawn(move || {
+                            let on = h.state::<AppState>().shared.config.read().live.clone();
+                            let patch = if strip {
+                                LivePatch { strip: Some(!on.strip), ..Default::default() }
+                            } else {
+                                LivePatch { panel: Some(!on.panel), ..Default::default() }
+                            };
+                            if let Err(e) = update_live(&h, &patch) {
+                                log::error!("live display: {e:#}");
+                                // the click has already changed the mark
+                                mark_tray(&h);
+                            }
+                        });
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -435,8 +605,20 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+            tray::refresh_tooltip(&handle);
+            if !cfg.general.show_tray_icon {
+                tray::set_visible(&handle, false);
+            }
+            tray::start_watch(handle.clone());
+            update::start(handle.clone());
+            backup::start(handle.clone());
+            live::apply(&handle);
 
             if let Some(w) = app.get_webview_window("main") {
+                // Before the size is restored: the minimum applies to it.
+                if cfg.general.zoom_percent() != 100 {
+                    zoom::apply(&handle);
+                }
                 if let Some((size, maximized)) = cfg.general.window_to_restore() {
                     if let Some((width, height)) = size {
                         let _ = w.set_size(tauri::LogicalSize::new(width, height));
@@ -449,9 +631,11 @@ pub fn run() {
                     }
                     *app.state::<AppState>().geometry.lock() = WindowGeometry { size, maximized };
                 }
-                if !self_start && cfg.general.is_startup_show_main_window {
-                    let _ = w.show();
-                    let _ = w.set_focus();
+                // Without a tray icon a start by hand has to show something.
+                if !self_start && (cfg.general.is_startup_show_main_window || !cfg.general.show_tray_icon) {
+                    show_main_window(&handle);
+                } else {
+                    set_page_shown(&handle, false);
                 }
             }
             Ok(())
@@ -466,9 +650,16 @@ pub fn run() {
                     api.prevent_close();
                     track_geometry(window);
                     let _ = window.hide();
+                    set_page_shown(window.app_handle(), false);
                     save_geometry(window.app_handle());
                 }
-                WindowEvent::Resized(_) => track_geometry(window),
+                WindowEvent::Resized(_) => {
+                    track_geometry(window);
+                    zoom::fit_min_size(window);
+                    // Minimized or restored.
+                    let shown = window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false);
+                    set_page_shown(window.app_handle(), shown);
+                }
                 _ => {}
             }
         })
@@ -478,20 +669,23 @@ pub fn run() {
             presence::presence_state,
             presence::presence_devices,
             presence::presence_snapshot,
+            presence::presence_shot,
             presence::presence_check,
-            reminders::reminder_status,
-            reminders::reminder_current,
-            reminders::reminder_log,
-            reminders::reminder_snooze,
-            reminders::reminder_ack,
-            reminders::reminder_hide,
-            reminders::reminder_preview,
-            reminders::alarm_status,
-            reminders::alarm_hint,
-            reminders::alarm_close,
-            reminders::alarm_preview,
+            health::health_status,
+            health::health_current,
+            health::health_log,
+            health::health_snooze,
+            health::health_ack,
+            health::health_hide,
+            health::health_preview,
+            health::alarm_status,
+            health::alarm_hint,
+            health::alarm_close,
+            health::alarm_preview,
             commands::get_config,
             commands::save_config,
+            commands::set_live,
+            commands::reminder_state,
             commands::app_info,
             commands::app_usage,
             commands::app_usage_in_hour,
@@ -503,13 +697,20 @@ pub fn run() {
             commands::get_app,
             commands::apps_by_category,
             commands::set_app_category,
+            commands::site_app_categories,
+            commands::set_app_category_members,
             commands::set_app_alias,
+            commands::clear_app_preview,
             commands::clear_app,
+            commands::app_merge_preview,
+            commands::merge_app,
             commands::app_ignore_state,
             commands::apps_ignored,
             commands::set_list_entry,
             commands::add_to_link,
             commands::categories,
+            commands::category_rules,
+            commands::rule_preview,
             commands::save_category,
             commands::delete_category,
             commands::site_usage,
@@ -524,15 +725,30 @@ pub fn run() {
             commands::sites_by_category,
             commands::set_site_category,
             commands::set_site_alias,
+            commands::clear_site_preview,
             commands::clear_site,
             commands::url_ignore_state,
             commands::web_categories,
             commands::save_web_category,
             commands::delete_web_category,
             commands::clear_range,
+            commands::title_notice_shown,
+            commands::app_windows,
+            commands::delete_window,
+            commands::window_rules,
+            commands::window_rule_preview,
+            commands::set_window_category,
+            commands::save_window_rule,
+            commands::delete_window_rule,
+            commands::window_usage,
+            commands::title_count,
+            commands::clear_titles,
             commands::ignored_data,
             commands::clear_ignored,
             commands::export_data,
+            commands::usage_table,
+            commands::export_categories,
+            commands::import_categories,
             commands::read_text_file,
             commands::write_text_file,
             commands::open_path,
@@ -540,13 +756,23 @@ pub fn run() {
             commands::open_url,
             commands::show_main,
             commands::quit,
+            update::check_update,
+            update::known_update,
+            update::update_told,
+            update::skip_update,
+            update::ask_update_check,
+            update::set_update_check,
+            lang::ui_language,
             diagnostics::log_frontend,
             diagnostics::diagnostics_text,
+            backup::backup_status,
+            backup::backup_now,
             legacy::legacy_status,
             legacy::legacy_scan,
             legacy::legacy_inspect,
             legacy::legacy_import,
             legacy::legacy_dismiss,
+            legacy::legacy_autostart,
             legacy::legacy_disable_autostart,
             // @insight-app commands (backend-app agent adds entries below this line)
             insight_app::insight_punchcard,
@@ -562,6 +788,8 @@ pub fn run() {
             insight_app::insight_category_apps,
             insight_app::insight_hour_tops,
             insight_app::app_catalog,
+            insight_app::app_catalog_shared,
+            insight_app::site_app_usage,
             insight_app::site_catalog,
             insight_app::catalog_sparks,
             insight_app::insight_hour_profiles,
@@ -589,23 +817,29 @@ pub fn run() {
             insight_web::insight_web_daily_by_site,
         ])
         .build(tauri::generate_context!())
-        .unwrap_or_else(|e| diagnostics::fatal(&root, "界面创建失败（可能缺少 WebView2）", &e));
+        .unwrap_or_else(|e| diagnostics::fatal(&root, "cannot create the window", "rs.fatal.window", &e));
 
     app.run(|handle, ev| match ev {
+        // The last window is gone (`page.rs`): Tai lives in the tray and goes on.
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         // Tray 退出 / Settings 退出 (app.exit): the window still exists, read it once more (#392).
         RunEvent::ExitRequested { .. } => {
+            diagnostics::disable_crash_restart();
             if let Some(w) = handle.get_webview_window("main") {
                 track_geometry(&w.as_ref().window());
             }
             save_geometry(handle);
         }
         RunEvent::Exit => {
+            diagnostics::disable_crash_restart();
             // Also reached on system shutdown / restart (WM_ENDSESSION), which skips ExitRequested: save the geometry
             // last seen by the resize events.
             save_geometry(handle);
+            live::quit();
             let st = handle.state::<AppState>();
+            st.backup.close();
             presence::shutdown(handle);
-            if let Some(h) = st.reminders.lock().take() {
+            if let Some(h) = st.health.lock().take() {
                 h.shutdown();
             }
             st.keys.lock().set(false);
@@ -616,6 +850,8 @@ pub fn run() {
             if let Some(mut t) = st.tracker.lock().take() {
                 t.stop();
             }
+            st.shared.drop_waiting();
+            diag::mark_stopped(&st.shared.data_dir);
             log::info!("Tai exited");
         }
         _ => {}
@@ -653,6 +889,7 @@ pub fn track_geometry(window: &tauri::Window) {
 fn save_geometry(app: &AppHandle) {
     let st = app.state::<AppState>();
     let g = *st.geometry.lock();
+    let _w = st.config_write.lock();
     let mut cfg = st.shared.config.read().clone();
     if !cfg.general.is_save_window_size || !cfg.general.set_window(g.size, g.maximized) {
         return;

@@ -4,6 +4,9 @@
 // `99h`, x labels every 3 months (January = year). Legend = the top 6 members (icon 13 + short name). Foot: best month ·
 // biggest member over the two years · last 3 full months vs the 3 before.
 import { computed } from "vue";
+import { t as tx, tn } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
+import type { CatalogKind } from "../../lib/api";
 import { monthStep } from "../../lib/categories";
 import { itemColor } from "../../lib/iconColor";
 import { showTip, tip, tipRow, tipTitle } from "../../lib/charts";
@@ -18,8 +21,7 @@ const props = defineProps<{
   /** "yyyy-MM" × 24, oldest first. */
   months: string[];
   rows: StackRow[];
-  /** 应用 / 网站 (legend wording). */
-  noun: string;
+  kind: CatalogKind;
   busy?: boolean;
 }>();
 const emit = defineEmits<{ month: [m: string] }>();
@@ -32,7 +34,7 @@ const mem = computed(() =>
 );
 const tots = computed(() => props.months.map((_, i) => mem.value.reduce((s, r) => s + (r.months[i] ?? 0), 0)));
 const peakI = computed(() => tots.value.reduce((b, v, i) => (v > tots.value[b] ? i : b), 0));
-const ym = (m: string) => `${+m.slice(0, 4)}/${+m.slice(5, 7)}`;
+const ym = (m: string) => dateText("date.ymNum", m);
 const hrs = (s: number) => `${Math.round(s / 3600)}h`;
 
 interface L { shapes: Sh[]; icons: IconAt[]; GL: number; bw: number; LEGH: number }
@@ -42,7 +44,7 @@ function layout(w: number, h: number): L {
   const n = props.months.length;
   const GL = 32;
   const AXH = 16;
-  const LEGH = 22;
+  const LEGH = 25;
   const plotW = w - GL - 4;
   const plotH = h - AXH - LEGH;
   const ymax = Math.max(...tots.value, 1);
@@ -69,7 +71,7 @@ function layout(w: number, h: number): L {
     const m = props.months[i];
     if (i % 3 === 0 || i === n - 1) {
       const jan = m.endsWith("-01");
-      S.push({ t: "x", x: GL + i * bw + bw / 2, y: h - 3, s: jan ? m.slice(0, 4) : `${+m.slice(5, 7)}月`, a: "middle", cls: "ax" + (i === n - 1 ? " b" : "") });
+      S.push({ t: "x", x: GL + i * bw + bw / 2, y: h - 3, s: jan ? m.slice(0, 4) : dateText("date.m", m), a: "middle", cls: "ax" + (i === n - 1 ? " b" : "") });
     }
   }
   if (tots.value[peakI.value] > 0)
@@ -79,8 +81,8 @@ function layout(w: number, h: number): L {
   for (const r of mem.value.slice(0, 6)) {
     const wd = 16 + tw(r.short, 10.5) + 12;
     if (lx + wd > w) break;
-    I.push({ key: `lg${r.key}`, x: lx, y: 1, size: 13, file: r.iconFile, name: r.name, round: false });
-    S.push({ t: "x", x: lx + 16, y: 11.5, s: r.short, cls: "lg" });
+    I.push({ key: `lg${r.key}`, x: lx, y: 4, size: 13, file: r.iconFile, name: r.name, round: false });
+    S.push({ t: "x", x: lx + 16, y: 14.5, s: r.short, cls: "lg" });
     lx += wd;
   }
   return { shapes: S, icons: I, GL, bw, LEGH };
@@ -99,7 +101,7 @@ function onMove(L: L, x: number, y: number, ev: MouseEvent) {
     tip(
       tipTitle(`${ym(props.months[i])} · ${durShort(tots.value[i])}`),
       ...top.slice(0, 6).map((r) => tipRow(null, r.short, durShort(r.months[i]), { icon: r.iconFile, iconName: r.name })),
-      ...(top.length > 6 ? [tipRow(null, `其余 ${top.length - 6} 个`, durShort(top.slice(6).reduce((s, r) => s + r.months[i], 0)), { muted: true })] : []),
+      ...(top.length > 6 ? [tipRow(null, tn("cats.otherItems", top.length - 6), durShort(top.slice(6).reduce((s, r) => s + r.months[i], 0)), { muted: true })] : []),
     ),
   );
 }
@@ -111,21 +113,20 @@ function onTap(L: L, x: number) {
 const foot = computed<FootPart[]>(() => {
   const t = tots.value;
   const n = t.length;
-  if (!mem.value.length) return ["两年里都没用过"];
-  const out: FootPart[] = [`${ym(props.months[peakI.value])} 最多（${hrs(t[peakI.value])}）· 两年里用得最多的是 ${mem.value[0].short}（${hrs(mem.value[0].sum)}）`];
+  if (!mem.value.length) return [tx("members.months.none")];
+  const out: FootPart[] = [tx("members.months.top", { month: ym(props.months[peakI.value]), dur: hrs(t[peakI.value]), name: mem.value[0].short, total: hrs(mem.value[0].sum) })];
   if (n >= 7) {
     const l3 = (t[n - 2] + t[n - 3] + t[n - 4]) / 3;
     const p3 = (t[n - 5] + t[n - 6] + t[n - 7]) / 3;
-    const tr = l3 > p3 * 1.1 ? "多了" : l3 < p3 * 0.9 ? "少了" : "差不多";
-    out.push(` · 最近 3 个月平均每月 ${hrs(l3)}，比之前 3 个月${tr}`);
+    out.push(` · ${tx(`members.months.${l3 > p3 * 1.1 ? "more" : l3 < p3 * 0.9 ? "less" : "same"}`, { dur: hrs(l3) })}`);
   }
   return out;
 });
 </script>
 
 <template>
-  <DCard :desc="`每月小时数 · 按${noun}叠起来 · 颜色 = ${noun}图标的颜色`" :foot="foot" :busy="busy">
-    <template #title><span>两年里每月是谁在用</span></template>
+  <DCard :desc="tx(`members.months.desc.${kind}`)" :foot="foot" :busy="busy">
+    <template #title><span>{{ tx("members.months.title") }}</span></template>
     <template #default="{ w, h }">
       <Plot
         :w="w"

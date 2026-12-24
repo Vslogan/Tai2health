@@ -21,6 +21,9 @@ pub struct General {
     /// 0 overview, 1 chart, 2 detail, 3 category.
     pub start_page: i32,
     pub is_startup_show_main_window: bool,
+    /// Show the tray icon (#389). Off: starting Tai again brings the window back. New in the Rust version; 1.x ignores
+    /// the unknown key.
+    pub show_tray_icon: bool,
     /// Option index: shows `value + 1` items.
     pub index_page_frequent_use_num: i32,
     /// Option index: shows `value + 1` items.
@@ -29,6 +32,22 @@ pub struct General {
     /// Leave apps on the ignore list out of statistics (overview totals, rankings, charts, category totals).
     /// New in the Rust version; 1.x ignores the unknown key.
     pub hide_ignored_in_stats: bool,
+    /// Page zoom in percent (100 / 110 / 125, see [`General::zoom_percent`]) (#115). New in the Rust version; 1.x
+    /// ignores the unknown key.
+    pub ui_zoom: u32,
+    /// UI font (#296): empty = built-in, [`SYSTEM_FONT`] = the font Windows uses, else a font family name. Numbers and
+    /// code keep their own fonts. New in the Rust version.
+    pub font_family: String,
+    /// Ask GitHub for the latest version after starting, at most once a day (#294). New in the Rust version.
+    pub check_update_on_start: bool,
+    /// Corner radius of a card in px (0–16, the page clamps it); the other corners keep their proportion to it. New in
+    /// the Rust version.
+    pub corner_size: u32,
+    /// Squircle corners instead of circular ones. New in the Rust version.
+    pub is_squircle: bool,
+    /// Language of the UI: a code of [`crate::i18n::LANGS`], empty (or unknown) = the one Windows uses. New in the Rust
+    /// version; for a file without the key see [`Config::load`].
+    pub language: String,
     /// Log level (`debug` / `info` / `warn`; empty = default Info). Hidden: no UI, written only when set; the
     /// `TAI_LOG` environment variable wins over it. New in the Rust version; 1.x ignores the unknown key.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -38,7 +57,45 @@ pub struct General {
 /// Smallest window size restored on start (the window's own minimum, `tauri.conf.json` minWidth / minHeight).
 pub const MIN_WINDOW_SIZE: (f64, f64) = (860.0, 560.0);
 
+/// Range of `General.UiZoom`.
+pub const UI_ZOOM_RANGE: std::ops::RangeInclusive<u32> = 100..=125;
+/// `General.FontFamily` for 跟随系统 (the CSS keyword).
+pub const SYSTEM_FONT: &str = "system-ui";
+/// `General.Language` for a settings file from before the setting: Tai spoke only Chinese then.
+const LANGUAGE_BEFORE: &str = "zh-CN";
+
 impl General {
+    /// The page zoom in percent; values outside 100–125 (a hand-edited file) are clamped.
+    pub fn zoom_percent(&self) -> u32 {
+        self.ui_zoom.clamp(*UI_ZOOM_RANGE.start(), *UI_ZOOM_RANGE.end())
+    }
+
+    /// Smallest window size that gives the page the same room as [`MIN_WINDOW_SIZE`] does at 100 %, but never more
+    /// than `screen` (the usable part of the monitor, logical).
+    pub fn min_window_size(&self, screen: Option<(f64, f64)>) -> (f64, f64) {
+        let f = self.zoom_percent() as f64 / 100.0;
+        let (w, h) = (MIN_WINDOW_SIZE.0 * f, MIN_WINDOW_SIZE.1 * f);
+        screen.map_or((w, h), |(sw, sh)| (w.min(sw), h.min(sh)))
+    }
+
+    /// The font choice for the log, without the name.
+    fn font_kind(&self) -> &'static str {
+        match self.font_family.trim() {
+            "" => "default",
+            SYSTEM_FONT => "system",
+            _ => "custom",
+        }
+    }
+
+    /// The language choice for the log.
+    fn language_kind(&self) -> &str {
+        match self.language.as_str() {
+            "" => "default",
+            l if crate::i18n::LANGS.iter().any(|x| x.code == l) => l,
+            _ => "unknown",
+        }
+    }
+
     /// Store the window geometry; returns true when anything changed (so callers can skip a pointless save).
     /// `size` is the logical size of the restored (non-maximized) window; None keeps the stored one (e.g. the
     /// window was only ever shown maximized). Sizes below [`MIN_WINDOW_SIZE`] (a minimized window reports 0×0) are
@@ -81,10 +138,17 @@ impl Default for General {
             is_window_maximized: false,
             start_page: 0,
             is_startup_show_main_window: true,
+            show_tray_icon: true,
             index_page_frequent_use_num: 2,
             index_page_more_num: 11,
             is_web_enabled: false,
             hide_ignored_in_stats: true,
+            ui_zoom: 100,
+            font_family: String::new(),
+            check_update_on_start: false,
+            corner_size: 8,
+            is_squircle: false,
+            language: String::new(),
             log_level: String::new(),
         }
     }
@@ -100,6 +164,49 @@ pub struct Behavior {
     pub ignore_url_list: Vec<String>,
     pub is_white_list: bool,
     pub process_white_list: Vec<String>,
+    /// Record only the websites on `URLWhiteList` (#325). New in the Rust version, like the list.
+    #[serde(rename = "IsURLWhiteList")]
+    pub is_url_white_list: bool,
+    #[serde(rename = "URLWhiteList")]
+    pub url_white_list: Vec<String>,
+    /// Minutes without input (and without sound) before the user counts as away (1–30, see [`Behavior::away_ms`]).
+    /// New in the Rust version; 1.x ignores the unknown key and always used 5.
+    pub away_minutes: u32,
+    /// Extra overlay processes (frame generation, GPU overlays...): while one of them is in front, the time goes to
+    /// the window below it. Process names, case-insensitive, `.exe` optional. New in the Rust version.
+    pub overlay_process_list: Vec<String>,
+    /// Record window titles. New in the Rust version, like the two below; see [`Behavior::records_titles`].
+    pub is_window_title_enabled: bool,
+    /// Programs without window titles, as process names.
+    pub title_ignore_process_list: Vec<String>,
+    /// The user has been told that titles are recorded.
+    pub is_title_notice_shown: bool,
+}
+
+/// Default and allowed range of `Behavior.AwayMinutes`.
+pub const AWAY_MINUTES_DEFAULT: u32 = 5;
+pub const AWAY_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 1..=30;
+
+impl Behavior {
+    /// The away threshold in milliseconds; values outside 1–30 minutes (a hand-edited file) are clamped.
+    pub fn away_ms(&self) -> u64 {
+        let m = self.away_minutes.clamp(*AWAY_MINUTES_RANGE.start(), *AWAY_MINUTES_RANGE.end());
+        m as u64 * 60 * 1000
+    }
+
+    /// Window titles are recorded only once the user knows about it.
+    pub fn records_titles(&self) -> bool {
+        self.is_window_title_enabled && self.is_title_notice_shown
+    }
+
+    /// For the log.
+    fn titles_text(&self) -> &'static str {
+        match (self.is_window_title_enabled, self.is_title_notice_shown) {
+            (false, _) => "off",
+            (true, false) => "on (notice pending)",
+            (true, true) => "on",
+        }
+    }
 }
 
 impl Default for Behavior {
@@ -110,6 +217,13 @@ impl Default for Behavior {
             ignore_url_list: vec![],
             is_white_list: false,
             process_white_list: vec![],
+            is_url_white_list: false,
+            url_white_list: vec![],
+            away_minutes: AWAY_MINUTES_DEFAULT,
+            overlay_process_list: vec![],
+            is_window_title_enabled: true,
+            title_ignore_process_list: vec![],
+            is_title_notice_shown: false,
         }
     }
 }
@@ -199,6 +313,9 @@ pub struct Presence {
     pub reference: f64,
     /// 灵敏度：占比低于 `参考值 × Sensitivity` 判无人（越大越容易判离座，0.05..0.95；默认 0.65）。
     pub sensitivity: f64,
+    /// 调试用，默认关：开着才把**最近一次**抓到的完整画面留在 `Data\Presence\last-frame.png`（每帧覆盖，
+    /// 关掉功能或关掉本项立刻删掉）。除此之外磁盘上仍然一张照片都不留。
+    pub debug_frame: bool,
 }
 
 impl Default for Presence {
@@ -216,6 +333,7 @@ impl Default for Presence {
             roi: Roi::default(),
             reference: 0.0,
             sensitivity: 0.65,
+            debug_frame: false,
         }
     }
 }
@@ -227,7 +345,7 @@ impl Presence {
     }
 }
 
-/// 一条提醒长什么样（全局默认，或某条规则单独覆盖）。所有字段都能改，见 `docs/reminders-plan.md`。
+/// 一条提醒长什么样（全局默认，或某条规则单独覆盖）。所有字段都能改，见 `docs/health-plan.md`。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Style {
@@ -323,7 +441,7 @@ impl Style {
     }
 }
 
-/// 一条规则的开关与阈值。字段的含义随规则不同（见 `reminders.rs` 的注释）。
+/// 一条规则的开关与阈值。字段的含义随规则不同（见 `health.rs` 的注释）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Rule {
@@ -362,7 +480,7 @@ impl Rule {
     }
 }
 
-/// 八条健康规则（`Reminders.Rules`）。
+/// 八条健康规则（`Health.Rules`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Rules {
@@ -456,23 +574,27 @@ impl Default for Quiet {
     }
 }
 
-/// 健康提醒（`Data/AppConfig.json` 的 `Reminders` 节，2.0.2 新增；1.x 忽略未知键）。
+/// 健康提醒（`Data/AppConfig.json` 的 `Health` 节，2.0.2 新增；1.x 忽略未知键）。
+///
+/// 这一节 2.0.2–2.0.5 叫 `Reminders`；并入主仓库时那边把 `Reminders` 用给了「使用时长提醒」
+/// （`Vec<Reminder>`，按应用 / 网站当天时长弹通知），两件事同名会撞车，所以本仓库的节名让给主仓库，
+/// 健康提醒改名 `Health`，旧配置在 [`Config::parse`] 里自动搬过来。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
-pub struct Reminders {
+pub struct Health {
     pub is_enabled: bool,
     pub style: Style,
     pub quiet: Quiet,
     pub rules: Rules,
 }
 
-impl Default for Reminders {
+impl Default for Health {
     fn default() -> Self {
         Self { is_enabled: true, style: Style::default(), quiet: Quiet::default(), rules: Rules::default() }
     }
 }
 
-impl Reminders {
+impl Health {
     /// 外壳据此决定装不装那个低级键盘钩子（只有「连续打字」用到它，别白挂在系统里）。
     pub fn wants_keys(&self) -> bool {
         self.is_enabled && self.rules.typing.is_enabled
@@ -573,6 +695,121 @@ impl Default for Alarm {
     }
 }
 
+/// What a [`Reminder`] watches. App and site categories are separate tables, so their ids overlap.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ReminderKind {
+    #[default]
+    App,
+    Site,
+    Category,
+    SiteCategory,
+}
+
+/// Longest limit of a [`Reminder`]: a whole day.
+pub const REMINDER_MINUTES_MAX: u32 = 24 * 60;
+
+/// A usage reminder (#416, #276): a notification once the target's time today reaches `minutes`, at most once a day
+/// (see `reminders.rs`). New in the Rust version; 1.x ignores the unknown `Reminders` key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Reminder {
+    /// Unique and never reused (creation time in ms): the rules that fired today are remembered by it.
+    pub id: i64,
+    pub kind: ReminderKind,
+    /// App / site / category id in the database.
+    pub target_id: i64,
+    /// The target's display name when the rule was made, shown when the target no longer exists.
+    pub name: String,
+    pub minutes: u32,
+    pub enabled: bool,
+}
+
+impl Default for Reminder {
+    fn default() -> Self {
+        Self { id: 0, kind: ReminderKind::App, target_id: 0, name: String::new(), minutes: 60, enabled: true }
+    }
+}
+
+impl Reminder {
+    /// The limit in minutes; values outside one minute to one day (a hand-edited file) are clamped.
+    pub fn limit_minutes(&self) -> i64 {
+        self.minutes.clamp(1, REMINDER_MINUTES_MAX) as i64
+    }
+}
+
+/// Automatic backup (`backup.rs`, #221). New in the Rust version; 1.x ignores the unknown `Backup` key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Backup {
+    pub is_enabled: bool,
+    /// Where the copies go; empty = not chosen.
+    pub folder: String,
+    /// See [`Backup::days`] and [`Backup::keep`].
+    pub every_days: u32,
+    pub keep_count: u32,
+}
+
+impl Default for Backup {
+    fn default() -> Self {
+        Self { is_enabled: false, folder: String::new(), every_days: 1, keep_count: 7 }
+    }
+}
+
+impl Backup {
+    /// Days between two backups, 1–30.
+    pub fn days(&self) -> u32 {
+        self.every_days.clamp(1, 30)
+    }
+
+    /// Copies to keep, 1–99.
+    pub fn keep(&self) -> usize {
+        self.keep_count.clamp(1, 99) as usize
+    }
+
+    /// For the log. The folder is a path of the user's and stays out of it.
+    fn text(&self) -> String {
+        if self.is_enabled { format!("on (every {} day(s), keep {})", self.days(), self.keep()) } else { "off".into() }
+    }
+}
+
+/// The displays outside the window: the taskbar timer and the desktop panel. All off by default. Their places are in
+/// `Data\\live-state.json` (`live_place.rs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Live {
+    /// The taskbar timer.
+    pub strip: bool,
+    /// Its second line is the screen time today instead of the app's.
+    pub screen_line: bool,
+    /// The desktop panel.
+    pub panel: bool,
+    /// Neither can be dragged, and clicks go through them.
+    pub locked: bool,
+}
+
+/// A change to [`Live`]: the page, the tray and the menus of the displays change one switch at a time, so none of them
+/// writes back an old value of another.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct LivePatch {
+    pub strip: Option<bool>,
+    pub screen_line: Option<bool>,
+    pub panel: Option<bool>,
+    pub locked: Option<bool>,
+}
+
+impl Live {
+    pub fn patched(&self, p: &LivePatch) -> Live {
+        Live {
+            strip: p.strip.unwrap_or(self.strip),
+            screen_line: p.screen_line.unwrap_or(self.screen_line),
+            panel: p.panel.unwrap_or(self.panel),
+            locked: p.locked.unwrap_or(self.locked),
+        }
+    }
+}
+
 impl Alarm {
     /// 有没有任何一条闹钟可能用到键盘之外的东西？（现在没有，占位给外壳判断要不要 tick）
     pub fn active(&self) -> bool {
@@ -588,23 +825,32 @@ pub struct Config {
     pub behavior: Behavior,
     /// 摄像头在座检测（2.0.1 新增，默认关闭）。
     pub presence: Presence,
-    /// 健康提醒（2.0.2 新增）。
-    pub reminders: Reminders,
+    /// 健康提醒（2.0.2 新增）。2.6 起这一节叫 `Health`：主仓库把 `Reminders` 用在了「使用时长提醒」上，
+    /// 两个功能不是一回事，所以这里让名，旧配置里的 `Reminders` 对象在 `parse` 时搬到 `Health`。
+    pub health: Health,
     /// 定时闹钟（2.0.3 新增）：与统计、健康提醒互不相干，只借同一套弹层。
     pub alarm: Alarm,
+    /// 使用时长提醒（主仓库的功能）：按应用 / 网站 / 分类的当天时长弹通知。
+    pub reminders: Vec<Reminder>,
+    pub backup: Backup,
+    pub live: Live,
 }
 
 impl Config {
-    /// Load the config; a missing file gives defaults, a corrupt file is backed up and replaced.
+    /// Load the config; a missing file gives defaults, a corrupt one (bad JSON, not UTF-8) is backed up and replaced.
+    /// An error means the file is there but could not be read or backed up: it is left as it is.
+    ///
+    /// A file without `General.Language` belongs to someone who has used Tai in Chinese: it stays Chinese. A new
+    /// install follows Windows.
     pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let text = text.trim_start_matches('\u{feff}');
-                match serde_json::from_str::<Config>(text) {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                match Self::parse(&bytes) {
                     Ok(c) => Ok(c),
                     Err(e) => {
                         log::error!("config parse failed ({e}); backing up and using defaults");
-                        let _ = std::fs::copy(path, backup_path(path));
+                        let bak = backup_path(path);
+                        std::fs::copy(path, &bak).with_context(|| format!("back up to {}", bak.display()))?;
                         let c = Config::default();
                         c.save(path)?;
                         Ok(c)
@@ -618,6 +864,26 @@ impl Config {
             }
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
+    }
+
+    fn parse(bytes: &[u8]) -> std::result::Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?.trim_start_matches('\u{feff}');
+        let mut all: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        // 改名迁移：2.0.2–2.0.5 的健康提醒写在 `Reminders` 节（一个对象），而主仓库的 `Reminders`
+        // 是使用时长提醒（一个数组）。同名会让整份配置解析失败（等于用户丢光所有设置），
+        // 所以先按形状把旧对象搬到 `Health`，再照新形状读。已经有 `Health` 的以 `Health` 为准。
+        if all.get("Reminders").is_some_and(|v| v.is_object()) {
+            let old = all.as_object_mut().and_then(|m| m.remove("Reminders"));
+            if let (Some(old), Some(m)) = (old, all.as_object_mut()) {
+                m.entry("Health".to_string()).or_insert(old);
+            }
+            log::info!("config: moved the old `Reminders` object to `Health` (health reminders renamed)");
+        }
+        let mut c: Config = serde_json::from_value(all.clone()).map_err(|e| e.to_string())?;
+        if all.pointer("/General/Language").is_none() {
+            c.general.language = LANGUAGE_BEFORE.into();
+        }
+        Ok(c)
     }
 
     /// Atomic save (write temp file, then rename).
@@ -641,26 +907,54 @@ impl Config {
 
     /// One line with the switches and list sizes, for the log and the diagnostics text. Never the list contents.
     pub fn summary(&self) -> String {
-        let (g, b) = (&self.general, &self.behavior);
+        let (g, b, l) = (&self.general, &self.behavior, &self.live);
         let on = |v: bool| if v { "on" } else { "off" };
         format!(
-            "web stats {}, sleep watch {}, whitelist {} ({} entries), ignored apps {}, ignored urls {}, hide ignored in stats {}, links {} ({} active), autostart {}, log level {}, presence watch {}, reminders {} ({} rules), alarms {}",
+            "web stats {}, sleep watch {} ({} min), whitelist {} ({} entries), url whitelist {} ({} entries), ignored apps {}, ignored urls {}, overlay apps {}, window titles {} ({} apps excluded), hide ignored in stats {}, links {} ({} active), reminders {} ({} on), auto backup {}, live strip {} (second line {}), desktop panel {}, live locked {}, autostart {}, tray icon {}, language {}, zoom {}%, font {}, corners {}{}, update check {}, log level {}, presence watch {}, health {} ({} rules on), alarms {} on",
             on(g.is_web_enabled),
             on(b.is_sleep_watch),
+            b.away_ms() / 60_000,
             on(b.is_white_list),
             b.process_white_list.len(),
+            on(b.is_url_white_list),
+            b.url_white_list.len(),
             b.ignore_process_list.len(),
             b.ignore_url_list.len(),
+            b.overlay_process_list.len(),
+            b.titles_text(),
+            b.title_ignore_process_list.len(),
             on(g.hide_ignored_in_stats),
             self.links.len(),
             self.links.iter().filter(|l| l.process_list.len() >= 2).count(),
+            self.reminders.len(),
+            self.reminders.iter().filter(|r| r.enabled).count(),
+            self.backup.text(),
+            on(l.strip),
+            if l.screen_line { "screen time" } else { "app" },
+            on(l.panel),
+            on(l.locked),
             on(g.is_startatboot),
+            on(g.show_tray_icon),
+            g.language_kind(),
+            g.zoom_percent(),
+            g.font_kind(),
+            g.corner_size,
+            if g.is_squircle { " (squircle)" } else { "" },
+            on(g.check_update_on_start),
             if g.log_level.is_empty() { "default" } else { g.log_level.as_str() },
             on(self.presence.is_enabled),
-            on(self.reminders.is_enabled),
-            self.reminders.rules.enabled(),
+            on(self.health.is_enabled),
+            self.health.rules.enabled(),
             self.alarm.items.iter().filter(|i| i.is_enabled).count(),
         )
+    }
+
+    /// Take over what has a command of its own from the settings in use: `self` can be an older copy (the page's, or the
+    /// one an import began with).
+    pub fn keep_switches(&mut self, now: &Config) {
+        self.behavior.is_title_notice_shown |= now.behavior.is_title_notice_shown;
+        self.general.check_update_on_start = now.general.check_update_on_start;
+        self.live = now.live.clone();
     }
 
     /// What changed from `old` to `self`, for the log: switches by value, lists by size only (never their contents).
@@ -677,22 +971,31 @@ impl Config {
         flag("web stats", og.is_web_enabled, ng.is_web_enabled);
         flag("sleep watch", ob.is_sleep_watch, nb.is_sleep_watch);
         flag("whitelist", ob.is_white_list, nb.is_white_list);
+        flag("url whitelist", ob.is_url_white_list, nb.is_url_white_list);
+        flag("window titles", ob.is_window_title_enabled, nb.is_window_title_enabled);
         flag("hide ignored in stats", og.hide_ignored_in_stats, ng.hide_ignored_in_stats);
         flag("show window at startup", og.is_startup_show_main_window, ng.is_startup_show_main_window);
+        flag("tray icon", og.show_tray_icon, ng.show_tray_icon);
         flag("save window size", og.is_save_window_size, ng.is_save_window_size);
         flag("presence watch", old.presence.is_enabled, self.presence.is_enabled);
-        flag("reminders", old.reminders.is_enabled, self.reminders.is_enabled);
+        flag("health reminders", old.health.is_enabled, self.health.is_enabled);
         flag("alarm", old.alarm.is_enabled, self.alarm.is_enabled);
-        if old.reminders.rules != self.reminders.rules {
+        if old.health.rules != self.health.rules {
             let on = |r: &Rules| Rules::IDS.iter().filter(|id| r.get(id).is_some_and(|x| x.is_enabled)).count();
-            out.push(format!("reminder rules {} -> {} on", on(&old.reminders.rules), on(&self.reminders.rules)));
+            out.push(format!("health rules {} -> {} on", on(&old.health.rules), on(&self.health.rules)));
         }
-        if old.reminders.style != self.reminders.style {
-            out.push(format!("reminder style '{}'@{} -> '{}'@{}", old.reminders.style.form, old.reminders.style.anchor, self.reminders.style.form, self.reminders.style.anchor));
+        if old.health.style != self.health.style {
+            out.push(format!("health style '{}'@{} -> '{}'@{}", old.health.style.form, old.health.style.anchor, self.health.style.form, self.health.style.anchor));
         }
-        if old.reminders.quiet.dnd != self.reminders.quiet.dnd {
-            out.push(format!("do-not-disturb {} -> {} windows", old.reminders.quiet.dnd.len(), self.reminders.quiet.dnd.len()));
+        if old.health.quiet.dnd != self.health.quiet.dnd {
+            out.push(format!("do-not-disturb {} -> {} windows", old.health.quiet.dnd.len(), self.health.quiet.dnd.len()));
         }
+        flag("update check at startup", og.check_update_on_start, ng.check_update_on_start);
+        flag("squircle corners", og.is_squircle, ng.is_squircle);
+        flag("live strip", old.live.strip, self.live.strip);
+        flag("live strip: screen time", old.live.screen_line, self.live.screen_line);
+        flag("desktop panel", old.live.panel, self.live.panel);
+        flag("live locked", old.live.locked, self.live.locked);
         let mut list = |name: &str, a: &[String], b: &[String]| {
             if a != b {
                 out.push(format!("{name} {} -> {} entries", a.len(), b.len()));
@@ -701,15 +1004,45 @@ impl Config {
         list("ignored apps", &ob.ignore_process_list, &nb.ignore_process_list);
         list("ignored urls", &ob.ignore_url_list, &nb.ignore_url_list);
         list("whitelist entries", &ob.process_white_list, &nb.process_white_list);
-        if old.alarm.items != self.alarm.items {
-            out.push(format!("alarms {} -> {} entries", old.alarm.items.len(), self.alarm.items.len()));
+        list("url whitelist entries", &ob.url_white_list, &nb.url_white_list);
+        list("overlay apps", &ob.overlay_process_list, &nb.overlay_process_list);
+        list("apps without titles", &ob.title_ignore_process_list, &nb.title_ignore_process_list);
+        if ob.away_ms() != nb.away_ms() {
+            out.push(format!("away after {} -> {} min", ob.away_ms() / 60_000, nb.away_ms() / 60_000));
+        }
+        if og.language != ng.language {
+            out.push(format!("language {} -> {}", og.language_kind(), ng.language_kind()));
+        }
+        if og.zoom_percent() != ng.zoom_percent() {
+            out.push(format!("zoom {}% -> {}%", og.zoom_percent(), ng.zoom_percent()));
+        }
+        if og.font_kind() != ng.font_kind() {
+            out.push(format!("font {} -> {}", og.font_kind(), ng.font_kind()));
+        }
+        if og.corner_size != ng.corner_size {
+            out.push(format!("corners {} -> {}", og.corner_size, ng.corner_size));
         }
         if old.links != self.links {
             let active = |c: &Config| c.links.iter().filter(|l| l.process_list.len() >= 2).count();
             out.push(format!("links {} ({} active) -> {} ({} active)", old.links.len(), active(old), self.links.len(), active(self)));
         }
+        if old.reminders != self.reminders {
+            let on = |c: &Config| c.reminders.iter().filter(|r| r.enabled).count();
+            out.push(format!("reminders {} ({} on) -> {} ({} on)", old.reminders.len(), on(old), self.reminders.len(), on(self)));
+        }
+        let (oa, na) = (old.backup.text(), self.backup.text());
+        if oa != na {
+            out.push(format!("auto backup {oa} -> {na}"));
+        }
+        if old.backup.folder != self.backup.folder {
+            out.push("backup folder changed".into());
+        }
         if og.log_level != ng.log_level {
             out.push(format!("log level '{}' -> '{}'", og.log_level, ng.log_level));
+        }
+        // 我们的闹钟：条目增删要单独说一句（`reminders` 那行是主仓库的使用时长提醒）
+        if old.alarm.items != self.alarm.items {
+            out.push(format!("alarms {} -> {} entries", old.alarm.items.len(), self.alarm.items.len()));
         }
         out
     }
@@ -748,6 +1081,9 @@ mod tests {
         let out = serde_json::to_string(&c).unwrap();
         assert!(out.contains("\"IgnoreURLList\""));
         assert!(out.contains("\"IsStartatboot\""));
+        // new in 2.0
+        assert!(!c.behavior.is_url_white_list && c.behavior.url_white_list.is_empty());
+        assert!(out.contains(r#""IsURLWhiteList":false,"URLWhiteList":[]"#), "{out}");
     }
 
     /// #392: geometry is stored only when it changed, a minimized / tiny size is ignored, maximized is kept apart
@@ -771,6 +1107,53 @@ mod tests {
     }
 
     #[test]
+    fn backup_settings() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!((c.backup.is_enabled, c.backup.folder.as_str(), c.backup.days(), c.backup.keep()), (false, "", 1, 7));
+        let c: Config = serde_json::from_str(r#"{"Backup":{"IsEnabled":true,"Folder":"D:\\Private","EveryDays":0,"KeepCount":0}}"#).unwrap();
+        assert_eq!((c.backup.days(), c.backup.keep()), (1, 1));
+        let big = Backup { every_days: 999, keep_count: 999, ..c.backup.clone() };
+        assert_eq!((big.days(), big.keep()), (30, 99));
+        let text = format!("{} {:?}", c.summary(), c.switch_diff(&Config::default()));
+        assert!(text.contains("auto backup on (every 1 day(s), keep 1)") && text.contains("backup folder changed"), "{text}");
+        assert!(!text.contains("Private"), "{text}");
+    }
+
+    #[test]
+    fn an_older_copy_keeps_the_switches() {
+        let mut now = Config::default();
+        now.general.check_update_on_start = true;
+        now.behavior.is_title_notice_shown = true;
+        now.live.strip = !now.live.strip;
+        let mut old = Config::default();
+        old.general.theme = 1;
+        old.keep_switches(&now);
+        assert_eq!(old.general.theme, 1);
+        old.general.theme = now.general.theme;
+        assert_eq!(old, now);
+        old.keep_switches(&Config::default());
+        assert!(!old.general.check_update_on_start && old.behavior.is_title_notice_shown, "the user stays told");
+    }
+
+    #[test]
+    fn window_title_settings() {
+        let old: Config = serde_json::from_str(r#"{"Behavior":{"IsSleepWatch":true}}"#).unwrap();
+        assert!(old.behavior.is_window_title_enabled && !old.behavior.records_titles(), "nothing is recorded before the notice");
+        assert!(old.summary().contains("window titles on (notice pending) (0 apps excluded)"), "{}", old.summary());
+        let mut new = old.clone();
+        new.behavior.is_title_notice_shown = true;
+        new.behavior.title_ignore_process_list = vec!["secretapp".into()];
+        assert!(new.behavior.records_titles());
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""IsWindowTitleEnabled":true,"TitleIgnoreProcessList":["secretapp"],"IsTitleNoticeShown":true"#), "{text}");
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), new);
+        assert!(new.summary().contains("window titles on (1 apps excluded)"), "{}", new.summary());
+        assert_eq!(new.switch_diff(&old), ["apps without titles 0 -> 1 entries"]);
+        new.behavior.is_window_title_enabled = false;
+        assert!(!new.behavior.records_titles() && new.switch_diff(&old).contains(&"window titles on -> off".to_string()));
+    }
+
+    #[test]
     fn log_level_is_hidden_unless_set() {
         let mut c = Config::default();
         assert!(!serde_json::to_string(&c).unwrap().contains("LogLevel"));
@@ -783,23 +1166,51 @@ mod tests {
 
     /// Diff and summary carry switches and counts, never list contents.
     #[test]
+    fn live_displays() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.live, Live::default());
+        assert!(serde_json::to_string(&c).unwrap().contains(r#""Live":{"Strip":false,"ScreenLine":false,"Panel":false,"Locked":false}"#));
+        let old = Live { strip: true, locked: true, ..Live::default() };
+        let patch: LivePatch = serde_json::from_str(r#"{"Panel":true}"#).unwrap();
+        let new = old.patched(&patch);
+        assert_eq!(new, Live { strip: true, screen_line: false, panel: true, locked: true });
+        let new = Config { live: new, ..Config::default() };
+        assert_eq!(serde_json::from_str::<Config>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
+        assert_eq!(new.switch_diff(&Config::default()), ["live strip off -> on", "desktop panel off -> on", "live locked off -> on"]);
+        assert!(new.summary().contains("live strip on (second line app), desktop panel on, live locked on, autostart"), "{}", new.summary());
+    }
+
+    #[test]
     fn diff_and_summary_keep_lists_private() {
         let old = Config::default();
         let mut new = old.clone();
         new.general.is_web_enabled = true;
         new.behavior.ignore_process_list = vec!["secretgame".into()];
         new.behavior.ignore_url_list = vec!["private.example.com".into()];
+        new.behavior.is_url_white_list = true;
+        new.behavior.url_white_list = vec!["private.example.com".into(), "private.example.org".into()];
         new.links = vec![Link { name: "work".into(), process_list: vec!["code".into(), "term".into()] }];
         new.general.window_width = 1000.0;
+        new.reminders = vec![Reminder { id: 1, target_id: 3, name: "SecretSite".into(), ..Default::default() }];
         let d = new.switch_diff(&old);
         assert_eq!(
             d,
-            ["web stats off -> on", "ignored apps 0 -> 1 entries", "ignored urls 0 -> 1 entries", "links 0 (0 active) -> 1 (1 active)"]
+            [
+                "web stats off -> on",
+                "url whitelist off -> on",
+                "ignored apps 0 -> 1 entries",
+                "ignored urls 0 -> 1 entries",
+                "url whitelist entries 0 -> 2 entries",
+                "links 0 (0 active) -> 1 (1 active)",
+                "reminders 0 (0 on) -> 1 (1 on)"
+            ]
         );
         let s = new.summary();
         assert!(s.contains("web stats on") && s.contains("ignored apps 1") && s.contains("links 1 (1 active)"), "{s}");
+        assert!(s.contains("reminders 1 (1 on)") && s.contains("url whitelist on (2 entries)"), "{s}");
         let all = format!("{d:?} {s}");
         assert!(!all.contains("secretgame") && !all.contains("private.example") && !all.contains("work"), "{all}");
+        assert!(!all.contains("SecretSite"), "{all}");
         assert!(old.switch_diff(&old).is_empty());
     }
 
@@ -837,11 +1248,116 @@ mod tests {
         assert_eq!(Roi::default().rect(1, 1), (0, 0, 1, 1));
     }
 
+    /// #79: the away time is stored as `AwayMinutes`, clamped to 1–30 when read.
+    #[test]
+    fn away_minutes_round_trip_and_clamp() {
+        let mut b = Behavior { away_minutes: 10, overlay_process_list: vec!["LosslessScaling".into()], ..Default::default() };
+        let text = serde_json::to_string(&b).unwrap();
+        assert!(text.contains(r#""AwayMinutes":10"#) && text.contains(r#""OverlayProcessList":["LosslessScaling"]"#), "{text}");
+        assert_eq!(b.away_ms(), 600_000);
+        b.away_minutes = 0;
+        assert_eq!(b.away_ms(), 60_000);
+        b.away_minutes = 999;
+        assert_eq!(b.away_ms(), 30 * 60_000);
+        let old = Config::default();
+        let mut new = old.clone();
+        new.behavior.away_minutes = 3;
+        assert_eq!(new.switch_diff(&old), ["away after 5 -> 3 min"]);
+        assert!(new.summary().contains("sleep watch on (3 min)"));
+    }
+
+    /// Round corners of the usual size unless the file says otherwise.
+    #[test]
+    fn corners() {
+        let old: Config = serde_json::from_str(r#"{"General":{"UiZoom":110}}"#).unwrap();
+        assert_eq!((old.general.corner_size, old.general.is_squircle), (8, false));
+        assert!(old.summary().contains("corners 8, "), "{}", old.summary());
+        let new: Config = serde_json::from_str(r#"{"General":{"UiZoom":110,"CornerSize":0,"IsSquircle":true}}"#).unwrap();
+        assert_eq!(new.switch_diff(&old), ["squircle corners off -> on", "corners 8 -> 0"]);
+        assert!(new.summary().contains("corners 0 (squircle), "), "{}", new.summary());
+    }
+
+    /// #115 #296 #294: stored under their own keys, the zoom is clamped, and the window minimum grows with the zoom but
+    /// not past the screen.
+    #[test]
+    fn zoom_font_and_update_check() {
+        let old = Config::default();
+        assert_eq!((old.general.zoom_percent(), old.general.min_window_size(None)), (100, MIN_WINDOW_SIZE));
+        let mut new = old.clone();
+        new.general.ui_zoom = 125;
+        new.general.font_family = "My Font".into();
+        new.general.check_update_on_start = true;
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""UiZoom":125,"FontFamily":"My Font","CheckUpdateOnStart":true"#), "{text}");
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), new);
+        assert_eq!(new.switch_diff(&old), ["update check at startup off -> on", "zoom 100% -> 125%", "font default -> custom"]);
+        assert!(new.summary().contains("zoom 125%, font custom, corners 8, update check on"), "{}", new.summary());
+        let mut g = new.general;
+        assert_eq!(g.min_window_size(Some((1920.0, 1032.0))), (1075.0, 700.0));
+        assert_eq!(g.min_window_size(Some((1280.0, 672.0))), (1075.0, 672.0), "1080p at 150 %");
+        g.ui_zoom = 0;
+        assert_eq!(g.zoom_percent(), 100);
+        g.ui_zoom = 400;
+        assert_eq!(g.zoom_percent(), 125);
+        g.font_family = SYSTEM_FONT.into();
+        assert_eq!(g.font_kind(), "system");
+    }
+
+    /// Whoever used Tai before it had languages keeps Chinese; a new install and a chosen "follow Windows" do not.
+    #[test]
+    fn language_of_old_and_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("AppConfig.json");
+        let language = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            Config::load(&p).unwrap().general.language
+        };
+        assert_eq!(language(r#"{"General":{"Theme":1}}"#), "zh-CN");
+        assert_eq!(language("\u{feff}{}"), "zh-CN");
+        assert_eq!(language(r#"{"General":{"Language":""}}"#), "");
+        assert_eq!(language(r#"{"General":{"Language":"en"}}"#), "en");
+        assert_eq!(language("{bad"), "");
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap().general.language, "");
+        assert_eq!(Config::load(&p).unwrap().general.language, "", "the new file has the key");
+
+        let old = Config::default();
+        let mut new = old.clone();
+        new.general.language = "en".into();
+        assert_eq!(new.switch_diff(&old), ["language default -> en"]);
+        assert!(new.summary().contains("language en, zoom"), "{}", new.summary());
+        new.general.language = "my words".into();
+        assert!(new.summary().contains("language unknown, zoom"), "{}", new.summary());
+    }
+
+    /// #416: reminders are stored PascalCase like the rest; missing fields get defaults, odd limits are clamped.
+    #[test]
+    fn reminders_round_trip() {
+        let r = Reminder { id: 1700000000000, kind: ReminderKind::SiteCategory, target_id: 4, name: "视频".into(), minutes: 45, enabled: false };
+        let c = Config { reminders: vec![r], ..Default::default() };
+        let text = serde_json::to_string(&c).unwrap();
+        let want = r#""Reminders":[{"Id":1700000000000,"Kind":"siteCategory","TargetId":4,"Name":"视频","Minutes":45,"Enabled":false}]"#;
+        assert!(text.contains(want), "{text}");
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
+        let part: Config = serde_json::from_str(r#"{"Reminders":[{"Id":1,"TargetId":2,"Minutes":0}]}"#).unwrap();
+        let p = &part.reminders[0];
+        assert!(p.enabled && p.kind == ReminderKind::App);
+        assert_eq!(p.limit_minutes(), 1);
+        assert_eq!(Reminder { minutes: 99_999, ..Default::default() }.limit_minutes(), 1440);
+    }
+
     #[test]
     fn missing_fields_use_defaults_and_corrupt_file_recovers() {
         let c: Config = serde_json::from_str(r#"{"General":{"Theme":1}}"#).unwrap();
+        assert!(c.reminders.is_empty(), "a 1.x config (no key) has no reminders");
         assert!(c.behavior.is_sleep_watch);
+        assert_eq!(c.behavior.away_ms(), 5 * 60 * 1000, "a 1.x config (no key) keeps the 5 min away rule");
+        assert!(c.behavior.overlay_process_list.is_empty());
         assert!(c.general.hide_ignored_in_stats, "a 1.x config (no key) hides ignored apps from statistics");
+        assert!(c.general.show_tray_icon, "a 1.x config (no key) keeps the tray icon");
+        assert!(!c.general.check_update_on_start, "a 1.x config (no key) never asks GitHub by itself");
+        assert_eq!((c.general.ui_zoom, c.general.font_family.as_str()), (100, ""));
+        assert!(serde_json::to_string(&c).unwrap().contains(r#""ShowTrayIcon":true"#));
         assert_eq!(c.general.theme_color, "#2b20d9");
 
         let dir = tempfile::tempdir().unwrap();
@@ -850,12 +1366,39 @@ mod tests {
         let c = Config::load(&p).unwrap();
         assert_eq!(c, Config::default());
         assert!(p.with_extension("json.bad").exists());
+
+        // saved as GBK by an old editor: backed up as well, the bytes unchanged
+        let gbk = b"{\"Behavior\":{\"IgnoreProcessList\":[\"\xce\xa2\xd0\xc5\"]}}";
+        std::fs::write(&p, gbk).unwrap();
+        assert_eq!(Config::load(&p).unwrap(), Config::default());
+        assert_eq!(std::fs::read(p.with_extension("json.bad")).unwrap(), gbk);
+        // no backup possible: an error, and the file is not replaced
+        std::fs::remove_file(p.with_extension("json.bad")).unwrap();
+        std::fs::create_dir(p.with_extension("json.bad")).unwrap();
+        std::fs::write(&p, gbk).unwrap();
+        assert!(Config::load(&p).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), gbk);
     }
 
     /// 2.0.2 的提醒配置：默认值、归一化、勿扰时段解析、JSON 往返。
+    /// 2.6 改名：老配置里的 `Reminders` 对象（健康提醒）要自动搬到 `Health`，
+    /// 否则主仓库的 `Reminders`（数组）会让整份文件解析失败，用户等于丢光设置。
     #[test]
-    fn reminders_defaults_styles_and_dnd() {
-        let r = Reminders::default();
+    fn old_reminders_section_moves_to_health() {
+        let old = r#"{"Reminders":{"IsEnabled":true,"Style":{"Form":"mask"}},"Behavior":{"IsSleepWatch":true}}"#;
+        let c = Config::parse(old.as_bytes()).expect("旧配置必须能读");
+        assert!(c.health.is_enabled && c.health.style.form == "mask", "{:?}", c.health);
+        assert!(c.reminders.is_empty(), "使用时长提醒没有这条记录");
+        // 新形状（数组）不受影响；两节都在时以 `Health` 为准
+        let mix = r#"{"Reminders":[{"Id":7,"Minutes":30}],"Health":{"IsEnabled":false}}"#;
+        let m = Config::parse(mix.as_bytes()).expect("数组形状照旧");
+        assert_eq!(m.reminders.len(), 1);
+        assert!(!m.health.is_enabled);
+    }
+
+    #[test]
+    fn health_defaults_styles_and_dnd() {
+        let r = Health::default();
         assert!(r.is_enabled);
         assert_eq!(r.rules.enabled(), 4, "久坐 / 打字 / 同一应用 / 回来播报默认开");
         assert_eq!(r.rules.sedentary.cooldown_secs(), 45 * 60);
@@ -870,37 +1413,37 @@ mod tests {
         assert_eq!((n.opacity, n.seconds), (1.0, 0));
         assert!(!n.hard, "非遮罩形式不开硬模式");
         // 规则自带样式优先，没带就用全局
-        let one = Reminders {
+        let one = Health {
             rules: Rules {
                 eyes: Rule { is_enabled: true, minutes: 20, style: Some(Style { anchor: "top".into(), ..Style::default() }), ..Rule::default() },
                 ..Rules::default()
             },
-            ..Reminders::default()
+            ..Health::default()
         };
         assert_eq!(one.style_for("eyes").anchor, "top");
         assert_eq!(one.style_for("water").anchor, "bottom-right");
         assert_eq!(one.rules.enabled(), 5);
         // 勿扰时段：正常区间与跨零点
-        let q = Reminders {
+        let q = Health {
             quiet: Quiet { dnd: vec!["23:00-07:00".into(), "12:30-13:00".into()], ..Quiet::default() },
-            ..Reminders::default()
+            ..Health::default()
         };
         assert!(q.in_dnd(23 * 60 + 10) && q.in_dnd(6 * 60) && !q.in_dnd(12 * 60));
         assert!(q.in_dnd(12 * 60 + 45) && !q.in_dnd(13 * 60));
         assert!(!q.in_dnd(-1) && !q.in_dnd(24 * 60), "越界时间不算勿扰");
-        let junk = Reminders { quiet: Quiet { dnd: vec!["bad".into(), "25:00-26:00".into()], ..Quiet::default() }, ..Reminders::default() };
+        let junk = Health { quiet: Quiet { dnd: vec!["bad".into(), "25:00-26:00".into()], ..Quiet::default() }, ..Health::default() };
         assert!(!junk.in_dnd(600), "写错的时段直接忽略");
         // JSON 往返 + 旧配置没有这一节时补默认
-        let c = Config { reminders: Reminders { is_enabled: false, ..Reminders::default() }, ..Config::default() };
+        let c = Config { health: Health { is_enabled: false, ..Health::default() }, ..Config::default() };
         let text = serde_json::to_string(&c).unwrap();
-        assert!(text.contains(r#""Reminders":{"IsEnabled":false,"Style":{"Form":"banner""#), "{text}");
+        assert!(text.contains(r#""Health":{"IsEnabled":false,"Style":{"Form":"banner""#), "{text}");
         let back: Config = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.reminders, c.reminders);
+        assert_eq!(back.health, c.health);
         let old: Config = serde_json::from_str(r#"{"General":{"Version":"1.5.9"}}"#).unwrap();
-        assert!(old.reminders.is_enabled && old.reminders.rules.sedentary.is_enabled);
+        assert!(old.health.is_enabled && old.health.rules.sedentary.is_enabled);
         // 诊断里只说开关与条数，不列出文案和路径
-        let sum = Config { reminders: one, ..Config::default() }.summary();
-        assert!(sum.contains("reminders on (5 rules)"), "{sum}");
+        let sum = Config { health: one, ..Config::default() }.summary();
+        assert!(sum.contains("health on (5 rules on)"), "{sum}");
         // 闹钟节：默认开但没有条目，样式两套分开
         let d = Config::default();
         assert!(d.alarm.is_enabled && d.alarm.items.is_empty() && !d.alarm.active());

@@ -8,30 +8,43 @@
 // Top bar: "‹ 分类 / 社交" in #tb-title, PeriodNav 日/周/月/年/自定义 in #tb-period (URL ?p=&d= · ?p=custom&s=&e=).
 // Data per period: app_catalog / site_catalog (period sums of every record) + all_apps / all_sites (members never used),
 // catalog_sparks (近 30 天), category_hours, category_changes, category_near, uncategorized_hints, insight_lifelines.
+// An app category also lists the websites (#400) and the windows of other apps counted in it: app_catalog_shared has
+// their numbers and what they took out of their apps.
 // Every move (加入 / 移出 / 移到… / drag) records [(id, old category)] and offers 撤销 (lib/categories moveTo / undoMove).
 import { computed, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { api, type App, type CatalogKind, type CategoryHours, type Lifelines, type MemberChange, type NearItem, type WebSite } from "../lib/api";
+import { t as tx } from "../i18n";
+import { api, dataGen, type App, type CatalogKind, type CategoryHours, type MemberChange, type NearItem, type WebSite } from "../lib/api";
 import { appMenu, siteMenu } from "../lib/actions";
 import {
   buildBacklog,
   catNamed,
   catInfos,
+  catOfId,
   catWords,
+  codeSite,
+  codeTitle,
+  itemLink,
   knownCats,
   loadCatCatalog,
+  loadCatItems,
   memberMonths,
+  mergeItems,
   moveTo,
+  shareSeries,
+  siteCode,
   sliceMonths,
   undoMove,
   type Backlog,
   type MoveRecord,
+  type UncRow,
 } from "../lib/categories";
 import { appItem, catalogRange, catOf, siteItem, type CatalogItem } from "../lib/catalog";
 import { fail, loadCategories, state, toast } from "../lib/store";
+import { confirmDeleteCategory } from "../lib/deleteCategory";
 import { isLiveRange, rangeOf, selFromQuery, selToQuery, ymd, type Period, type Sel } from "../lib/time";
 import { createCategory } from "../lib/newCategory";
-import { confirm, openMenu, type MenuEntry } from "../lib/ui";
+import { openMenu, type MenuEntry } from "../lib/ui";
 import CategoryEditor from "../components/CategoryEditor.vue";
 import Icon from "../components/Icon.vue";
 import PeriodNav from "../components/PeriodNav.vue";
@@ -50,7 +63,6 @@ const router = useRouter();
 const myPath = route.path;
 const kind: CatalogKind = route.params.kind === "site" || route.params.kind === "web" ? "site" : "app";
 const catId = Number(route.params.id) || 0;
-const noun = kind === "app" ? "应用" : "网站";
 
 // ------------------------------------------------------------------ period (URL ?p=&d= · ?p=custom&s=&e=; default 周)
 const PERIODS: Period[] = ["day", "week", "month", "year", "custom"];
@@ -85,7 +97,7 @@ const info = computed(() => infos.value.find((c) => c.id === catId) ?? null);
 const cat = computed(() => info.value?.cat ?? null);
 const isUnc = catId === 0;
 const missing = computed(() => !isUnc && !info.value && (state.categories.length > 0 || state.webCategories.length > 0 || !!state.config));
-const catName = (id: number) => infos.value.find((c) => c.id === id)?.name ?? "未分类";
+const catName = (id: number) => infos.value.find((c) => c.id === id)?.name ?? tx("cat.uncategorized");
 
 // ------------------------------------------------------------------ data
 const items = shallowRef<CatalogItem[]>([]);
@@ -95,11 +107,14 @@ const hours = shallowRef<CategoryHours | null>(null);
 const changes = shallowRef<MemberChange[]>([]);
 const near = shallowRef<NearItem[]>([]);
 const backlog = shallowRef<Backlog | null>(null);
-const lifelines = shallowRef<Lifelines | null>(null);
+/** Monthly seconds per record from `month0` ("yyyy-MM"). */
+const monthly = shallowRef<{ month0: string; of: Map<number, number[]> }>({ month0: "", of: new Map() });
 const loaded = ref(false);
 const busy = ref(false);
 let seq = 0;
 let lastLoad = 0;
+/** The page was read while its period was still running. */
+let loadedLive = false;
 
 /** Zero catalogue rows for records that never had time (members "没用的也都列着", 成员数 含从没用过的). */
 async function loadAllRecords(): Promise<CatalogItem[]> {
@@ -114,8 +129,8 @@ async function load(silent = false) {
   try {
     const range = catalogRange(sel.value);
     const mm = memberMonths(sel.value);
-    const [cat0, recs, hrs, chg, nr, hints] = await Promise.all([
-      loadCatCatalog(kind, range),
+    const [{ items: cat0, shared }, recs, hrs, chg, nr, hints] = await Promise.all([
+      loadCatItems(kind, range, mm.end),
       loadAllRecords(),
       api.categoryHours(kind, catId, range.start, range.dataEnd),
       api.categoryChanges(kind, catId, range.dataEnd),
@@ -125,13 +140,16 @@ async function load(silent = false) {
     if (my !== seq) return;
     const known = knownCats(kind);
     const ids = new Set(cat0.map((i) => i.id));
-    const mine = [...cat0, ...recs.filter((r) => !ids.has(r.id))].filter((i) => catOf(i, known) === catId).map((i) => i.id);
+    const mine = [...cat0, ...recs.filter((r) => !ids.has(r.id))].filter((i) => catOf(i, known) === catId && i.id > 0).map((i) => i.id);
     // one call: tai-core filters the 30-day rows by id in a single pass (the batched loop cost ~120 round trips on
     // the site 未分类 page)
     const sp = new Map<number, number[]>();
     for (const s of mine.length ? await api.catalogSparks(kind, mine, range.dataEnd) : []) sp.set(s.id, s.d30);
     const lf = mine.length ? await api.lifelines(kind, mine, mm.end) : { month0: "", rows: [] };
     if (my !== seq) return;
+    const mo = new Map(lf.rows.map((r) => [r.id, r.months]));
+    shareSeries(sp, shared, "d30", catId);
+    shareSeries(mo, shared, "months", catId);
     items.value = cat0;
     allRecs.value = recs;
     hours.value = hrs;
@@ -139,9 +157,10 @@ async function load(silent = false) {
     near.value = nr;
     backlog.value = buildBacklog(kind, hints, cat0);
     sparks.value = sp;
-    lifelines.value = lf;
+    monthly.value = { month0: lf.month0 || (shared?.month0 ?? ""), of: mo };
     loaded.value = true;
     lastLoad = Date.now();
+    loadedLive = range.live;
   } catch (e) {
     if (my === seq && !silent) fail(e);
   } finally {
@@ -151,10 +170,17 @@ async function load(silent = false) {
 }
 load();
 watch(sel, () => load());
+// Moved by something that does not reload this page itself (现在归类 of a new category, its 撤销)
+watch(dataGen, () => {
+  const n = seq;
+  setTimeout(() => n === seq && load(true), 200);
+  if (siteRecs.value) void loadSites();
+});
 watch(
   () => state.tick,
   () => {
-    if (live.value && Date.now() - lastLoad >= 60_000) load(true);
+    // a live period, and once more after it has ended
+    if ((live.value || loadedLive) && Date.now() - lastLoad >= 60_000) load(true);
   },
 );
 
@@ -162,12 +188,50 @@ watch(
 const byId = computed(() => {
   const m = new Map<number, CatalogItem>();
   for (const r of allRecs.value) m.set(r.id, r);
-  for (const r of items.value) m.set(r.id, r);
+  // windows of one app have the same code in every category
+  for (const r of items.value) if (codeTitle(r.id) === null || r.categoryId === catId) m.set(r.id, r);
   return m;
+});
+// 从网站里加: every website by its code, read when that part is first opened
+const siteRecs = shallowRef<Map<number, CatalogItem> | null>(null);
+async function loadSites() {
+  try {
+    const all = await loadCatCatalog("site", catalogRange(sel.value));
+    siteRecs.value = new Map(all.map((i) => [siteCode(i.id), { ...i, id: siteCode(i.id) }]));
+  } catch (e) {
+    fail(e);
+  }
+}
+const recOf = (id: number) => byId.value.get(id) ?? siteRecs.value?.get(id);
+/** Raw category of a record; of a website: the app category it is counted in. */
+function rawCat(id: number): number {
+  const site = codeSite(id);
+  return site !== null ? (state.siteAppCats.get(site) ?? 0) : (byId.value.get(id)?.categoryId ?? 0);
+}
+const siteChoices = computed<UncRow[] | null>(() => {
+  if (!siteRecs.value) return null;
+  const free = [...siteRecs.value.values()]
+    .filter((i) => !i.hidden && !i.ignored)
+    .map((i) => ({ ...i, categoryId: rawCat(i.id) }))
+    .filter((i) => i.categoryId !== catId);
+  const rows = mergeItems(free, knownCats("app")).map((m) => ({
+    ids: m.ids,
+    name: m.name,
+    short: m.short,
+    period: m.period,
+    total: m.total,
+    recent: 0,
+    first: m.firstDay,
+    last: m.lastDay,
+    hint: { id: m.ids[0], name: m.name, total: m.total, recent: 0, first: m.firstDay, last: m.lastDay, installer: false, local: false },
+    note: m.cat ? tx("members.add.in", { cat: catName(m.cat) }) : m.items[0].sub,
+    domain: m.items.map((i) => i.key).join(" "),
+  }));
+  return rows.sort((a, b) => b.total - a.total || b.ids[0] - a.ids[0]);
 });
 /** Display name + icon of any record id (catalogue, never-used records, or a hint's embedded record). */
 function lookup(id: number): { name: string; iconFile: string } {
-  const it = byId.value.get(id);
+  const it = recOf(id);
   if (it) return { name: it.name, iconFile: it.iconFile };
   return { name: `#${id}`, iconFile: "" };
 }
@@ -181,14 +245,13 @@ const via = computed(() => new Map(near.value.filter((n) => n.catId === 0).flatM
 const allPeriod = computed(() => items.value.reduce((s, i) => s + i.period, 0));
 const months = computed(() => memberMonths(sel.value).months);
 const stack = computed<StackRow[]>(() => {
-  const lf = lifelines.value;
-  if (!lf || !lf.month0) return [];
-  const series = new Map(lf.rows.map((r) => [r.id, r.months]));
+  const { month0, of: series } = monthly.value;
+  if (!month0) return [];
   return rows.value.map((r) => {
     const sum = Array(months.value.length).fill(0);
     for (const id of r.ids) {
       const s = series.get(id);
-      if (s) sliceMonths(s, lf.month0, months.value).forEach((v, i) => (sum[i] += v));
+      if (s) sliceMonths(s, month0, months.value).forEach((v, i) => (sum[i] += v));
     }
     return { key: r.key, id: r.ids[0], name: r.name, short: r.short, iconFile: r.iconFile, months: sum };
   });
@@ -221,7 +284,6 @@ function showUndo(text: string, rec: MoveRecord, added: number[]) {
   undo.value = { id, text, rec, added };
   undoTimer = setTimeout(() => undo.value?.id === id && (undo.value = null), 8000);
 }
-const rawCat = (id: number) => byId.value.get(id)?.categoryId ?? 0;
 async function move(ids: number[], to: number, label: string) {
   if (!ids.length) return;
   try {
@@ -233,7 +295,7 @@ async function move(ids: number[], to: number, label: string) {
       ids.forEach((id) => s.delete(id));
       addedIds.value = s;
     }
-    showUndo(to === 0 && !isUnc ? `已把 ${label} 移出 ${catName(catId)}` : `已把 ${label} 移到 ${catName(to)}`, rec, added);
+    showUndo(to === 0 && !isUnc ? tx("members.removed", { name: label, cat: catName(catId) }) : tx("cats.moved", { name: label, cat: catName(to) }), rec, added);
     addPanel.value?.clearSel();
     await load(true);
   } catch (e) {
@@ -252,22 +314,24 @@ async function doUndo() {
       u.added.forEach((id) => s.delete(id));
       addedIds.value = s;
     }
-    toast("已撤销");
+    toast(tx("common.undone"));
     await load(true);
   } catch (e) {
     fail(e);
   }
 }
 function pickTarget(ev: MouseEvent, ids: number[], label: string) {
-  const cur = new Set(ids.map((id) => catOf(byId.value.get(id) ?? ({ categoryId: 0 } as CatalogItem), knownCats(kind))));
+  const known = knownCats(kind);
+  const cur = new Set(ids.map((id) => catOfId(rawCat(id), known)));
   const only = cur.size === 1 ? [...cur][0] : null;
   const list: MenuEntry[] = infos.value
     .filter((c) => c.id !== 0)
     .map((c) => ({ label: c.name, checked: c.id === only, run: () => void move(ids, c.id, label) }));
-  list.push("-", { label: "未分类", checked: only === 0, run: () => void move(ids, 0, label) });
+  const none = ids.every((id) => codeSite(id) !== null) ? "apps.pick.none" : "cat.uncategorized";
+  list.push("-", { label: tx(none), checked: only === 0, run: () => void move(ids, 0, label) });
   // #160: a new category for these, then the same move (+ undo)
   list.push({
-    label: "新建分类…",
+    label: tx("menu.newCategory"),
     icon: "plus",
     run: async () => {
       const id = await createCategory(kind === "app" ? "app" : "web");
@@ -283,14 +347,15 @@ const addPanel = ref<InstanceType<typeof AddPanel>>();
 
 // ------------------------------------------------------------------ navigation + menus
 function openItem(id: number) {
-  router.push({ path: kind === "app" ? `/app/${id}` : `/site/${id}`, query: selToQuery(sel.value, "p", "week") });
+  router.push(itemLink(kind, id, selToQuery(sel.value, "p", "week")));
 }
 function itemMenu(ev: MouseEvent, id: number) {
-  const it = byId.value.get(id);
+  const it = recOf(id);
   if (!it) return;
   const after = () => load(true);
   if (it.app) appMenu(ev, it.app, router, after).catch(fail);
   else if (it.site) siteMenu(ev, it.site, router, after).catch(fail);
+  else if (codeTitle(id) !== null) openMenu(ev, [{ label: tx("cat.windows.show"), icon: "eye", run: () => openItem(id) }]);
 }
 function back() {
   const prev = String(window.history.state?.back ?? "");
@@ -306,14 +371,12 @@ async function onEditClose(saved: boolean) {
 async function removeCategory() {
   const c = cat.value;
   if (!c) return;
-  const n = rows.value.reduce((s, r) => s + r.ids.length, 0);
-  const ok = await confirm(`删除「${c.name}」？`, `它的 ${n} 个${noun}会回到未分类`, { ok: "删除", danger: true });
-  if (!ok) return;
   try {
+    if (!(await confirmDeleteCategory(kind, c.id, c.name))) return;
     if (kind === "app") await api.deleteCategory(c.id);
     else await api.deleteWebCategory(c.id);
     await loadCategories();
-    toast(`已删除「${c.name}」`);
+    toast(tx("cats.deleted", { name: c.name }));
     router.replace({ path: "/categories", query: { ...selToQuery(sel.value, "p", "week"), kind } });
   } catch (e) {
     fail(e);
@@ -325,10 +388,10 @@ async function removeCategory() {
   <div class="cmp" :class="{ nar: narrow }">
     <Teleport to="#tb-title" defer>
       <span class="tb-crumb">
-        <IconButton icon="left" size="sm" title="返回分类" @click="back" />
-        <button v-if="!narrow" type="button" class="crumb" @click="back">分类</button>
+        <IconButton icon="left" size="sm" :title="tx('members.back')" @click="back" />
+        <button v-if="!narrow" type="button" class="crumb" @click="back">{{ tx("nav.categories") }}</button>
         <span v-if="!narrow" class="crumb-sep">/</span>
-        <span class="tb-nm truncate" :title="info?.name">{{ info?.name ?? (missing ? "找不到" : "…") }}</span>
+        <span class="tb-nm truncate" :title="info?.name">{{ info?.name ?? (missing ? tx("members.notFound") : "…") }}</span>
       </span>
     </Teleport>
     <Teleport to="#tb-period" defer>
@@ -336,8 +399,8 @@ async function removeCategory() {
     </Teleport>
 
     <div v-if="missing" class="nf">
-      <EmptyState icon="tag" title="找不到这个分类" description="它可能已经被删除了。">
-        <template #action><Button variant="primary" size="sm" icon="left" @click="back">回到分类</Button></template>
+      <EmptyState icon="tag" :title="tx('members.missing')" :description="tx('members.missing.note')">
+        <template #action><Button variant="primary" size="sm" icon="left" @click="back">{{ tx("members.missing.back") }}</Button></template>
       </EmptyState>
     </div>
 
@@ -362,7 +425,7 @@ async function removeCategory() {
               :kind="kind"
               :name="info.name"
               :color="info.color"
-              :pw="words.pw"
+              :within="words.within"
               :hours="hours"
               :changes="changes"
               :lookup="lookup"
@@ -399,7 +462,7 @@ async function removeCategory() {
             />
           </div>
           <div class="kw">
-            <MonthsStack :months="months" :rows="stack" :noun="noun" :busy="busy" />
+            <MonthsStack :months="months" :rows="stack" :kind="kind" :busy="busy" />
           </div>
         </template>
         <template v-else>
@@ -414,8 +477,10 @@ async function removeCategory() {
           ref="addPanel"
           :kind="kind"
           :backlog="backlog"
+          :with-sites="kind === 'app' && !isUnc"
+          :sites="siteChoices"
           :target="isUnc ? '' : info.name"
-          :pw="words.pw"
+          :within="words.within"
           :cat-name="catName"
           :lookup="lookup"
           :via="via"
@@ -425,6 +490,7 @@ async function removeCategory() {
           @menu="itemMenu"
           @add="onAdd"
           @move-to="pickTarget"
+          @need-sites="loadSites"
         />
         <Skeleton v-else class="grow" :radius="8" />
         <Transition name="ut">
@@ -432,7 +498,7 @@ async function removeCategory() {
             <Icon name="check" :size="13" />
             <span class="ut-t truncate">{{ undo.text }}</span>
             <span class="sp" />
-            <button type="button" class="ut-b" @click="doUndo">撤销</button>
+            <button type="button" class="ut-b" @click="doUndo">{{ tx("common.undo") }}</button>
           </div>
         </Transition>
       </div>
@@ -469,6 +535,12 @@ async function removeCategory() {
   max-width: 220px;
   font-weight: 600;
   color: var(--foreground);
+}
+@media (max-width: 1439px) {
+  html:not(:lang(zh)) .crumb,
+  html:not(:lang(zh)) .crumb-sep {
+    display: none;
+  }
 }
 .cmp {
   height: 100%;

@@ -3465,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "tai-app"
-version = "2.0.5"
+version = "2.6.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3479,11 +3479,13 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
+ "webview2-com",
+ "windows 0.61.3",
 ]
 
 [[package]]
 name = "tai-core"
-version = "2.0.5"
+version = "2.6.1"
 dependencies = [
  "anyhow",
  "chrono",

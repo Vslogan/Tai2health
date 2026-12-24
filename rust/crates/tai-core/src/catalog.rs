@@ -234,7 +234,7 @@ pub(crate) fn id_list(ids: &[i64]) -> String {
 }
 
 /// `last hour + seconds` as `yyyy-MM-dd HH:mm`.
-fn last_used_of(hour: NaiveDateTime, secs: i64) -> String {
+pub(crate) fn last_used_of(hour: NaiveDateTime, secs: i64) -> String {
     (hour + Duration::seconds(secs.clamp(0, HOUR_CAP))).format("%Y-%m-%d %H:%M").to_string()
 }
 
@@ -396,7 +396,7 @@ fn apps_of(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, App>> {
         .collect())
 }
 
-fn sites_of(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, WebSite>> {
+pub(crate) fn sites_of(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, WebSite>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -482,7 +482,17 @@ impl Db {
         prev_cut_hour: Option<u32>,
         filter: Option<&Filter>,
     ) -> Result<Vec<CatalogRow>> {
-        let c = self.conn();
+        self.app_catalog_on(&self.conn(), (start, end), (prev_start, prev_end), prev_cut_hour, filter)
+    }
+
+    pub(crate) fn app_catalog_on(
+        &self,
+        c: &Connection,
+        (start, end): (NaiveDate, NaiveDate),
+        (prev_start, prev_end): (NaiveDate, NaiveDate),
+        prev_cut_hour: Option<u32>,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<CatalogRow>> {
         let mut acc: HashMap<i64, Acc> = HashMap::new();
         // All-time: one pass over the (AppModelID, Date, Time) covering index.
         {
@@ -533,7 +543,7 @@ impl Db {
                     }
                     if cut > 0 {
                         let hi = prev_bounds(prev_end, Some(cut)).expect("valid bound");
-                        for (id, _, v) in app_hours(&c, &ds(prev_end), &hi, None)? {
+                        for (id, _, v) in app_hours(c, &ds(prev_end), &hi, None)? {
                             if let Some(a) = acc.get_mut(&id) {
                                 a.prev += v;
                             }
@@ -1034,7 +1044,7 @@ mod tests {
         assert!(is_background_app("msedgewebview2", "Microsoft Edge WebView2", 49 * 3600));
         assert!(!is_background_app("msedgewebview2", "Microsoft Edge WebView2", 50 * 3600), ">= 50 h is never background");
         assert!(is_background_app("steamwebhelper", "Steam Client WebHelper", 500 * 3600), "always background");
-        assert!(is_background_app("WeChatAppEx", "", 500 * 3600));
+        assert!(!is_background_app("WeChatAppEx", "", 0) && !is_background_app("WeChatAppEx", "WeChatAppEx", 500 * 3600), "mini programs (#161)");
         assert!(!is_background_app("chrome", "Google Chrome", 10));
         // Case-sensitive like the mock: "SERVICE" is not a match, "Service" is.
         assert!(!is_background_app("x", "SERVICE", 10));

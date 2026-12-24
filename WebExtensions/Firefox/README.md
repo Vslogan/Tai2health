@@ -1,24 +1,26 @@
-# Tai Sentry（Firefox）
+# Tai Sentry (Firefox)
 
-Tai 网页浏览统计的 Firefox 扩展，逻辑与 `WebExtensions/Chrome` 相同：通过 `ws://127.0.0.1:8908/TaiWebSentry` 把当前焦点网页的浏览时长发送给 Tai。
+[中文说明](#中文)
 
-使用前需要在 Tai 的 设置 > 常规 > 功能 中启用“网站浏览统计”。
+The Firefox extension for website time in Tai. It works like `WebExtensions/Chrome`: it sends the time of the page in front to Tai over `ws://127.0.0.1:8908/TaiWebSentry` on the same PC.
 
-## 要求
+First turn on “Track websites” in Tai under Settings → Websites.
 
-- Firefox 142 或更高版本（`data_collection_permissions` 需要 142+）
+## Requirements
 
-## 临时加载（开发 / 自用）
+- Firefox 142 or later (needed for `data_collection_permissions`)
 
-1. 在 Firefox 地址栏打开 `about:debugging#/runtime/this-firefox`
-2. 点击“临时载入附加组件…”，选择本目录下的 `manifest.json`
-3. 工具栏图标变为激活状态即表示已连接 Tai
+## Load it for development
 
-临时加载的扩展在 Firefox 重启后会被移除。长期使用需要经 Mozilla 签名后安装。
+1. Open `about:debugging#/runtime/this-firefox` in Firefox
+2. Click “Load Temporary Add-on…” and choose `manifest.json` in this folder
+3. The toolbar icon turns active once it is connected to Tai
 
-## 打包与检查
+Firefox removes a temporary add-on when it restarts. To keep it, it has to be signed by Mozilla.
 
-需要 Node.js，使用 Mozilla 官方工具 [web-ext](https://github.com/mozilla/web-ext)：
+## Check and pack
+
+With Node.js and Mozilla’s [web-ext](https://github.com/mozilla/web-ext):
 
 ```powershell
 npx web-ext lint
@@ -28,4 +30,14 @@ npx web-ext lint
 npx web-ext build
 ```
 
-`build` 生成的 zip 位于 `web-ext-artifacts/`，该目录已被 `.gitignore` 忽略，不要提交到仓库。
+The zip goes to `web-ext-artifacts/`, which `.gitignore` leaves out. Do not commit it.
+
+## 中文
+
+Tai 网页浏览统计的 Firefox 扩展，逻辑与 `WebExtensions/Chrome` 相同：通过本机的 `ws://127.0.0.1:8908/TaiWebSentry` 把当前网页的浏览时长发给 Tai。
+
+使用前先在 Tai 的 设置 → 网站统计 中打开「启用网站浏览统计」。
+
+- 需要 Firefox 142 或更高版本（`data_collection_permissions` 需要 142+）
+- 临时加载：打开 `about:debugging#/runtime/this-firefox`，点「临时载入附加组件…」，选择本目录下的 `manifest.json`。工具栏图标变为激活状态就是连上了。Firefox 重启后临时扩展会被移除，长期使用需要经 Mozilla 签名
+- 检查和打包用上面的 `web-ext` 命令，生成的 zip 在 `web-ext-artifacts/`，不要提交到仓库

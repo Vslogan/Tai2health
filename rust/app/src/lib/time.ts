@@ -1,4 +1,7 @@
 // Date helpers. All dates are local; the backend speaks `yyyy-MM-dd`.
+import { ref } from "vue";
+import { t as tx } from "../i18n";
+import { dateRange, dateText, wd } from "../i18n/fmt";
 
 export type Period = "day" | "week" | "month" | "year" | "custom";
 export type FixedPeriod = Exclude<Period, "custom">;
@@ -18,9 +21,18 @@ export function parseYmd(s: string): Date {
   const [y, m, d] = s.slice(0, 10).split("-").map(Number);
   return new Date(y, m - 1, d);
 }
+/** The current day (yyyy-MM-dd). Reactive, so everything computed from today() follows the date; only refreshDay()
+ *  moves it (lib/store, while the window is shown). */
+export const dayKey = ref(ymd(new Date()));
 export function today(): Date {
-  const n = new Date();
-  return new Date(n.getFullYear(), n.getMonth(), n.getDate());
+  return parseYmd(dayKey.value);
+}
+/** Catch up with the clock; true when a new day has begun. */
+export function refreshDay(): boolean {
+  const d = ymd(new Date());
+  if (d === dayKey.value) return false;
+  dayKey.value = d;
+  return true;
 }
 export function addDays(d: Date, n: number): Date {
   const r = new Date(d);
@@ -159,65 +171,49 @@ export function isLiveRange(r: Range): boolean {
   return r.start <= t && t <= r.end;
 }
 
-const WEEK = ["一", "二", "三", "四", "五", "六", "日"];
-
-export const periodName: Record<Period, string> = { day: "日", week: "周", month: "月", year: "年", custom: "自定义" };
-
-/** Long form for labels: "12/01 – 12/14"; with years when either end is not this year: "2025/06/01 – 2026/05/31". */
-function customLabel(r: Range): string {
-  const y = today().getFullYear();
-  const full = r.start.getFullYear() !== y || r.end.getFullYear() !== y;
-  const f = (d: Date) => (full ? `${d.getFullYear()}/` : "") + `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
-  return sameDay(r.start, r.end) ? f(r.start) : `${f(r.start)} – ${f(r.end)}`;
-}
+/** 日 / 周 / 月 / 年 / 自定义: the choices of a period. */
+export const unitName = (p: Period): string => tx(`period.unit.${p}`);
 
 /** `short` (the top-bar PeriodNav, little room): a day of this year drops the year (`12月14日 周一`); weeks read
- *  `本周 · 12/14–12/20` / `M/D–M/D` (上周 too, so the dates stay visible). */
-export function periodLabel(p: Period, anchor: Date, end?: Date | null, short = false): string {
+ *  `本周 · 12/14–12/20` / `M/D–M/D` (上周 too, so the dates stay visible). A custom range is `12/01 – 12/14`, with years
+ *  when either end is not this year. */
+export function periodLabel(p: Period, anchor: Date, end?: Date | null, short: boolean | "tight" = false): string {
   const t = today();
+  const y = t.getFullYear();
   switch (p) {
     case "day":
-      if (sameDay(anchor, t)) return "今天";
-      if (sameDay(anchor, addDays(t, -1))) return "昨天";
-      return `${short && anchor.getFullYear() === t.getFullYear() ? "" : `${anchor.getFullYear()}年`}${anchor.getMonth() + 1}月${anchor.getDate()}日 周${WEEK[(anchor.getDay() + 6) % 7]}`;
+      if (sameDay(anchor, t)) return tx("date.today");
+      if (sameDay(anchor, addDays(t, -1))) return tx("date.yesterday");
+      return dateText(short && anchor.getFullYear() === y ? "date.mdw" : "date.ymdw", anchor);
     case "week": {
       const r = rangeOf("week", anchor);
+      const now = sameDay(r.start, weekStart(t));
       if (short) {
-        const md = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
-        const yr = r.start.getFullYear() !== t.getFullYear() || r.end.getFullYear() !== t.getFullYear();
-        const span = yr ? `${r.start.getFullYear()}/${md(r.start)}–${md(r.end)}` : `${md(r.start)}–${md(r.end)}`;
-        return sameDay(r.start, weekStart(t)) ? `本周 · ${span}` : span;
+        const dates = dateRange(r.start, r.end, "week", y);
+        return now && short !== "tight" ? `${tx("period.name.thisWeek")} · ${dates}` : dates;
       }
-      if (sameDay(r.start, weekStart(t))) return "本周";
-      if (sameDay(r.start, addDays(weekStart(t), -7))) return "上周";
-      return `${r.start.getMonth() + 1}月${r.start.getDate()}日 - ${r.end.getMonth() + 1}月${r.end.getDate()}日`;
+      if (now) return tx("period.name.thisWeek");
+      if (sameDay(r.start, addDays(weekStart(t), -7))) return tx("period.name.lastWeek");
+      return dateRange(r.start, r.end, "hyphen", y);
     }
     case "month":
-      return `${anchor.getFullYear()}年${anchor.getMonth() + 1}月`;
+      return dateText("date.ym", anchor);
     case "year":
-      return `${anchor.getFullYear()}年`;
-    case "custom":
-      return customLabel(rangeOf("custom", anchor, end));
+      return dateText("date.y", anchor);
+    case "custom": {
+      const r = rangeOf("custom", anchor, end);
+      return sameDay(r.start, r.end) ? dateText(r.start.getFullYear() === y ? "date.mdPad" : "date.ymdPad", r.start) : dateRange(r.start, r.end, "pad", y);
+    }
   }
 }
 
-/** Card / segment form, no padding, no spaces: "11/20–12/14", "2025/6/1–2026/5/31" (years only when not this year). */
-export function rangeShort(r: Range): string {
-  const y = today().getFullYear();
-  const full = r.start.getFullYear() !== y || r.end.getFullYear() !== y;
-  const f = (d: Date) => (full ? `${d.getFullYear()}/` : "") + `${d.getMonth() + 1}/${d.getDate()}`;
-  return sameDay(r.start, r.end) ? f(r.start) : `${f(r.start)}–${f(r.end)}`;
+/** A day as `12/8`, with the year when it is not this one: `2025/12/17`. */
+export function dayShort(d: Date | string, now: Date = today()): string {
+  const x = typeof d === "string" ? parseYmd(d) : d;
+  return dateText(x.getFullYear() === now.getFullYear() ? "date.mdNum" : "date.ymdNum", x);
 }
-/** Chinese long form for titles: "11月20日 – 12月14日" (years added when not this year). */
-export function rangeText(r: Range): string {
-  const y = today().getFullYear();
-  const full = r.start.getFullYear() !== y || r.end.getFullYear() !== y;
-  const f = (d: Date) => (full ? `${d.getFullYear()}年` : "") + `${d.getMonth() + 1}月${d.getDate()}日`;
-  return sameDay(r.start, r.end) ? f(r.start) : `${f(r.start)} – ${f(r.end)}`;
-}
-/** §9.2 plain words: "这 25 天" / "前 25 天". */
-export const rangeNoun = (r: Range) => `这 ${spanDays(r)} 天`;
-export const prevNoun = (r: Range) => `前 ${spanDays(r)} 天`;
+/** Card / segment form: "11/20–12/14", "2025/6/1–2026/5/31" (years only when not this year). */
+export const rangeShort = (r: Range): string => (sameDay(r.start, r.end) ? dayShort(r.start) : dateRange(r.start, r.end, "num", today().getFullYear()));
 
 /** Turn an arbitrary [s, e] into a Sel: clamped to MIN_DATE..today, swapped if reversed, and — when it exactly matches
  *  a period in `allowed` — that period (one day → day; Mon–Sun or Mon–today of this week → week; 1st–last / 1st–today
@@ -331,17 +327,20 @@ export function sameSelQuery(a: Record<string, unknown>, b: Record<string, unkno
   return selKeys(key).every((k) => (a[k] ?? undefined) === (b[k] ?? undefined));
 }
 
-export const weekdayName = (d: Date) => `周${WEEK[(d.getDay() + 6) % 7]}`;
+/** 周一 */
+export const weekdayName = (d: Date) => wd(d.getDay(), "short");
 
-/** `1小时 23分`, `45分 10秒`, `8秒`. */
+/** `1小时 23分`, `5分 10秒`, `8秒` / `1h 23m`, `5m 10s`, `8s`; same rules as dur_text in tai-core/src/timeutil.rs.
+ *  `short` (`1h 23m`, `45m`) is the same in every language. */
 export function dur(sec: number, short = false): string {
   sec = Math.max(0, Math.round(sec));
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
-  if (h > 0) return short ? (m ? `${h}h ${m}m` : `${h}h`) : m === 0 ? `${h}小时` : `${h}小时 ${m}分`;
-  if (m > 0) return short ? `${m}m` : s && m < 10 ? `${m}分 ${s}秒` : `${m}分钟`;
-  return short ? `${s}s` : `${s}秒`;
+  if (short) return h > 0 ? (m ? `${h}h ${m}m` : `${h}h`) : m > 0 ? `${m}m` : `${s}s`;
+  if (h > 0) return m ? tx("dur.hm", { h, m }) : tx("dur.h", { h });
+  if (m > 0) return s && m < 10 ? tx("dur.ms", { m, s }) : tx("dur.m", { m });
+  return tx("dur.s", { s });
 }
 
 /** Hours with one decimal for chart axes. */

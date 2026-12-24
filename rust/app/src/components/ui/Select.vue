@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
+import { t } from "../../i18n";
 import Icon from "../Icon.vue";
 import ColorDot from "./ColorDot.vue";
 import Popover from "./Popover.vue";
@@ -15,7 +16,7 @@ const props = withDefaults(
     searchable?: boolean;
     placement?: "bottom-start" | "bottom-end";
   }>(),
-  { placeholder: "请选择", size: "md", width: "auto", disabled: false, searchable: false, placement: "bottom-start" },
+  { size: "md", width: "auto", disabled: false, searchable: false, placement: "bottom-start" },
 );
 const model = defineModel<string | number | null>({ default: null });
 const emit = defineEmits<{ change: [v: any] }>();
@@ -143,7 +144,7 @@ function onKey(e: KeyboardEvent) {
             <Icon v-else-if="selected.icon" :name="selected.icon" :size="size === 'sm' ? 12 : 14" class="oi" />
             <span class="lbl truncate">{{ selected.label }}</span>
           </template>
-          <span v-else class="lbl truncate ph">{{ placeholder }}</span>
+          <span v-else class="lbl truncate ph">{{ placeholder ?? t('ui.choose') }}</span>
         </slot>
         <Icon name="down" :size="12" class="chev" />
       </button>
@@ -151,7 +152,7 @@ function onKey(e: KeyboardEvent) {
     <div class="ui-sel-panel" :style="{ minWidth: (triggerEl?.offsetWidth ?? 120) + 'px' }">
       <div v-if="searchable" class="srch">
         <Icon name="search" :size="12" />
-        <input ref="searchEl" v-model="q" placeholder="搜索…" spellcheck="false" @keydown="onKey" />
+        <input ref="searchEl" v-model="q" :placeholder="t('common.search')" spellcheck="false" @keydown="onKey" />
       </div>
       <div ref="listEl" class="list" role="listbox" tabindex="-1" @keydown="onKey">
         <div
@@ -175,7 +176,7 @@ function onKey(e: KeyboardEvent) {
           </slot>
           <Icon v-if="o.value === model" name="check" :size="14" class="ck" />
         </div>
-        <div v-if="!filtered.length" class="none">无匹配项</div>
+        <div v-if="!filtered.length" class="none">{{ t('ui.noMatch') }}</div>
       </div>
     </div>
   </Popover>

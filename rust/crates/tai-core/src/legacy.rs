@@ -1,8 +1,9 @@
-//! Import from Tai 1.x (the C# WPF build).
+//! Import from Tai 1.x (the C# WPF build), and from a backup file (`backup.rs`).
 //!
 //! 1.x is folder-portable: `Tai.exe`, `Data/data.db` (+ `data.db.version`, `AppConfig.json`), `AppIcons/`,
-//! `WebFavicons/`. Its database schema is the one [`crate::db`] reads, so an import is: copy the database content
-//! into the live connection, copy the icon files that are missing, take over the settings.
+//! `WebFavicons/`. Its database schema is the one [`crate::db`] reads. An import either replaces the content of the
+//! live database ([`import_data`]) or adds what is new to it ([`merge_data`]), then copies the icon files that are
+//! missing; the settings are the caller's. A backup file is only a database: there are no icons and settings.
 //!
 //! Everything here only *reads* the 1.x folder: its database is opened read-only, its files are copied, never moved.
 //! The only write that touches 1.x is [`disable_autostart`] (its scheduled task), and only on request.
@@ -16,10 +17,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Behavior, Config, General};
 use crate::db::Db;
+use crate::merge::MergeReport;
 
 /// Name of the 1.x autostart scheduled task.
 pub const TASK_NAME: &str = "Tai task";
@@ -33,7 +35,9 @@ pub const DIRS_ENV: &str = "TAI_LEGACY_DIRS";
 #[serde(rename_all = "camelCase")]
 pub struct LegacyCandidate {
     pub dir: String,
-    /// Size of `Data/data.db` in bytes.
+    /// `dir` is a database file, not a folder.
+    pub file: bool,
+    /// Size of the database in bytes.
     pub db_bytes: u64,
     /// First / last day with recorded app time (`yyyy-MM-dd`).
     pub first_day: Option<String>,
@@ -43,6 +47,8 @@ pub struct LegacyCandidate {
     pub has_icons: bool,
     pub has_favicons: bool,
     pub has_config: bool,
+    /// Window titles are recorded in it. 1.x has none, and automatic backups leave them out.
+    pub has_titles: bool,
     /// A `Tai.exe` from this folder is running.
     pub running: bool,
     /// The enabled 1.x autostart task starts this folder's `Tai.exe`.
@@ -126,14 +132,78 @@ pub fn scan(own_root: &Path, sandbox: bool) -> Vec<LegacyCandidate> {
     out
 }
 
-/// Folder the user picked: accepts the 1.x folder itself or its `Data` folder. None when there is no `Data/data.db`
-/// (or it is 2.0's own folder).
-pub fn inspect_picked(dir: &Path, own_root: &Path) -> Option<LegacyCandidate> {
-    let dir = resolve_dir(dir)?;
-    if path_key(&dir) == path_key(own_root) {
-        return None;
+/// What an import reads from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    /// A folder with `Data/data.db`.
+    Folder(PathBuf),
+    /// A database file, usually a backup.
+    File(PathBuf),
+}
+
+impl Source {
+    pub fn path(&self) -> &Path {
+        let (Source::Folder(p) | Source::File(p)) = self;
+        p
     }
-    inspect(&dir, &Env::current())
+
+    fn db_path(&self) -> PathBuf {
+        match self {
+            Source::Folder(d) => d.join("Data").join("data.db"),
+            Source::File(f) => f.clone(),
+        }
+    }
+}
+
+/// Why something the user picked cannot be imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickError {
+    NotTai,
+    /// The database in use.
+    OwnData,
+}
+
+/// What the user picked: a 1.x folder or its `Data` folder, a database file, or the `data.db` of a 1.x folder, which
+/// stands for that folder.
+pub fn resolve_source(p: &Path, own_root: &Path) -> Result<Source, PickError> {
+    let is_own = |dir: &Path| path_key(dir) == path_key(own_root);
+    if !p.is_file() {
+        let dir = resolve_dir(p).ok_or(PickError::NotTai)?;
+        return if is_own(&dir) { Err(PickError::OwnData) } else { Ok(Source::Folder(dir)) };
+    }
+    if path_key(p) == path_key(&own_root.join("Data").join("data.db")) {
+        return Err(PickError::OwnData);
+    }
+    let folder = p.parent().filter(|_| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("data.db"))).and_then(resolve_dir);
+    Ok(match folder {
+        Some(d) if !is_own(&d) && path_key(&d.join("Data").join("data.db")) == path_key(p) => Source::Folder(d),
+        _ => Source::File(p.to_path_buf()),
+    })
+}
+
+/// Describe what the user picked. A file that is no Tai database is refused, a folder with an unreadable one is not.
+pub fn inspect_picked(p: &Path, own_root: &Path) -> Result<LegacyCandidate, PickError> {
+    let f = match resolve_source(p, own_root)? {
+        Source::Folder(d) => return inspect(&d, &Env::current()).ok_or(PickError::NotTai),
+        Source::File(f) => f,
+    };
+    crate::db::open_tai_source(&f).map_err(|e| {
+        log::info!("picked file: {e:#}");
+        PickError::NotTai
+    })?;
+    let db_bytes = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+    let mut c = LegacyCandidate { dir: display_path(&f), file: true, db_bytes, ..Default::default() };
+    c.read(&f);
+    Ok(c)
+}
+
+impl LegacyCandidate {
+    fn read(&mut self, db_path: &Path) {
+        match read_stats(db_path) {
+            Ok(s) => (self.first_day, self.last_day, self.days, self.apps, self.has_titles) = (s.first_day, s.last_day, s.days, s.apps, s.titles),
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
 }
 
 /// `dir` or, for a picked `Data` folder, its parent: the folder that has `Data/data.db`.
@@ -162,10 +232,7 @@ pub fn inspect(dir: &Path, env: &Env) -> Option<LegacyCandidate> {
         autostart: env.autostart_in(dir),
         ..Default::default()
     };
-    match read_stats(&db_path) {
-        Ok(s) => (c.first_day, c.last_day, c.days, c.apps) = (s.first_day, s.last_day, s.days, s.apps),
-        Err(e) => c.error = Some(format!("{e:#}")),
-    }
+    c.read(&db_path);
     Some(c)
 }
 
@@ -175,6 +242,7 @@ struct Stats {
     last_day: Option<String>,
     days: i64,
     apps: i64,
+    titles: bool,
 }
 
 /// Open read-only with a short busy timeout (1.x may be writing) and run the cheap summary queries.
@@ -192,7 +260,9 @@ fn stats(c: &Connection) -> Result<Stats> {
         |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?)),
     )?;
     let apps = c.query_row("SELECT COUNT(*) FROM AppModels", [], |r| r.get::<_, i64>(0))?;
-    Ok(Stats { first_day, last_day, days, apps })
+    let known: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='TitleHourLogModels')", [], |r| r.get(0))?;
+    let titles = known && c.query_row("SELECT EXISTS(SELECT 1 FROM TitleHourLogModels)", [], |r| r.get(0))?;
+    Ok(Stats { first_day, last_day, days, apps, titles })
 }
 
 /// Folders that may hold 1.x: autostart task, running `Tai.exe`, then a shallow folder scan.
@@ -320,15 +390,64 @@ pub fn query_task() -> Option<TaskInfo> {
     parse_task_xml(&decode_output(&out.stdout))
 }
 
-/// Disable the 1.x autostart task. False when it failed (typically: no admin rights for a "highest" task).
-pub fn disable_autostart() -> bool {
-    match schtasks(&["/change", "/tn", TASK_NAME, "/disable"]) {
-        Some(o) if o.status.success() => true,
-        Some(o) => {
-            log::warn!("schtasks /disable failed: {}", decode_output(&o.stderr).trim());
-            false
+/// How [`disable_autostart`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskOff {
+    /// 1.x does not start with Windows any more.
+    Off,
+    /// The user did not agree to the question of Windows.
+    Declined,
+    Failed,
+}
+
+/// The enabled 1.x autostart task is there and its program too.
+pub fn autostart_on() -> bool {
+    query_task().is_some_and(|t| t.enabled && t.dir().is_some_and(|d| d.join("Tai.exe").is_file()))
+}
+
+/// Disable the 1.x autostart task. 1.x made it with administrator rights, so Windows mostly refuses at first: then
+/// Windows asks the user to agree (over the window `owner`), and it is tried again as administrator.
+pub fn disable_autostart(owner: isize) -> TaskOff {
+    disable_with(
+        || schtasks(&["/change", "/tn", TASK_NAME, "/disable"]).is_some_and(|o| o.status.success()),
+        || {
+            #[cfg(windows)]
+            return match crate::win::run_as_admin(
+                owner,
+                "schtasks.exe",
+                &format!("/change /tn \"{TASK_NAME}\" /disable"),
+                Duration::from_secs(30),
+            ) {
+                crate::win::AdminRun::Exit(0) => TaskOff::Off,
+                crate::win::AdminRun::Declined => TaskOff::Declined,
+                r => {
+                    log::warn!("1.x autostart task as administrator: {r:?}");
+                    TaskOff::Failed
+                }
+            };
+            #[cfg(not(windows))]
+            {
+                let _ = owner;
+                TaskOff::Failed
+            }
+        },
+        query_task,
+    )
+}
+
+/// `task` says what is there afterwards: a task that is gone or off already is what the user wanted.
+fn disable_with(plain: impl FnOnce() -> bool, admin: impl FnOnce() -> TaskOff, task: impl Fn() -> Option<TaskInfo>) -> TaskOff {
+    if plain() || !task().is_some_and(|t| t.enabled) {
+        return TaskOff::Off;
+    }
+    match admin() {
+        TaskOff::Declined => TaskOff::Declined,
+        r if task().is_some_and(|t| t.enabled) => {
+            log::warn!("the 1.x autostart task is still on ({r:?})");
+            TaskOff::Failed
         }
-        None => false,
+        _ => TaskOff::Off,
     }
 }
 
@@ -385,7 +504,14 @@ fn xml_text(s: &str, tag: &str) -> Option<String> {
 
 // ------------------------------------------------------------------ import
 
-/// Result of [`import_data`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportMode {
+    Merge,
+    Replace,
+}
+
+/// Result of [`import_data`] and [`merge_data`]: what the database has now, and what a merge added.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportReport {
@@ -394,13 +520,18 @@ pub struct ImportReport {
     pub first_day: Option<String>,
     pub last_day: Option<String>,
     pub icons_copied: usize,
-    /// Backup of 2.0's database made before the import (None when it was empty).
+    /// Backup of 2.0's database made before the import (None when it was empty, or a merge changed nothing).
     pub backup: Option<String>,
+    pub merge: Option<MergeReport>,
 }
 
-/// Why [`import_data`] failed, and what state 2.0's database is left in. The inner error is for the log.
+/// Why [`import_data`] or [`merge_data`] failed, and what state 2.0's database is left in. The inner error is for the
+/// log.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
+    /// Nothing was touched.
+    #[error("not enough disk space, {need} bytes needed")]
+    NoSpace { need: u64 },
     /// Failed before 2.0's content was touched.
     #[error("import failed, database unchanged: {0:#}")]
     Unchanged(anyhow::Error),
@@ -412,29 +543,38 @@ pub enum ImportError {
     RestoreFailed { error: anyhow::Error, restore: anyhow::Error, backup: Option<String> },
 }
 
-/// Import the database and files of the 1.x folder `src_dir` into 2.0's `root` (whose database is `db`).
-/// The caller stops the tracker first. Backs up a non-empty 2.0 database to
-/// `Data/backup/data-before-import-<stamp>.db`, replaces the live content in place, copies missing `AppIcons` /
-/// `WebFavicons` files (never overwriting) and `data.db.version`. Any failure after the content was replaced
-/// restores 2.0's content; the error variant tells which state the database is in.
-pub fn import_data(db: &Db, root: &Path, src_dir: &Path) -> Result<ImportReport, ImportError> {
-    let src_db = src_dir.join("Data").join("data.db");
+/// Import `src` into 2.0's `root` (whose database is `db`). The caller stops the tracker first. Backs up a non-empty
+/// 2.0 database to `Data/backup/data-before-import-<stamp>.db` (the last [`KEEP_BEFORE_IMPORT`] stay) and replaces the
+/// live content in place; from a folder it also copies missing `AppIcons` / `WebFavicons` files (never overwriting) and
+/// `data.db.version`. Any failure after the content was replaced restores 2.0's content; the error variant tells which
+/// state the database is in.
+pub fn import_data(db: &Db, root: &Path, src: &Source) -> Result<ImportReport, ImportError> {
+    let src_db = src.db_path();
     if !src_db.is_file() {
-        return Err(ImportError::Unchanged(anyhow::anyhow!("no Data/data.db in {}", src_dir.display())));
+        return Err(ImportError::Unchanged(anyhow::anyhow!("no database at {}", src_db.display())));
     }
-    // Open and validate the source before anything is touched.
-    let source = crate::db::open_tai_source(&src_db).map_err(ImportError::Unchanged)?;
+    // Open and check the source before anything is touched.
+    let source = crate::db::open_tai_source(&src_db)
+        .and_then(|c| crate::db::quick_check(&c).map(|()| c))
+        .map_err(ImportError::Unchanged)?;
+    let hold = db.begin_import();
     let backup = (|| -> Result<Option<PathBuf>> {
         if !db.has_rows()? {
             return Ok(None);
         }
-        let p = backup_path(root);
+        let p = backup_path(root, BEFORE_IMPORT);
         db.backup_to(&p)?;
         Ok(Some(p))
     })()
     .map_err(ImportError::Unchanged)?;
-    let s = match db.replace_from_conn(&source).and_then(|()| stats(&db.conn())) {
+    let s = match db.replace_from_conn(&source, Some(hold.changes), false).and_then(|()| stats(&db.conn())) {
         Ok(s) => s,
+        Err(e) if e.is::<crate::db::Written>() => {
+            if let Some(p) = &backup {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(ImportError::Unchanged(e));
+        }
         Err(e) => {
             return Err(match restore(db, backup.as_deref()) {
                 Ok(()) => ImportError::Restored(e),
@@ -442,14 +582,18 @@ pub fn import_data(db: &Db, root: &Path, src_dir: &Path) -> Result<ImportReport,
             });
         }
     };
+    own_stretch(db, true);
     let mut icons_copied = 0;
-    for sub in ["AppIcons", "WebFavicons"] {
-        icons_copied += copy_missing(&src_dir.join(sub), &root.join(sub));
+    if let Source::Folder(dir) = src {
+        for sub in ["AppIcons", "WebFavicons"] {
+            icons_copied += copy_missing(&dir.join(sub), &root.join(sub));
+        }
+        let ver = root.join("Data").join("data.db.version");
+        if !ver.exists() {
+            let _ = std::fs::copy(dir.join("Data").join("data.db.version"), &ver);
+        }
     }
-    let ver = root.join("Data").join("data.db.version");
-    if !ver.exists() {
-        let _ = std::fs::copy(src_dir.join("Data").join("data.db.version"), &ver);
-    }
+    drop_old_backups(root, backup.as_deref());
     Ok(ImportReport {
         days: s.days,
         apps: s.apps,
@@ -457,7 +601,130 @@ pub fn import_data(db: &Db, root: &Path, src_dir: &Path) -> Result<ImportReport,
         last_day: s.last_day,
         icons_copied,
         backup: backup.map(|p| display_path(&p)),
+        merge: None,
     })
+}
+
+/// Add what is new in `src` to 2.0's `root` (whose database is `db`), see `merge.rs`. The caller stops the tracker
+/// first. The work is done on a copy, so the live database is only locked for the last step; the copy it starts from
+/// stays as `Data/backup/data-before-import-<stamp>.db` when anything was added. From a folder it also copies missing
+/// icons.
+pub fn merge_data(db: &Db, root: &Path, src: &Source) -> Result<ImportReport, ImportError> {
+    merge_steps(db, root, src, || {})
+}
+
+/// `between` runs before the live database is written.
+fn merge_steps(db: &Db, root: &Path, src: &Source, between: impl FnOnce()) -> Result<ImportReport, ImportError> {
+    let src_db = src.db_path();
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    // The backup, the copy that is worked on, the copy of the source, and room for them to grow.
+    let need = 3 * (size(db.path()) + size(&src_db));
+    if crate::backup::free_bytes(&root.join("Data")).is_some_and(|free| free < need) {
+        return Err(ImportError::NoSpace { need });
+    }
+    // Deleted at the end: it is declared before the connections to the files in it.
+    let tmp = Tmp::new(root).map_err(ImportError::Unchanged)?;
+    let hold = db.begin_import();
+    let backup = backup_path(root, BEFORE_IMPORT);
+    let undo = |e| {
+        let _ = std::fs::remove_file(&backup);
+        ImportError::Unchanged(e)
+    };
+    let (work, report) = db.backup_to(&backup).and_then(|()| merged_copy(&src_db, &backup, &tmp.0)).map_err(undo)?;
+    between();
+    if report.written {
+        if let Err(e) = db.replace_from_conn(&work, Some(hold.changes), report.joined == 0) {
+            if e.is::<crate::db::Written>() {
+                return Err(undo(e));
+            }
+            return Err(match restore(db, Some(&backup)) {
+                Ok(()) => ImportError::Restored(e),
+                Err(re) => ImportError::RestoreFailed { error: e, restore: re, backup: Some(display_path(&backup)) },
+            });
+        }
+    }
+    let mut icons_copied = 0;
+    if let Source::Folder(dir) = src {
+        for sub in ["AppIcons", "WebFavicons"] {
+            icons_copied += copy_missing(&dir.join(sub), &root.join(sub));
+        }
+    }
+    if report.changed {
+        drop_old_backups(root, Some(&backup));
+    } else {
+        let _ = std::fs::remove_file(&backup);
+    }
+    let s = stats(&db.conn()).unwrap_or_else(|e| {
+        log::error!("after a merge: {e:#}");
+        Stats::default()
+    });
+    Ok(ImportReport {
+        days: s.days,
+        apps: s.apps,
+        first_day: s.first_day,
+        last_day: s.last_day,
+        icons_copied,
+        backup: report.changed.then(|| display_path(&backup)),
+        merge: Some(report),
+    })
+}
+
+/// `current` (a copy of the live database) with the content of `src_db` merged into it, as a file in `tmp`.
+fn merged_copy(src_db: &Path, current: &Path, tmp: &Path) -> Result<(Connection, MergeReport)> {
+    // Nobody needs these files after a crash.
+    const FAST: &str = "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;";
+    let original = crate::db::open_tai_source(src_db)?;
+    crate::db::quick_check(&original)?;
+    // A copy, because an old database lacks tables and columns.
+    let mut source = Connection::open(tmp.join("source.db"))?;
+    source.execute_batch(FAST)?;
+    crate::db::copy_content(&original, &mut source)?;
+    crate::db::complete_tables(&source)?;
+    crate::title_store::repair(&source)?;
+    let path = tmp.join("work.db");
+    std::fs::copy(current, &path).with_context(|| format!("copy to {}", path.display()))?;
+    let mut work = Connection::open(&path)?;
+    work.execute_batch(FAST)?;
+    work.pragma_update(None, "cache_size", -128 * 1024)?;
+    let report = crate::merge::merge_into(&mut work, &source)?;
+    if report.written {
+        crate::db::quick_check(&work)?;
+    }
+    Ok((work, report))
+}
+
+/// `Data/import-tmp`, for the files of a merge.
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new(root: &Path) -> Result<Self> {
+        clean_tmp(root);
+        let dir = tmp_dir(root);
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        remove_tmp(&self.0);
+    }
+}
+
+fn tmp_dir(root: &Path) -> PathBuf {
+    root.join("Data").join("import-tmp")
+}
+
+fn remove_tmp(dir: &Path) {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log::warn!("files of a merge: {e}"),
+        _ => {}
+    }
+}
+
+/// Remove what a merge left that was stopped in the middle. Called at start-up too.
+pub fn clean_tmp(root: &Path) {
+    remove_tmp(&tmp_dir(root));
 }
 
 /// Put back the content saved by [`import_data`] (`None` = 2.0 was empty).
@@ -465,19 +732,56 @@ pub fn restore(db: &Db, backup: Option<&Path>) -> Result<()> {
     match backup {
         Some(p) => db.replace_from(p),
         None => db.replace_with_empty(),
+    }?;
+    own_stretch(db, false);
+    Ok(())
+}
+
+/// [`Db::ensure_segment`] after the content was replaced. A failure is no reason to undo the import: the next start
+/// tries again.
+fn own_stretch(db: &Db, force: bool) {
+    if let Err(e) = db.ensure_segment(chrono::Local::now().date_naive(), force) {
+        log::error!("record sources: {e:#}");
     }
 }
 
-fn backup_path(root: &Path) -> PathBuf {
+const BEFORE_IMPORT: &str = "data-before-import-";
+/// Backups made before an import that stay.
+pub const KEEP_BEFORE_IMPORT: usize = 3;
+
+/// A new file in `Data/backup`: `prefix` and the time.
+pub(crate) fn backup_path(root: &Path, prefix: &str) -> PathBuf {
     let dir = root.join("Data").join("backup");
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let mut p = dir.join(format!("data-before-import-{stamp}.db"));
+    let mut p = dir.join(format!("{prefix}{stamp}.db"));
     let mut n = 1;
     while p.exists() {
         n += 1;
-        p = dir.join(format!("data-before-import-{stamp}-{n}.db"));
+        p = dir.join(format!("{prefix}{stamp}-{n}.db"));
     }
     p
+}
+
+/// The files named exactly like [`backup_path`] does, oldest first. A renamed one is the user's.
+pub(crate) fn own_backups(root: &Path, prefix: &str) -> Vec<((chrono::NaiveDateTime, u32), PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(root.join("Data").join("backup")) else { return vec![] };
+    let mut all: Vec<_> = rd
+        .flatten()
+        .filter_map(|e| Some((crate::backup::parse_stamp(e.file_name().to_str()?.strip_prefix(prefix)?)?, e.path())))
+        .collect();
+    all.sort();
+    all
+}
+
+/// After an import worked: only the newest stay, and `new` in any case.
+fn drop_old_backups(root: &Path, new: Option<&Path>) {
+    let all = own_backups(root, BEFORE_IMPORT);
+    let old = all.len().saturating_sub(KEEP_BEFORE_IMPORT);
+    for (_, p) in all.into_iter().take(old).filter(|(_, p)| Some(p.as_path()) != new) {
+        if let Err(e) = std::fs::remove_file(&p) {
+            log::warn!("old backup before an import: {e}");
+        }
+    }
 }
 
 /// Copy the files of `src` (recursively) that do not exist in `dst`. Returns the number copied; errors are logged.
@@ -500,21 +804,46 @@ fn copy_missing(src: &Path, dst: &Path) -> usize {
     n
 }
 
-/// The 1.x settings, keeping 2.0's own autostart choice. Read-only: a missing or unreadable file gives None
-/// (unlike [`Config::load`], which would write defaults into the 1.x folder).
+/// The settings in use with everything 1.x also has taken from its file, except 2.0's own autostart choice. Read-only: a
+/// missing or unreadable file gives None (unlike [`Config::load`], which would write defaults into the 1.x folder).
+/// Reminders name their targets by database id: the caller maps them to the new content (`reminders::remap`).
 pub fn merged_config(src_dir: &Path, current: &Config) -> Option<Config> {
     let text = std::fs::read_to_string(src_dir.join("Data").join("AppConfig.json")).ok()?;
-    let mut c: Config = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+    let old: Config = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
         Ok(c) => c,
         Err(e) => {
             log::warn!("legacy AppConfig.json unreadable ({e}); keeping 2.0 settings");
             return None;
         }
     };
-    c.general.is_startatboot = current.general.is_startatboot;
-    // 1.x has no log level: keep 2.0's (the running logger uses it, and the diagnostics must agree with the file).
-    c.general.log_level = current.general.log_level.clone();
-    Some(c)
+    let (g, b) = (old.general, old.behavior);
+    Some(Config {
+        links: old.links,
+        general: General {
+            theme: g.theme,
+            theme_color: g.theme_color,
+            is_save_window_size: g.is_save_window_size,
+            window_width: g.window_width,
+            window_height: g.window_height,
+            start_page: g.start_page,
+            is_startup_show_main_window: g.is_startup_show_main_window,
+            index_page_frequent_use_num: g.index_page_frequent_use_num,
+            index_page_more_num: g.index_page_more_num,
+            is_web_enabled: g.is_web_enabled,
+            ..current.general.clone()
+        },
+        behavior: Behavior {
+            is_sleep_watch: b.is_sleep_watch,
+            ignore_process_list: b.ignore_process_list,
+            ignore_url_list: b.ignore_url_list,
+            is_white_list: b.is_white_list,
+            process_white_list: b.process_white_list,
+            ..current.behavior.clone()
+        },
+        reminders: current.reminders.clone(),
+        backup: current.backup.clone(),
+        live: current.live.clone(),
+    })
 }
 
 // ------------------------------------------------------------------ marker / status
@@ -548,6 +877,8 @@ pub struct LegacyStatus {
     pub fresh: bool,
     /// 2.0 has any records at all (an import replaces them).
     pub has_rows: bool,
+    /// Window titles, or rules made of them, that a replacement would remove.
+    pub has_titles: bool,
 }
 
 pub fn status(db: &Db, root: &Path) -> Result<LegacyStatus> {
@@ -557,7 +888,12 @@ pub fn status(db: &Db, root: &Path) -> Result<LegacyStatus> {
         [&cut],
         |r| r.get(0),
     )?;
-    Ok(LegacyStatus { state: marker_state(root), fresh: !old, has_rows: db.has_rows()? })
+    let has_titles = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM TitleHourLogModels) OR EXISTS(SELECT 1 FROM CategoryRuleModels WHERE Kind='title')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(LegacyStatus { state: marker_state(root), fresh: !old, has_rows: db.has_rows()?, has_titles })
 }
 
 // ------------------------------------------------------------------ paths
@@ -650,7 +986,8 @@ mod tests {
         // picking the Data folder resolves to the 1.x folder; an empty folder is no candidate
         assert_eq!(path_key(&resolve_dir(&dir.join("Data")).unwrap()), path_key(&dir));
         assert!(inspect(tmp.path(), &Env::default()).is_none());
-        assert!(inspect_picked(&dir, &dir).is_none(), "2.0's own root is never a candidate");
+        assert_eq!(inspect_picked(&dir, &dir), Err(PickError::OwnData), "2.0's own root is never a candidate");
+        assert_eq!(inspect_picked(tmp.path(), &dir), Err(PickError::NotTai));
 
         // unreadable database: still listed, with an error
         let bad = tmp.path().join("bad");
@@ -687,10 +1024,12 @@ mod tests {
         std::fs::write(root.join("AppIcons").join("a.png"), b"mine").unwrap();
         let db = Db::open(&root.join("Data").join("data.db")).unwrap();
         rec(&db, "mine", 100, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        let sorted = crate::models::Category { name: "sorted".into(), ..Default::default() };
+        db.save_category(&sorted, Some(&["a".to_string(), "b*".to_string()]), &[]).unwrap();
         *db.site_days.lock() = Some((0, 0, Default::default()));
         let (gen0, epoch0) = (db.web_gen.load(std::sync::atomic::Ordering::Relaxed), db.cache_key().1);
 
-        let rep = import_data(&db, &root, &src).unwrap();
+        let rep = import_data(&db, &root, &Source::Folder(src.clone())).unwrap();
         assert_eq!((rep.days, rep.apps), (3, 2));
         assert_eq!(rep.icons_copied, 2, "b.png + s.ico; a.png already existed");
         assert_eq!(std::fs::read(root.join("AppIcons").join("a.png")).unwrap(), b"mine");
@@ -702,6 +1041,7 @@ mod tests {
         assert_eq!(rows(&db, "AppModels"), 2);
         assert_eq!(rows(&db, "DailyLogModels"), 5);
         assert_eq!(rows(&db, "WebBrowseLogModels"), 0);
+        assert_eq!(rows(&db, "CategoryRuleModels"), 0);
         let c = db.conn();
         let idx: i64 = c
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_daily_date_cover'", [], |r| r.get(0))
@@ -712,6 +1052,14 @@ mod tests {
         assert!(db.site_days.lock().is_none());
         assert!(db.web_gen.load(std::sync::atomic::Ordering::Relaxed) > gen0);
         assert!(db.cache_key().1 > epoch0);
+        // what came from 1.x and what is recorded from now on are told apart (only with a host set)
+        assert_eq!(rows(&db, "ImportSourceModels"), 0);
+        db.set_host("aaaa");
+        import_data(&db, &root, &Source::Folder(src.clone())).unwrap();
+        assert_eq!(rows(&db, "ImportSourceModels"), 2);
+        restore(&db, Some(&backup)).unwrap();
+        assert_eq!(rows(&db, "ImportSourceModels"), 2, "the backup is from before sources were kept");
+        import_data(&db, &root, &Source::Folder(src.clone())).unwrap();
         // still a working database: tracking writes go on
         rec(&db, "after", 5, crate::db::parse_dt("2026-12-02 10:00:00").unwrap());
         assert_eq!(rows(&db, "AppModels"), 3);
@@ -724,6 +1072,7 @@ mod tests {
         restore(&db, Some(&backup)).unwrap();
         let name: String = db.conn().query_row("SELECT Name FROM AppModels", [], |r| r.get(0)).unwrap();
         assert_eq!(name, "mine");
+        assert_eq!(rows(&db, "CategoryRuleModels"), 2);
     }
 
     #[test]
@@ -731,9 +1080,28 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("old");
         legacy_folder(&src);
-        // Grow the daily table over many pages, then corrupt pages past the schema page: the copy succeeds, the
-        // integrity check of the result fails.
+        // A table without its date column: the file is sound, the indexes of 2.0 cannot be made in it.
         let p = src.join("Data").join("data.db");
+        Connection::open(&p).unwrap().execute_batch("ALTER TABLE DailyLogModels RENAME COLUMN Date TO Day").unwrap();
+        let root = tmp.path().join("new");
+        let db = Db::open(&root.join("Data").join("data.db")).unwrap();
+        rec(&db, "mine", 100, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        assert!(matches!(import_data(&db, &root, &Source::Folder(src.clone())), Err(ImportError::Restored(_))));
+        let intact = || {
+            let name: String = db.conn().query_row("SELECT Name FROM AppModels", [], |r| r.get(0)).unwrap();
+            assert_eq!((name.as_str(), rows(&db, "DailyLogModels")), ("mine", 1));
+        };
+        intact();
+
+        // an empty 2.0 is put back to empty
+        let root2 = tmp.path().join("new2");
+        let db2 = Db::open(&root2.join("Data").join("data.db")).unwrap();
+        assert!(matches!(import_data(&db2, &root2, &Source::Folder(src.clone())), Err(ImportError::Restored(_))));
+        assert!(!db2.has_rows().unwrap());
+        assert!(!root2.join("Data").join("backup").exists(), "no backup of an empty database");
+        Connection::open(&p).unwrap().execute_batch("ALTER TABLE DailyLogModels RENAME COLUMN Day TO Date").unwrap();
+
+        // Grow the daily table over many pages, then corrupt pages past the schema page: refused before anything changes.
         {
             let c = Connection::open(&p).unwrap();
             c.execute_batch("PRAGMA page_size=1024; VACUUM;").unwrap();
@@ -750,29 +1118,233 @@ mod tests {
             *b = 0xA5;
         }
         std::fs::write(&p, bytes).unwrap();
-
-        let root = tmp.path().join("new");
-        let db = Db::open(&root.join("Data").join("data.db")).unwrap();
-        rec(&db, "mine", 100, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
-        assert!(matches!(import_data(&db, &root, &src), Err(ImportError::Restored(_))));
-        let name: String = db.conn().query_row("SELECT Name FROM AppModels", [], |r| r.get(0)).unwrap();
-        assert_eq!(name, "mine");
-        assert_eq!(rows(&db, "DailyLogModels"), 1);
-
-        // an empty 2.0 is put back to empty
-        let root2 = tmp.path().join("new2");
-        let db2 = Db::open(&root2.join("Data").join("data.db")).unwrap();
-        assert!(matches!(import_data(&db2, &root2, &src), Err(ImportError::Restored(_))));
-        assert!(!db2.has_rows().unwrap());
-        assert!(!root2.join("Data").join("backup").exists(), "no backup of an empty database");
+        for s in [Source::Folder(src.clone()), Source::File(p.clone())] {
+            assert!(matches!(import_data(&db, &root, &s), Err(ImportError::Unchanged(_))));
+            intact();
+        }
 
         // not a database at all: refused before anything changes
         std::fs::write(&p, vec![1u8; 2048]).unwrap();
-        assert!(matches!(import_data(&db, &root, &src), Err(ImportError::Unchanged(_))));
+        assert!(matches!(import_data(&db, &root, &Source::Folder(src.clone())), Err(ImportError::Unchanged(_))));
         // no database file: refused up front
         std::fs::remove_file(&p).unwrap();
-        assert!(matches!(import_data(&db, &root, &src), Err(ImportError::Unchanged(_))));
+        assert!(matches!(import_data(&db, &root, &Source::Folder(src.clone())), Err(ImportError::Unchanged(_))));
         assert_eq!(rows(&db, "AppModels"), 1);
+    }
+
+    #[test]
+    fn a_picked_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (own, old) = (tmp.path().join("own"), tmp.path().join("old"));
+        legacy_folder(&own);
+        legacy_folder(&old);
+        let data = |d: &Path| d.join("Data").join("data.db");
+        assert_eq!(resolve_source(&data(&own), &own), Err(PickError::OwnData));
+        assert_eq!(resolve_source(&data(&old), &own), Ok(Source::Folder(old.clone())));
+        // a backup file, also one in 2.0's own folder and one called data.db
+        let backups = own.join("Data").join("backup");
+        std::fs::create_dir_all(&backups).unwrap();
+        for f in [backups.join("Tai-backup-DESK-20261222-090012.db"), backups.join("data.db"), tmp.path().join("data.db")] {
+            std::fs::copy(data(&old), &f).unwrap();
+            assert_eq!(resolve_source(&f, &own), Ok(Source::File(f.clone())));
+            let c = inspect_picked(&f, &own).unwrap();
+            assert!(c.file && !c.has_config && !c.has_icons && c.error.is_none() && c.db_bytes > 0);
+            assert_eq!((c.days, c.apps, c.dir), (3, 2, display_path(&f)));
+        }
+        let text = tmp.path().join("notes.db");
+        std::fs::write(&text, b"hello").unwrap();
+        assert_eq!(inspect_picked(&text, &own), Err(PickError::NotTai));
+        assert_eq!(resolve_source(&tmp.path().join("gone.db"), &own), Err(PickError::NotTai));
+    }
+
+    #[test]
+    fn import_of_a_backup_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old");
+        legacy_folder(&old);
+        let root = tmp.path().join("new");
+        let db = Db::open(&root.join("Data").join("data.db")).unwrap();
+        rec(&db, "mine", 100, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        let reminder = |id: i64, name: &str| crate::config::Reminder { id, target_id: db.app_by_name(name).unwrap().unwrap().id, ..Default::default() };
+        rec(&db, "old2", 5, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        let list = vec![reminder(1, "mine"), reminder(2, "old2")];
+        let keys = crate::reminders::target_keys(&db, &list).unwrap();
+
+        // the file lies between 1.x icons and settings: neither is looked at
+        let rep = import_data(&db, &root, &Source::File(old.join("Data").join("data.db"))).unwrap();
+        assert_eq!((rep.days, rep.apps, rep.icons_copied), (3, 2, 0));
+        assert!(!root.join("AppIcons").exists() && !root.join("Data").join("data.db.version").exists());
+        let before = Connection::open(rep.backup.unwrap()).unwrap();
+        assert_eq!(before.query_row("SELECT SUM(Time) FROM DailyLogModels", [], |r| r.get::<_, i64>(0)).unwrap(), 105);
+        let (kept, lost) = crate::reminders::remap(&db, list, &keys).unwrap();
+        assert_eq!((kept.len(), kept[0].id, kept[0].target_id, lost), (1, 2, 2, 1), "found by name");
+    }
+
+    #[test]
+    fn three_backups_before_an_import_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old");
+        legacy_folder(&old);
+        let root = tmp.path().join("new");
+        let db = Db::open(&root.join("Data").join("data.db")).unwrap();
+        rec(&db, "mine", 100, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        let dir = root.join("Data").join("backup");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["data-before-import-重要.db", "data-before-import-20200101-000000.db", "data-before-import-20200101-000000 (1).db"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let made: Vec<String> = (0..5).map(|_| import_data(&db, &root, &Source::Folder(old.clone())).unwrap().backup.unwrap()).collect();
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| display_path(&e.unwrap().path())).collect();
+        left.sort();
+        let mut want: Vec<String> = made[2..].to_vec();
+        want.extend(["data-before-import-重要.db", "data-before-import-20200101-000000 (1).db"].map(|n| display_path(&dir.join(n))));
+        want.sort();
+        assert_eq!(left, want);
+    }
+
+    #[test]
+    fn merge_adds_to_what_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old");
+        legacy_folder(&old);
+        let root = tmp.path().join("new");
+        let db = Db::open(&root.join("Data").join("data.db")).unwrap();
+        db.set_host("aaaa");
+        db.ensure_segment(chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), false).unwrap();
+        rec(&db, "mine", 100, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        db.clear_app_at(1, None, crate::db::parse_dt("2026-12-01 10:30:00").unwrap()).unwrap();
+        rec(&db, "mine", 100, crate::db::parse_dt("2026-12-01 11:00:00").unwrap());
+        let sum = || db.conn().query_row("SELECT SUM(Time) FROM DailyLogModels", [], |r| r.get::<_, i64>(0)).unwrap();
+        let backups = || std::fs::read_dir(root.join("Data").join("backup")).map_or(0, |d| d.count());
+        let clean = || assert!(!tmp_dir(&root).exists());
+        std::fs::create_dir_all(tmp_dir(&root).join("left")).unwrap();
+
+        // written meanwhile: nothing is changed
+        let src = Source::Folder(old.clone());
+        let e = merge_steps(&db, &root, &src, || rec(&db, "mine", 7, crate::db::parse_dt("2026-12-01 12:00:00").unwrap()));
+        assert!(matches!(&e, Err(ImportError::Unchanged(e)) if e.is::<crate::db::Written>()), "{e:?}");
+        assert_eq!((sum(), rows(&db, "AppModels"), backups()), (107, 1, 0));
+        clean();
+
+        // a 1.x folder without the late columns and the website tables
+        let rep = merge_data(&db, &root, &src).unwrap();
+        let m = rep.merge.unwrap();
+        assert_eq!((m.added_seconds, m.added_days, m.new_apps, m.seen_before), (105, 3, 2, false));
+        assert_eq!((sum(), rep.days, rep.apps, rep.icons_copied), (212, 4, 3, 3));
+        assert!(!root.join("Data").join("data.db.version").exists());
+        clean();
+        let before = Connection::open(rep.backup.unwrap()).unwrap();
+        assert_eq!(before.query_row("SELECT SUM(Time) FROM DailyLogModels", [], |r| r.get::<_, i64>(0)).unwrap(), 107);
+        drop(before);
+        assert_eq!(backups(), 1);
+        // what was cleared before the merge still is when a late record comes
+        rec(&db, "mine", 60, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        assert_eq!(sum(), 212);
+
+        // nothing new: no backup is left behind
+        let now = sum();
+        let rep = merge_data(&db, &root, &src).unwrap();
+        assert_eq!((rep.backup, rep.merge.unwrap().seen_before, sum(), backups()), (None, true, now, 1));
+        clean();
+
+        // an app was merged there: here it is joined, and what is known about ids is no longer true
+        rec(&db, "MINE", 60, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        assert_eq!(sum(), now, "cleared");
+        db.conn().execute("INSERT INTO AppModels (Name) VALUES ('Mine')", []).unwrap();
+        let rep = merge_data(&db, &root, &src).unwrap();
+        assert_eq!((rep.merge.unwrap().joined, rep.backup.is_some(), sum()), (1, true, now));
+        rec(&db, "mine", 60, crate::db::parse_dt("2026-12-01 10:00:00").unwrap());
+        assert_eq!(sum(), now + 60);
+        let (now, kept) = (sum(), backups());
+        assert_eq!(kept, 2);
+
+        // not usable: nothing is changed
+        for bad in [Source::File(tmp.path().join("gone.db")), Source::File(old.join("Tai.exe"))] {
+            assert!(matches!(merge_data(&db, &root, &bad), Err(ImportError::Unchanged(_))));
+            assert_eq!((sum(), backups()), (now, kept));
+            clean();
+        }
+        // the 1.x folder is as it was
+        let s = Connection::open_with_flags(old.join("Data").join("data.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(s.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+    }
+
+    /// How long a merge takes with two real-sized databases. `cargo test --release -- --ignored merge_speed --nocapture`.
+    #[test]
+    #[ignore]
+    fn merge_speed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fill = |db: &Db, shift: i64| {
+            let mut c = db.conn();
+            let tx = c.transaction().unwrap();
+            for a in 1..=300 {
+                tx.execute("INSERT INTO AppModels (ID, Name) VALUES (?1, 'app'||?1)", [a]).unwrap();
+                tx.execute("INSERT INTO WebSiteModels (ID, Domain) VALUES (?1, 'site'||?1||'.com')", [a]).unwrap();
+            }
+            let first = chrono::NaiveDate::from_ymd_opt(2023, 1, 1).unwrap();
+            for d in 0..1100i64 {
+                let day = (first + chrono::Duration::days(d)).format("%Y-%m-%d").to_string();
+                for i in 0..200i64 {
+                    let (a, h) = ((d * 7 + i * 13) % 300 + 1, i % 16 + 8);
+                    let secs = 60 + (d * 31 + i * 17 + shift) % 900;
+                    tx.execute("INSERT INTO HoursLogModels (DataTime, Time, AppModelID) VALUES (?1,?2,?3)", rusqlite::params![format!("{day} {h:02}:00:00"), secs, a]).unwrap();
+                    tx.execute("INSERT INTO DailyLogModels (Date, Time, AppModelID) VALUES (?1,?2,?3)", rusqlite::params![format!("{day} 00:00:00"), secs, a]).unwrap();
+                }
+                for i in 0..800i64 {
+                    let u = d * 300 + i % 500 + 1;
+                    tx.execute("INSERT OR IGNORE INTO WebUrlModels (ID, Url, Title) VALUES (?1, 'https://site'||(?1%300+1)||'.com/page/'||?1, 'A page title '||?1)", [u]).unwrap();
+                    let h = i % 16 + 8;
+                    tx.execute("INSERT INTO WebBrowseLogModels (LogTime, Duration, UrlId, SiteId) VALUES (?1,?2,?3,?4)", rusqlite::params![format!("{day} {h:02}:00:00"), 5 + (i + shift) % 200, u, u % 300 + 1]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        };
+        let root = tmp.path().join("new");
+        let db = Db::open(&root.join("Data").join("data.db")).unwrap();
+        db.set_host("aaaa");
+        fill(&db, 0);
+        let p = tmp.path().join("other.db");
+        fill(&Db::open(&p).unwrap(), 333);
+        eprintln!("{} MB each", std::fs::metadata(&p).unwrap().len() >> 20);
+        for _ in 0..2 {
+            let t = Instant::now();
+            let r = merge_data(&db, &root, &Source::File(p.clone())).unwrap();
+            eprintln!("{:.1} s: {:?}", t.elapsed().as_secs_f64(), r.merge);
+        }
+    }
+
+    #[test]
+    fn turning_off_the_autostart_task() {
+        use std::cell::{Cell, RefCell};
+        let run = |plain_works: bool, admin: Option<TaskOff>, at_first: Option<bool>| {
+            let task = Cell::new(at_first);
+            let asked = RefCell::new(0);
+            let r = disable_with(
+                || {
+                    if plain_works {
+                        task.set(Some(false));
+                    }
+                    plain_works
+                },
+                || {
+                    *asked.borrow_mut() += 1;
+                    let r = admin.expect("nobody is asked");
+                    if r == TaskOff::Off {
+                        task.set(Some(false));
+                    }
+                    r
+                },
+                || task.get().map(|enabled| TaskInfo { command: r"D:\T\Tai.exe".into(), working_dir: None, enabled }),
+            );
+            (r, asked.into_inner())
+        };
+        assert_eq!(run(true, None, Some(true)), (TaskOff::Off, 0));
+        assert_eq!(run(false, Some(TaskOff::Off), Some(true)), (TaskOff::Off, 1));
+        assert_eq!(run(false, Some(TaskOff::Declined), Some(true)), (TaskOff::Declined, 1));
+        assert_eq!(run(false, Some(TaskOff::Failed), Some(true)), (TaskOff::Failed, 1));
+        // gone, or off already: nothing to ask for
+        assert_eq!(run(false, None, None), (TaskOff::Off, 0));
+        assert_eq!(run(false, None, Some(false)), (TaskOff::Off, 0));
     }
 
     #[test]
@@ -823,9 +1395,32 @@ mod tests {
         let before = std::fs::read(src.join("Data").join("AppConfig.json")).unwrap();
         let mut cur = Config::default();
         cur.general.log_level = "debug".into();
+        cur.general.language = "en".into();
+        cur.general.show_tray_icon = false;
+        cur.general.ui_zoom = 110;
+        cur.general.font_family = "My Font".into();
+        cur.general.check_update_on_start = true;
+        cur.general.hide_ignored_in_stats = false;
+        cur.behavior.away_minutes = 15;
+        cur.behavior.overlay_process_list = vec!["MyOverlay".into()];
+        cur.behavior.is_window_title_enabled = false;
+        cur.behavior.title_ignore_process_list = vec!["notes".into()];
+        cur.behavior.is_title_notice_shown = true;
+        cur.reminders = vec![crate::config::Reminder::default()];
+        cur.live = crate::config::Live { strip: true, screen_line: true, panel: true, locked: true };
         let c = merged_config(&src, &cur).unwrap();
+        let b = &c.behavior;
+        assert!(!b.is_window_title_enabled && b.is_title_notice_shown && b.title_ignore_process_list == ["notes"], "2.0's window title settings are kept");
+        assert_eq!(c.reminders, cur.reminders, "2.0's reminders are kept");
+        assert_eq!(c.live, cur.live, "2.0's live displays are kept");
         assert!(!c.general.is_startatboot, "2.0's autostart choice is kept");
         assert_eq!(c.general.log_level, "debug", "2.0's log level is kept");
+        assert_eq!(c.general.language, "en", "2.0's language is kept");
+        assert!(!c.general.show_tray_icon, "2.0's tray icon choice is kept");
+        assert_eq!((c.general.ui_zoom, c.general.font_family.as_str()), (110, "My Font"), "2.0's zoom and font are kept");
+        assert!(c.general.check_update_on_start, "2.0's update check choice is kept");
+        assert!(!c.general.hide_ignored_in_stats, "2.0's statistics choice is kept");
+        assert_eq!((c.behavior.away_minutes, c.behavior.overlay_process_list.as_slice()), (15, &["MyOverlay".to_string()][..]), "2.0's away time and overlays are kept");
         assert_eq!(c.general.theme, 1);
         assert_eq!(c.behavior.ignore_process_list, vec!["steam"]);
         assert!(merged_config(tmp.path(), &cur).is_none());

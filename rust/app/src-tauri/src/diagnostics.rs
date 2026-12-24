@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use log::LevelFilter;
 use parking_lot::Mutex;
+use tai_core::autostart::{self, Fix};
 use tai_core::diag::{self, Throttle};
+use tai_core::i18n::{tr, trf};
 use tai_core::Config;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_autostart::ManagerExt;
 
 use crate::AppState;
 
@@ -33,8 +34,58 @@ pub fn init_log(root: &Path) {
     let level = diag::resolve_level(env_level().as_deref(), "", DEFAULT_LEVEL);
     diag::DiagLogger::new(dir, cfg!(debug_assertions)).install(level);
     diag::install_panic_hook();
+    abort_on_main_panic();
     if pruned > 0 {
         log::info!("deleted {pruned} log file(s) older than {} days", diag::KEEP_DAYS);
+    }
+}
+
+/// A panic on the main (UI) thread ends Tai anyway, but with exit code 101, which Windows takes for a normal exit. Abort
+/// instead, so it counts as a crash and [`enable_crash_restart`] applies. Other threads keep their own handling: the
+/// tracker catches panics per tick and has a watchdog. Call on the main thread.
+fn abort_on_main_panic() {
+    let main = std::thread::current().id();
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        prev(info); // writes the panic to the log
+        if std::thread::current().id() == main {
+            log::error!("the main thread panicked: aborting");
+            log::logger().flush();
+            std::process::abort();
+        }
+    }));
+}
+
+/// Have Windows start Tai again (in the tray) after a crash. Never for a sandbox: it would come back without `TAI_ROOT`.
+pub fn enable_crash_restart() {
+    if crate::is_sandbox() {
+        return;
+    }
+    #[cfg(windows)]
+    if let Err(e) = tai_core::win::register_restart(crate::SELF_START_ARG) {
+        log::warn!("restart after a crash is not available: {e}");
+    }
+}
+
+/// Before every deliberate exit, so trouble while closing does not bring Tai back.
+pub fn disable_crash_restart() {
+    #[cfg(windows)]
+    if !crate::is_sandbox() {
+        tai_core::win::unregister_restart();
+    }
+}
+
+/// Leave the running marker and note when the previous run did not remove its own.
+pub fn mark_running(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    match diag::mark_running(&st.shared.data_dir, &now) {
+        Ok(Some(started)) => {
+            log::warn!("previous run did not exit cleanly (started {started})");
+            let _ = st.unclean_exit.set(started);
+        }
+        Ok(None) => {}
+        Err(e) => log::warn!("running marker: {e}"),
     }
 }
 
@@ -66,25 +117,24 @@ pub fn os_version() -> String {
 /// The startup info line (L11).
 pub fn log_startup(cfg: &Config, self_start: bool) {
     log::info!(
-        "system: {}; WebView2 {}; self-start {}; sandbox {}; {}",
+        "system: {}; WebView2 {}; UI language {}; self-start {}; sandbox {}; {}",
         os_version(),
         webview_version(),
+        crate::lang::ui_code(),
         self_start,
         crate::is_sandbox(),
         cfg.summary()
     );
 }
 
-/// The database could not be opened (L10): log, show a message box with the reason and the log folder, exit.
-pub fn fatal(root: &Path, what: &str, err: &dyn std::fmt::Display) -> ! {
+/// Tai cannot start (L10): log `what`, show a message box with the reason (the text of `key`) and the log folder, exit.
+pub fn fatal(root: &Path, what: &str, key: &'static str, err: &dyn std::fmt::Display) -> ! {
+    disable_crash_restart();
     log::error!("{what}: {err:#}");
     log::logger().flush();
-    let text = format!(
-        "{what}：\n{err:#}\n\n日志在：{}\n\n可以把日志贴到 github.com/woijfwefw/Tai/issues 反馈。",
-        diag::log_dir(root).display()
-    );
+    let text = trf("rs.fatal.text", &[("what", &tr(key)), ("err", &format!("{err:#}")), ("log", &diag::log_dir(root).display())]);
     #[cfg(windows)]
-    tai_core::win::error_box("Tai 无法启动", &text);
+    tai_core::win::error_box(tr("rs.fatal.title"), &text);
     #[cfg(not(windows))]
     eprintln!("{text}");
     std::process::exit(1);
@@ -148,9 +198,12 @@ pub fn diagnostics_text(app: AppHandle, st: State<AppState>) -> String {
     let autostart_os = if crate::is_sandbox() {
         "sandbox (not checked)".to_string()
     } else {
-        match app.autolaunch().is_enabled() {
-            Ok(v) => v.to_string(),
-            Err(e) => format!("unknown ({e})"),
+        match (autostart::read_entries(&app.package_info().name), std::env::current_exe()) {
+            (Ok(v), _) if v.is_empty() => "no entry".into(),
+            (Ok(v), _) if v.iter().all(|e| e.is_disabled()) => "off in Task Manager".into(),
+            (Ok(v), Ok(exe)) if v.iter().any(|e| !e.is_disabled() && e.starts(&exe)) => "on".into(),
+            (Ok(_), _) => "on, but for another exe".into(),
+            (Err(e), _) => format!("unknown ({e})"),
         }
     };
     let tracker_alive = st.tracker.lock().as_ref().map(|t| t.is_alive());
@@ -167,12 +220,17 @@ pub fn diagnostics_text(app: AppHandle, st: State<AppState>) -> String {
         Some(false) => " (thread ended)",
         None => " (stopped)",
     }));
+    line("Previous run", match st.unclean_exit.get() {
+        Some(started) => format!("did not exit cleanly (started {started})"),
+        None => "exited cleanly".into(),
+    });
     line("Recording paused", st.shared.is_paused().to_string());
     line("Web server", if web_running { format!("running, {clients} extension(s) connected") } else { "not running".into() });
     line("Presence", tai_core::presence::summary(&st.shared.presence.snap(&cfg.presence)));
     line("Autostart (system)", autostart_os);
     line("Log level", log::max_level().to_string());
     line("Settings", cfg.summary());
+    line("Backup", st.backup.summary());
     out.push_str(&format!("\n--- last {DIAG_LINES} log lines ---\n"));
     for l in diag::tail_lines(&diag::log_dir(root), DIAG_LINES) {
         out.push_str(&l);
@@ -185,22 +243,47 @@ pub fn diagnostics_text(app: AppHandle, st: State<AppState>) -> String {
     }
 }
 
-/// Startup check that the OS autostart entry matches the setting (fixes it when not). Logged either way.
+/// Startup check that the OS autostart entry matches the setting and starts this exe (#167), see [`autostart::plan`].
+/// Logged either way, without the path (it often holds the user name).
 pub fn check_autostart(app: &AppHandle, want: bool) {
     if crate::is_sandbox() {
         log::info!("autostart: setting {want}; sandbox, system entry not checked");
         return;
     }
-    match app.autolaunch().is_enabled() {
-        Ok(have) if have == want => log::info!("autostart: setting {want}, system entry {have} (consistent)"),
-        Ok(have) => {
-            log::info!("autostart: setting {want}, system entry {have}; fixing");
-            crate::set_autostart(app, want);
+    // The autostart plugin names the entry after the package.
+    let checked = std::env::current_exe()
+        .and_then(|exe| Ok(autostart::plan(want, &autostart::read_entries(&app.package_info().name)?, &exe)));
+    match checked {
+        Ok(Fix::Keep) => log::info!("autostart: setting {want}, system entry consistent"),
+        Ok(Fix::Write) => {
+            log::info!("autostart: system entry missing or for another exe; writing it");
+            crate::set_autostart(app, true);
         }
-        Err(e) => {
-            log::warn!("autostart: cannot read the system entry ({e}); applying setting {want}");
-            crate::set_autostart(app, want);
+        Ok(Fix::Remove) => {
+            log::info!("autostart: setting off, but there is a system entry; removing it");
+            crate::set_autostart(app, false);
         }
+        Ok(Fix::SettingOff) => {
+            log::info!("autostart: switched off in Task Manager; turning the setting off");
+            save_autostart_setting(app, false);
+        }
+        Ok(Fix::SettingOn) => {
+            log::info!("autostart: switched on in Task Manager; turning the setting on");
+            save_autostart_setting(app, true);
+        }
+        Err(e) => log::warn!("autostart: cannot read the system entry ({e}); left as it is"),
+    }
+}
+
+/// Follow Task Manager: change only the setting, not the system entry.
+fn save_autostart_setting(app: &AppHandle, on: bool) {
+    let st = app.state::<AppState>();
+    let _w = st.config_write.lock();
+    let mut cfg = st.shared.config.read().clone();
+    cfg.general.is_startatboot = on;
+    match cfg.save(&st.config_path) {
+        Ok(()) => st.shared.set_config(cfg),
+        Err(e) => log::warn!("autostart: saving the setting failed: {e:#}"),
     }
 }
 

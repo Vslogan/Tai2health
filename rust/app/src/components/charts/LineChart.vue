@@ -40,7 +40,7 @@ withDefaults(
     area?: boolean;
     maxTicks?: number;
   }>(),
-  { area: false, maxTicks: 7, dots: false, linear: false, unit: "duration", selected: null, legend: undefined, yAxis: false, avg: false, height: 200, emptyText: "这段时间没有记录" },
+  { area: false, maxTicks: 7, dots: false, linear: false, unit: "duration", selected: null, legend: undefined, yAxis: false, avg: false, height: 200 },
 );
 const emit = defineEmits<{ pick: [index: number]; hover: [index: number | null] }>();
 </script>

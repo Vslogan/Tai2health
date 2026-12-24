@@ -7,6 +7,7 @@
 // week start/end, Enter/Space = pick. The grid only emits `update:focus`; the parent owns the date (so a two-month
 // picker can move focus across grids) and sets `focusCell` to move DOM focus after keyboard moves.
 import { computed, nextTick, ref, watch } from "vue";
+import { weekdays } from "../../i18n/fmt";
 import { addDays, MIN_DATE, today, weekStart, ymd } from "../../lib/time";
 
 const props = withDefaults(
@@ -152,7 +153,7 @@ function onKey(e: KeyboardEvent, c: Cell) {
 
 <template>
   <div ref="root" class="ui-mg" :class="{ fill, wk: weekRows }" role="grid" @mouseleave="emit('hover', null)">
-    <span v-for="w in ['一', '二', '三', '四', '五', '六', '日']" :key="w" class="w" role="columnheader">{{ w }}</span>
+    <span v-for="(w, i) in weekdays('narrow')" :key="i" class="w" role="columnheader">{{ w }}</span>
     <template v-for="row in rows" :key="row.key">
       <template v-for="c in row.days" :key="c.key">
         <span v-if="hideOut && c.out" class="d blank" aria-hidden="true" />

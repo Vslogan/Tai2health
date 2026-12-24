@@ -10,6 +10,9 @@
 // All ECharts charts render through components/Chart.vue; SVG/HTML charts use showTip()/hideTip() for tooltips.
 import { nextTick, ref, watch } from "vue";
 import type { EChartsCoreOption } from "echarts/core";
+import { lang, t as tx, tn } from "../i18n";
+import { dateText } from "../i18n/fmt";
+import { corner, cornerCss } from "./corners";
 import { state } from "./store";
 import { dur, parseYmd, today, weekdayName, ymd, ym, type Period } from "./time";
 import { displayName, siteName } from "./actions";
@@ -21,6 +24,21 @@ import type { AppCompare, CategoryAppLink, DurationBucket, PunchCell } from "./i
 
 /** Bumped (after the DOM class flip) whenever dark mode / accent / the random palette changes. */
 export const themeTick = ref(0);
+/** The language of the texts ECharts brings along; it has these two built in. */
+let textCtx: CanvasRenderingContext2D | null = null;
+/** Width of a text in px, `font` = weight and size ("600 10px"). */
+export function textPx(s: string, font: string): number {
+  textCtx ??= document.createElement("canvas").getContext("2d");
+  if (!textCtx) return s.length * 7;
+  textCtx.font = `${font} ${getComputedStyle(document.body).fontFamily}`;
+  return textCtx.measureText(s).width;
+}
+/** Every how many months a name goes under a year of `w` pixels: `least`, or more where the names would touch. */
+export function monthStep(names: string[], w: number, least: number): number {
+  const need = Math.max(...names.map((s) => textPx(s, "10px"))) + 4;
+  return [1, 2, 3, 4].find((n) => n >= least && (w / 12) * n >= need) ?? 6;
+}
+export const chartLocale = (): "ZH" | "EN" => (lang.value.startsWith("zh") ? "ZH" : "EN");
 let cache: ChartTokens | null = null;
 let cacheDark: boolean | null = null;
 const rootIsDark = () => document.documentElement.classList.contains("dark");
@@ -401,7 +419,7 @@ export function chartTheme(): object {
       borderWidth: 1,
       padding: [5, 8],
       textStyle: { color: t.popoverFg, fontSize: TIP_FS, fontFamily: t.font },
-      extraCssText: `border-radius:6px;box-shadow:${t.shadowTip};line-height:1.4;z-index:80;min-width:112px;`,
+      extraCssText: `border-radius:${cornerCss(6)};box-shadow:${t.shadowTip};line-height:1.4;z-index:80;min-width:112px;`,
       appendTo: "body",
       transitionDuration: 0.12,
       hideDelay: 60,
@@ -424,7 +442,7 @@ export function chartTheme(): object {
       lineStyle: { width: 2, cap: "round", join: "round" },
       emphasis: { lineStyle: { width: 2 } },
     },
-    bar: { barMaxWidth: 32, itemStyle: { color: t.primary, borderRadius: [4, 4, 0, 0] } },
+    bar: { barMaxWidth: 32, itemStyle: { color: t.primary, borderRadius: [corner(4), corner(4), 0, 0] } },
     pie: { itemStyle: { borderColor: t.card, borderWidth: 0, borderRadius: 0 }, padAngle: 0 },
     calendar: {
       splitLine: { show: false },
@@ -487,7 +505,7 @@ export function fmtDelta(d: number | null | undefined): string {
 }
 
 /** Dashed horizontal 平均 line (Screen Time): markLine payload for a bar/line series. `null` when avg ≤ 0. */
-export function avgMarkLine(avg: number, label = "平均"): object | undefined {
+export function avgMarkLine(avg: number, label = tx("common.average")): object | undefined {
   if (!(avg > 0)) return undefined;
   const t = tokens();
   return {
@@ -511,7 +529,7 @@ export function avgMarkLine(avg: number, label = "平均"): object | undefined {
  *  unless the data overrides it, stacked segments butt together (shadcn: only the top segment is rounded, `top`),
  *  grow from the baseline in 300ms. */
 export function appleBar(o: { stacked?: boolean; top?: boolean; radius?: number } = {}): Record<string, unknown> {
-  const r = Math.min(8, o.radius ?? 4);
+  const r = corner(Math.min(8, o.radius ?? 4));
   return {
     type: "bar",
     itemStyle: {
@@ -663,6 +681,8 @@ export const iconRefKind = (r: IconRef | undefined | null, kind?: "app" | "site"
   kind ?? (r && typeof r === "object" ? r.kind : undefined) ?? "app";
 /** Corner radius for an icon of `size` px: sites are round favicons, apps a soft square (AppIcon look). */
 export const iconRadius = (size: number, kind: "app" | "site" = "app") => (kind === "site" ? Math.ceil(size / 2) : size >= 16 ? 4 : 3);
+/** `rad` = iconRadius(size, …) as the value of border-radius: a round icon stays round, with 方圆 too (style.css). */
+const iconCorner = (rad: number, size: number) => (rad >= size / 2 ? "50%;corner-shape:round!important" : cornerCss(rad, true));
 /** Hue of the letter avatar (same hash as components/AppIcon.vue). */
 export function letterHue(name: string): number {
   let h = 0;
@@ -679,7 +699,7 @@ function letterColors(name: string): { bg: string; fg: string } {
 function letterHtml(name: string, size: number, radius: number): string {
   const c = letterColors(name);
   return (
-    `<span style="width:${size}px;height:${size}px;border-radius:${radius}px;flex:none;display:inline-grid;place-items:center;` +
+    `<span style="width:${size}px;height:${size}px;border-radius:${iconCorner(radius, size)};flex:none;display:inline-grid;place-items:center;` +
     `font-size:${Math.max(7, Math.round(size * 0.6))}px;font-weight:600;line-height:1;background:${c.bg};color:${c.fg}">${esc(letterOf(name))}</span>`
   );
 }
@@ -712,7 +732,7 @@ export function tipIcon(icon: IconRef | undefined | null, name: string, o: { siz
   if (!src || brokenIcons.has(src)) return letterHtml(nm, size, rad);
   return (
     `<img src="${esc(src)}" alt="" data-tai-ic="${size}" data-r="${rad}" data-name="${esc(nm)}" ` +
-    `style="width:${size}px;height:${size}px;border-radius:${rad}px;flex:none;object-fit:contain">`
+    `style="width:${size}px;height:${size}px;border-radius:${iconCorner(rad, size)};flex:none;object-fit:contain">`
   );
 }
 // Canvas (ECharts) icons fail silently (an empty / undecodable favicon draws nothing): every src a canvas helper sees is
@@ -916,7 +936,7 @@ export function iconRich(icon: IconRef | undefined | null, size = 14, kind?: "ap
   const src = iconRefSrc(icon);
   const k = iconRefKind(icon, kind);
   const nm = (icon && typeof icon === "object" && icon.name) || name;
-  const r = iconRadius(size, k);
+  const r = k === "site" ? iconRadius(size, k) : corner(iconRadius(size, k));
   if (canvasOk(src)) return { width: size, height: size, borderRadius: r, backgroundColor: { image: src } };
   const lc = letterColors(nm);
   return {
@@ -1134,32 +1154,30 @@ export function colorForCategory(id: number, cats: CatMeta[]): string {
   return palette()[Math.abs(i >= 0 ? i : id) % 8];
 }
 
-const catName = (id: number, cats: CatMeta[]) => (id === 0 ? "未分类" : cats.find((c) => c.id === id)?.name ?? "未分类");
+const catName = (id: number, cats: CatMeta[]) => (id && cats.find((c) => c.id === id)?.name) || tx("cat.uncategorized");
 
 /** [...state.categories, 未分类(id 0)] with resolved colours. Reactive. */
 export function appCats(): CatMeta[] {
   const p = palette();
   return [
     ...state.categories.map((c, i) => ({ id: c.id, name: c.name, color: HEX.test(c.color) ? normalizeColor(c.color) : p[i % 8] })),
-    { id: 0, name: "未分类", color: tokens().uncategorized },
+    { id: 0, name: tx("cat.uncategorized"), color: tokens().uncategorized },
   ];
 }
 export function webCats(): CatMeta[] {
   const p = palette();
   return [
     ...state.webCategories.map((c, i) => ({ id: c.id, name: c.name, color: HEX.test(c.color) ? normalizeColor(c.color) : p[i % 8] })),
-    { id: 0, name: "未分类", color: tokens().uncategorized },
+    { id: 0, name: tx("cat.uncategorized"), color: tokens().uncategorized },
   ];
 }
 
 // ------------------------------------------------------------------ formatters
 
-export const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
-export const WEEK_SHORT = ["一", "二", "三", "四", "五", "六", "日"];
 export const pad2 = (n: number) => String(n).padStart(2, "0");
 export const hourRange = (h: number, end = h + 1) => `${pad2(h)}:00–${pad2(end)}:00`;
 /** Short duration for axes/chips: "2h 3m" / "10h" / "45m" / "8s". */
-export const durShort = (s: number) => dur(s, true).replace(/^(\d+)小时$/, "$1h");
+export const durShort = (s: number) => dur(s, true);
 export const pct = (part: number, total: number) => (total > 0 ? Math.round((part / total) * 100) : 0);
 /** Monday = 0. */
 export const weekdayIndex = (d: Date) => (d.getDay() + 6) % 7;
@@ -1172,9 +1190,7 @@ export const hhmm = (h: number) => {
 
 /** "3月14日 周六" (adds "2025年" when not this year). */
 export function dateTitle(s: string): string {
-  const d = parseYmd(s);
-  const base = `${d.getMonth() + 1}月${d.getDate()}日 ${weekdayName(d)}`;
-  return d.getFullYear() === new Date().getFullYear() ? base : `${d.getFullYear()}年${base}`;
+  return dateText(+s.slice(0, 4) === new Date().getFullYear() ? "date.mdw" : "date.ymdw", s);
 }
 
 /** Value-axis settings for a seconds axis. Data stays in SECONDS; labels pick s/m/h. */
@@ -1209,8 +1225,7 @@ export const hourAxis = (maxSec?: number) =>
         interval: 1200,
         axisLabel: { formatter: (v: number) => (v ? `${v / 60}m` : "0") },
       };
-export const compactNum = (n: number) =>
-  n >= 10000 ? `${+(n / 10000).toFixed(1)}万` : n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : `${n}`;
+export { compactNum } from "../i18n/fmt";
 
 // ------------------------------------------------------------------ heat pieces
 
@@ -1277,7 +1292,7 @@ export function tipRow(
     o.icon !== undefined
       ? tipIcon(o.icon, o.iconName ?? label, { kind: o.kind })
       : color
-        ? `<i style="width:8px;height:8px;border-radius:2px;background:${color};flex:none"></i>`
+        ? `<i style="width:8px;height:8px;border-radius:${cornerCss(2)};background:${color};flex:none"></i>`
         : "";
   return (
     `<div style="display:flex;align-items:center;gap:6px;min-width:120px;font-size:11px;line-height:16px;color:var(--muted-foreground);">` +
@@ -1299,7 +1314,7 @@ export function tipCatRows(rows: { color: string; name: string; value: number }[
   const sorted = rows.filter((r) => r.value > 0).sort((a, b) => b.value - a.value);
   const head = sorted.slice(0, cap).map((r) => tipRow(r.color, r.name, fmt(r.value)));
   const rest = sorted.slice(cap);
-  if (rest.length) head.push(tipRow(null, `其他 ${rest.length} 项`, fmt(rest.reduce((s, r) => s + r.value, 0)), { muted: true }));
+  if (rest.length) head.push(tipRow(null, tn("common.nOthers", rest.length), fmt(rest.reduce((s, r) => s + r.value, 0)), { muted: true }));
   return head.join("");
 }
 
@@ -1327,7 +1342,7 @@ function hierFrom<T>(
     if (i < top) g.children.push({ id: r.id, name: r.name, value: r.value, iconFile: r.iconFile });
     else other.set(r.cat, (other.get(r.cat) ?? 0) + r.value);
   });
-  for (const [cat, v] of other) groups.get(cat)!.children.push({ id: -1 - cat, name: "其他", value: v });
+  for (const [cat, v] of other) groups.get(cat)!.children.push({ id: -1 - cat, name: tx("common.other"), value: v });
   const total = (g: HierGroup) => g.children.reduce((s, c) => s + c.value, 0);
   return [...groups.values()]
     .filter((g) => g.children.length)
@@ -1421,7 +1436,7 @@ export interface RankItem {
 export type OtherItem = RankItem & { id: -1; other: true; count: number };
 /** The `n` largest items (value > 0, desc) + one「其他」item (id -1, `count` = folded items) when anything is left.
  *  Result length ≤ n + 1. The 其他 colour is the `--chart-other` token. */
-export function topNWithOther<T extends RankItem>(items: T[], n: number, otherName = "其他"): (T | OtherItem)[] {
+export function topNWithOther<T extends RankItem>(items: T[], n: number, otherName = tx("common.other")): (T | OtherItem)[] {
   const s = items.filter((i) => i.value > 0).sort((a, b) => b.value - a.value);
   if (s.length <= n) return s;
   const rest = s.slice(n);
@@ -1470,6 +1485,10 @@ export function rhythmFromBuckets(buckets: CategoryBucket[], cats: CatMeta[]): R
 // ------------------------------------------------------------------ DOM tooltip for SVG/HTML charts
 
 let tipEl: HTMLDivElement | null = null;
+/** What the pointer was on when the tooltip was shown. */
+let tipOf: Node | null = null;
+/** An element that is removed under the pointer sends no `mouseleave`: its tooltip goes with the next move (#433). */
+const dropTip = () => tipOf && !tipOf.isConnected && hideTip();
 /** Show the shared chart tooltip (shadcn card, same look as the ECharts tooltip) near the pointer. `html` from
  *  tip()/tipRow(). */
 export function showTip(ev: MouseEvent | { clientX: number; clientY: number }, html: string) {
@@ -1479,10 +1498,13 @@ export function showTip(ev: MouseEvent | { clientX: number; clientY: number }, h
     tipEl.className = "tai-chart-tip";
     tipEl.style.cssText =
       "position:fixed;left:0;top:0;z-index:80;pointer-events:none;background:var(--popover);color:var(--popover-foreground);" +
-      "border:1px solid var(--border);border-radius:6px;padding:5px 8px;font:11px/1.4 var(--font);min-width:112px;" +
+      `border:1px solid var(--border);border-radius:${cornerCss(6)};` +
+      "padding:5px 8px;font:11px/1.4 var(--font);min-width:112px;" +
       "box-shadow:var(--shadow-pop);max-width:300px;transition:opacity 120ms ease-out;opacity:0;";
     document.body.appendChild(tipEl);
+    window.addEventListener("mousemove", dropTip, { passive: true });
   }
+  tipOf = ("currentTarget" in ev && (ev.currentTarget as Node | null)) || null;
   tipEl.innerHTML = html;
   tipEl.style.opacity = "1";
   const r = tipEl.getBoundingClientRect();
@@ -1493,6 +1515,7 @@ export function showTip(ev: MouseEvent | { clientX: number; clientY: number }, h
   tipEl.style.transform = `translate(${Math.max(6, x)}px, ${Math.max(6, y)}px)`;
 }
 export function hideTip() {
+  tipOf = null;
   if (tipEl) tipEl.style.opacity = "0";
 }
 
@@ -1502,31 +1525,31 @@ export function collapseOther(items: DonutItem[], max = 6): DonutItem[] {
   if (s.length <= max) return s;
   const head = s.slice(0, max - 1);
   const rest = s.slice(max - 1).reduce((a, i) => a + i.value, 0);
-  return [...head, { id: -1, name: "其他", value: rest, color: tokens().other }];
+  return [...head, { id: -1, name: tx("common.other"), value: rest, color: tokens().other }];
 }
 
 /** Histogram bucket label from minSec/maxSec: <10秒 · 10–30秒 · 30秒–1分 · … · ≥30分. */
-export function bucketLabelZh(b: Pick<DurationBucket, "minSec" | "maxSec">): string {
-  const unit = (s: number) => (s < 60 ? "秒" : "分");
-  const num = (s: number) => (s < 60 ? s : +(s / 60).toFixed(1));
-  const f = (s: number) => `${num(s)}${unit(s)}`;
+export function bucketText(b: Pick<DurationBucket, "minSec" | "maxSec">): string {
+  const secs = (s: number) => s < 60;
+  const num = (s: number) => (secs(s) ? s : +(s / 60).toFixed(1));
+  const f = (s: number) => tx(secs(s) ? "chart.bin.s" : "chart.bin.m", { n: num(s) });
   if (b.minSec === 0 && b.maxSec != null) return `<${f(b.maxSec)}`;
   if (b.maxSec == null) return `≥${f(b.minSec)}`;
-  return unit(b.minSec) === unit(b.maxSec) ? `${num(b.minSec)}–${f(b.maxSec)}` : `${f(b.minSec)}–${f(b.maxSec)}`;
+  return secs(b.minSec) === secs(b.maxSec) ? `${num(b.minSec)}–${f(b.maxSec)}` : `${f(b.minSec)}–${f(b.maxSec)}`;
 }
 
 // ------------------------------------------------------------------ bucket labels
 
 export function bucketLabel(time: string, kind: SeriesKind, period?: Period): string {
   if (kind === "hour") return `${Number(time.slice(11, 13))}`;
-  if (kind === "month") return `${Number(time.slice(5, 7))}月`;
+  if (kind === "month") return dateText("date.m", time);
   const d = parseYmd(time);
   return period === "week" ? weekdayName(d) : `${d.getDate()}`;
 }
 
 export function tooltipTitle(time: string, kind: SeriesKind): string {
   if (kind === "hour") return hourRange(Number(time.slice(11, 13)));
-  if (kind === "month") return `${time.slice(0, 4)}年${Number(time.slice(5, 7))}月`;
+  if (kind === "month") return dateText("date.ym", time);
   return dateTitle(time);
 }
 
@@ -1597,8 +1620,8 @@ export function periodBarOption(o: {
         const diff = avg > 0 ? Math.round(((b.seconds - avg) / avg) * 100) : null;
         return tip(
           tipTitle(tooltipTitle(b.time, kind)),
-          tipRow(color, "使用", dur(b.seconds, true)),
-          o.avg && diff != null && tipRow(null, "比平均", `${diff >= 0 ? "+" : ""}${diff}%`, { muted: true }),
+          tipRow(color, tx("chart.used"), dur(b.seconds, true)),
+          o.avg && diff != null && tipRow(null, tx("chart.vsAverage"), `${diff >= 0 ? "+" : ""}${diff}%`, { muted: true }),
         );
       },
     },

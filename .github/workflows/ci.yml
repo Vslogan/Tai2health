@@ -48,6 +48,14 @@ jobs:
           npm_config_replace_registry_host: always
         run: npm ci
 
+      # bash: a failing line fails the step (PowerShell would only look at the last one)
+      - name: Check translations
+        shell: bash
+        run: |
+          node rust/scripts/check-i18n.mjs
+          node --test rust/scripts/i18n.test.mjs
+          node rust/scripts/i18n-golden.mjs compare
+
       - name: Typecheck frontend
         working-directory: rust/app
         run: npx vue-tsc --noEmit

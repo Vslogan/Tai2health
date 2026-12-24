@@ -1,562 +1,591 @@
-//! 健康提醒（2.0.2 新增）：纯状态机，只读跟踪结果，不写数据库。
+//! Usage reminders (#416, #276): a rule (`Config::reminders`) names an app, a site or a category and a number of
+//! minutes; once the target's total for today reaches it, the rule fires, at most once per local day.
 //!
-//! 设计文档见 `docs/reminders-plan.md`。要点：
-//!
-//! * **软提醒**：这里只决定"该说什么、什么时候能说"；怎么显示（横幅 / 卡片 / 遮罩 / 系统通知）、显示在哪儿
-//!   完全由 [`crate::config::Style`] 决定，外壳照着开窗口。
-//! * **不打扰不在的人**：离座、锁屏、暂停记录、勿扰时段一律闭嘴，并把"连续使用"的计时清零。
-//! * **不重复轰炸**：每条规则有自己的冷却时间（默认等于它自己的阈值），并且任意两条提醒之间至少隔
-//!   [`GAP_SECS`] 秒，不会同一秒弹出三条。
-//! * 判定只用时间差与整数秒，单测不需要真实键盘钩子或摄像头。
-//!
-//! 键盘钩子只提供"最近一次按键的时刻"，本模块从不接触键名。
+//! Checked by [`Shared::check_reminders`] right after time was written (tracker and extension records). The rules that
+//! fired today are kept in `Data/reminders-state.json`, so a restart does not fire them again. The shell shows the
+//! notification (`Shared::on_reminder`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
-use chrono::{NaiveDate, NaiveDateTime, Timelike};
-use serde::Serialize;
+use anyhow::Result;
+use chrono::{Local, NaiveDate};
+use serde::{Deserialize, Serialize};
 
-use crate::config::{Reminders, Rule, Style};
+use crate::categories::{app_display, site_display};
+use crate::config::{Reminder, ReminderKind};
+use crate::db::Db;
+use crate::i18n::{trf, trn};
+use crate::models::CategoryTotal;
+use crate::pending::hits_all;
+use crate::timeutil::dur_text;
+use crate::tracker::Shared;
 
-/// 两次提醒之间的最小间隔（秒）。
-pub const GAP_SECS: i64 = 20;
-/// "频繁切换"的统计窗口（秒）。
-pub const FLURRY_WINDOW_SECS: i64 = 15 * 60;
-/// 窗口内切换多少次算涣散。
-pub const FLURRY_SWITCHES: usize = 20;
-/// 离开至少多久才值得播报"你刚才不在"。
-pub const BACK_MIN_SECS: i64 = 60;
-/// 空闲超过这么久就算人不在（与 `session::AWAY_AFTER_MS` 同一口径，兜住没开离座检测的情况）。
-pub const IDLE_RESTING_MS: u64 = 5 * 60 * 1000;
-/// 提醒日志最多留几条（设置页显示用，不入库）。
-pub const LOG_KEEP: usize = 20;
-/// 全部规则 id（顺序 = 设置页顺序，与 `Rules` 的字段一一对应）。
-pub const RULE_IDS: &[&str] = &["sedentary", "stand", "eyes", "typing", "appdrift", "back", "water", "late"];
+pub const STATE_FILE: &str = "reminders-state.json";
 
-/// 一次 tick 能看到的全部事实（由 tracker 组装；测试里直接构造）。
-#[derive(Debug, Clone, Default)]
-pub struct Signals {
-    /// 当前可统计的前台应用（`None` = 桌面 / 被忽略的程序）。
-    pub app: Option<String>,
-    /// 键鼠已空闲毫秒。
-    pub idle_ms: u64,
-    /// 统计引擎已判离座。
-    pub away: bool,
-    pub locked: bool,
-    pub paused: bool,
-    /// 摄像头在座检测的结论：`Some(false)` = 标定区域里没人；`None` = 没开或判不出来。
-    pub present: Option<bool>,
-    /// 最近一次按键的 `GetTickCount64` 毫秒（0 = 钩子刚挂上或从没按过）。
-    pub last_key_ms: u64,
-    /// 本次 tick 的 `GetTickCount64` 毫秒。
-    pub tick_ms: u64,
-    /// 键盘钩子是否在跑（没跑就不能判断打字，宁可不提醒）。
-    pub hook_on: bool,
+/// The rules that already fired on `date`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Fired {
+    date: Option<NaiveDate>,
+    ids: BTreeSet<i64>,
 }
 
-impl Signals {
-    /// 最后一次真正操作的时刻（用 idle 倒推，与 `session.rs` 的口径一致）。
-    fn last_input(&self, now: NaiveDateTime) -> NaiveDateTime {
-        now - chrono::Duration::milliseconds(self.idle_ms as i64)
+impl Fired {
+    /// A missing or unreadable file means nothing fired yet.
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn contains(&self, id: i64, today: NaiveDate) -> bool {
+        self.date == Some(today) && self.ids.contains(&id)
     }
 }
 
-/// 一条要显示的提醒。
-#[derive(Debug, Clone, Serialize)]
+/// The rules that fire now, with the seconds used today; they are marked in `fired`, which starts over on a new day.
+/// `seconds` is asked only for enabled rules that have not fired today (None = unknown, try again next time).
+pub fn due<'a>(
+    rules: &'a [Reminder],
+    fired: &mut Fired,
+    today: NaiveDate,
+    mut seconds: impl FnMut(&Reminder) -> Option<i64>,
+) -> Vec<(&'a Reminder, i64)> {
+    if fired.date != Some(today) {
+        *fired = Fired { date: Some(today), ids: BTreeSet::new() };
+    }
+    let mut out = Vec::new();
+    for r in rules.iter().filter(|r| r.enabled) {
+        if fired.ids.contains(&r.id) {
+            continue;
+        }
+        if let Some(s) = seconds(r).filter(|&s| s >= r.limit_minutes() * 60) {
+            fired.ids.insert(r.id);
+            out.push((r, s));
+        }
+    }
+    out
+}
+
+/// Today's seconds per target, the same numbers as on the pages: app days capped at 24 h and without ignored apps when
+/// `HideIgnoredInStats` is on, site hours capped at one hour, a main domain with its sub-domains (as on the site's
+/// detail page), a sub-domain alone. Category totals are read once for all rules.
+struct Totals<'a> {
+    db: &'a Db,
+    day: NaiveDate,
+    apps: Option<Vec<CategoryTotal>>,
+    sites: Option<Vec<CategoryTotal>>,
+}
+
+impl<'a> Totals<'a> {
+    fn new(db: &'a Db, day: NaiveDate) -> Self {
+        Self { db, day, apps: None, sites: None }
+    }
+
+    fn of(&mut self, r: &Reminder) -> Result<i64> {
+        let (db, day, id) = (self.db, self.day, r.target_id);
+        // Not a target (category 0 is 未分类).
+        if id <= 0 {
+            return Ok(0);
+        }
+        let in_category = |v: &[CategoryTotal]| v.iter().find(|c| c.category_id == id).map_or(0, |c| c.seconds);
+        Ok(match r.kind {
+            ReminderKind::App => db.app_day_seconds(id, day)?,
+            ReminderKind::Site => db.site_day_seconds(id, day)?,
+            ReminderKind::Category => {
+                if self.apps.is_none() {
+                    self.apps = Some(db.category_totals(day, day)?);
+                }
+                in_category(self.apps.as_deref().unwrap_or_default())
+            }
+            ReminderKind::SiteCategory => {
+                if self.sites.is_none() {
+                    self.sites = Some(db.web_category_totals(day, day)?);
+                }
+                in_category(self.sites.as_deref().unwrap_or_default())
+            }
+        })
+    }
+}
+
+/// How a rule's target looks now, for the settings list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Fired {
-    /// 规则 id（`sedentary` / `typing` / …），「稍后再说」和单独样式都靠它。
-    pub id: String,
+pub struct ReminderInfo {
+    /// The rule's id.
+    pub id: i64,
+    pub name: String,
+    pub icon_file: String,
+    /// Category colour; "" for apps and sites.
+    pub color: String,
+    /// Seconds used today.
+    pub seconds: i64,
+    /// Already fired today.
+    pub fired: bool,
+    /// The app / site / category is gone: the rule never fires.
+    pub missing: bool,
+    /// The app is on the ignore list, so nothing is recorded for it: the rule never fires.
+    pub ignored: bool,
+}
+
+/// `(name, icon, colour)` of a rule's target, None when it no longer exists.
+fn target(db: &Db, r: &Reminder) -> Result<Option<(String, String, String)>> {
+    let id = r.target_id;
+    Ok(match r.kind {
+        ReminderKind::App => {
+            db.app_by_id(id)?.map(|a| (app_display(&a.name, &a.alias, a.shown_description()), a.icon_file.clone(), String::new()))
+        }
+        ReminderKind::Site => db.site_by_id(id)?.map(|s| (site_display(&s.title, &s.domain, &s.alias), s.icon_file, String::new())),
+        ReminderKind::Category => db.categories()?.into_iter().find(|c| c.id == id).map(|c| (c.name, c.icon_file, c.color)),
+        ReminderKind::SiteCategory => db.web_categories()?.into_iter().find(|c| c.id == id).map(|c| (c.name, c.icon_file, c.color)),
+    })
+}
+
+/// What a rule's target is called in the database. Ids change when the content is replaced, this does not.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TargetKey {
+    /// Process name.
+    App(String),
+    /// Domain.
+    Site(String),
+    /// Name without spaces around it.
+    Category(String),
+    SiteCategory(String),
+}
+
+/// The targets of `rules` before the content is replaced; None = the target no longer exists.
+pub fn target_keys(db: &Db, rules: &[Reminder]) -> Result<Vec<Option<TargetKey>>> {
+    let (cats, web) = (db.categories()?, db.web_categories()?);
+    rules
+        .iter()
+        .map(|r| {
+            let id = r.target_id;
+            Ok(match r.kind {
+                ReminderKind::App => db.app_by_id(id)?.map(|a| TargetKey::App(a.name)),
+                ReminderKind::Site => db.site_by_id(id)?.map(|s| TargetKey::Site(s.domain)),
+                ReminderKind::Category => cats.iter().find(|c| c.id == id).map(|c| TargetKey::Category(c.name.trim().into())),
+                ReminderKind::SiteCategory => web.iter().find(|c| c.id == id).map(|c| TargetKey::SiteCategory(c.name.trim().into())),
+            })
+        })
+        .collect()
+}
+
+/// Of several rules for one app the one that stays: the first that is switched on, else the first.
+fn pick<'a>(rules: impl Iterator<Item = &'a Reminder> + Clone) -> Option<i64> {
+    rules.clone().find(|r| r.enabled).or_else(|| rules.clone().next()).map(|r| r.id)
+}
+
+fn is_for(r: &Reminder, app: i64) -> bool {
+    r.kind == ReminderKind::App && r.target_id == app
+}
+
+/// `rules` after the app `source` was merged into `target`, which keeps one of them, its own first.
+pub fn app_merged(rules: Vec<Reminder>, source: i64, target: i64) -> Vec<Reminder> {
+    let of = |app: i64| rules.iter().filter(move |r| is_for(r, app));
+    if of(source).next().is_none() {
+        return rules;
+    }
+    let stays = pick(of(target).chain(of(source)));
+    let mut out: Vec<Reminder> = rules.iter().filter(|r| !(is_for(r, source) || is_for(r, target)) || Some(r.id) == stays).cloned().collect();
+    out.iter_mut().filter(|r| is_for(r, source)).for_each(|r| r.target_id = target);
+    out
+}
+
+/// Point `rules` at the same targets ([`target_keys`]) in the new content. Returns them without the ones whose target
+/// is not there, and how many those were. Of two whose apps are one now, one stays.
+pub fn remap(db: &Db, rules: Vec<Reminder>, keys: &[Option<TargetKey>]) -> Result<(Vec<Reminder>, usize)> {
+    let (cats, web) = (db.categories()?, db.web_categories()?);
+    let n = rules.len();
+    let mut out = Vec::new();
+    for (mut r, key) in rules.into_iter().zip(keys) {
+        let id = match key {
+            Some(TargetKey::App(name)) => db.app_by_name(name)?.map(|a| a.id),
+            Some(TargetKey::Site(domain)) => db.site_id_by_domain(domain)?,
+            Some(TargetKey::Category(name)) => cats.iter().find(|c| c.name.trim() == name).map(|c| c.id),
+            Some(TargetKey::SiteCategory(name)) => web.iter().find(|c| c.name.trim() == name).map(|c| c.id),
+            None => None,
+        };
+        if let Some(id) = id {
+            r.target_id = id;
+            out.push(r);
+        }
+    }
+    let lost = n - out.len();
+    let kept: BTreeSet<i64> =
+        out.iter().filter_map(|r| if r.kind == ReminderKind::App { pick(out.iter().filter(|o| is_for(o, r.target_id))) } else { Some(r.id) }).collect();
+    out.retain(|r| kept.contains(&r.id));
+    Ok((out, lost))
+}
+
+/// A rule that fired, ready to show.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
     pub title: String,
     pub body: String,
-    /// `info` = 普通，`warn` = 值得立刻停下来（久坐太久、夜深了）。
-    pub level: &'static str,
-    pub at: NaiveDateTime,
-    /// 合成好的最终样式（规则覆盖或全局默认）。
-    pub style: Style,
 }
 
-/// 提醒状态机。放在 `Shared::reminders` 里：跟踪线程每秒 tick，外壳命令读日志、写「稍后再说」。
-#[derive(Debug, Default)]
-pub struct Engine {
-    /// 连续使用起点（离开 / 锁屏 / 暂停后清零重算）。
-    active_since: Option<NaiveDateTime>,
-    last_app: Option<String>,
-    app_since: Option<NaiveDateTime>,
-    /// 最近的应用切换时刻（滑动窗口，用来算"频繁切换"）。
-    switches: VecDeque<NaiveDateTime>,
-    typing_since: Option<NaiveDateTime>,
-    /// 上次看到的按键时刻（tick 毫秒），用来区分"真又按了键"和"一直停在那"。
-    typing_last_key: u64,
-    asleep_since: Option<NaiveDateTime>,
-    last_fired: HashMap<String, NaiveDateTime>,
-    snooze: HashMap<String, NaiveDateTime>,
-    last_any: Option<NaiveDateTime>,
-    late_day: Option<NaiveDate>,
-    /// 已经提醒过什么（设置页显示，重启即清）。
-    log: Vec<Fired>,
-    day: Option<NaiveDate>,
-}
-
-/// 时长怎么说人话（45 分钟以内说分钟，更久说"1 小时 30 分"）。
-pub fn span_cn(secs: i64) -> String {
-    let m = (secs / 60).max(0);
-    if m < 60 {
-        format!("{m} 分钟")
-    } else {
-        let (h, r) = (m / 60, m % 60);
-        if r == 0 {
-            format!("{h} 小时")
-        } else {
-            format!("{h} 小时 {r} 分")
-        }
+fn notice(name: &str, r: &Reminder, seconds: i64) -> Notice {
+    Notice {
+        title: trf("rs.remind.title", &[("name", &name), ("dur", &dur_text(seconds / 60 * 60))]),
+        body: trn("rs.remind.body", r.limit_minutes(), &[]),
     }
 }
 
-fn ready(map: &HashMap<String, NaiveDateTime>, id: &str, now: NaiveDateTime, secs: i64) -> bool {
-    match map.get(id) {
-        Some(at) => (now - *at).num_seconds() >= secs,
-        None => true,
-    }
-}
-
-impl Engine {
-    /// 「稍后再说」：这条规则在 `mins` 分钟内不再开口。
-    pub fn snooze(&mut self, id: &str, now: NaiveDateTime, mins: i64) {
-        self.snooze.insert(id.into(), now + chrono::Duration::minutes(mins.max(1)));
+impl Shared {
+    fn reminders_path(&self) -> PathBuf {
+        self.data_dir.join("Data").join(STATE_FILE)
     }
 
-    /// 用户点了「知道了」：记下时刻，按规则自己的冷却时间重来。
-    pub fn ack(&mut self, id: &str, now: NaiveDateTime) {
-        self.last_fired.insert(id.into(), now);
-        self.snooze.remove(id);
+    /// Fire the reminders whose target reached its limit today. Called after every write of usage time.
+    pub fn check_reminders(&self) {
+        self.check_reminders_on(Local::now().date_naive());
     }
 
-    /// 全部规则一起静音 `mins` 分钟（托盘「安静一会儿」）。正在屏幕上的那条由外壳负责关掉。
-    pub fn hush_all(&mut self, now: NaiveDateTime, mins: i64) {
-        let until = now + chrono::Duration::minutes(mins.max(1));
-        for id in RULE_IDS {
-            self.snooze.insert((*id).to_string(), until);
+    fn check_reminders_on(&self, today: NaiveDate) {
+        let rules = self.config.read().reminders.clone();
+        if !rules.iter().any(|r| r.enabled) {
+            return;
         }
-    }
-
-    /// 推进一次，返回这一刻该显示的提醒。
-    pub fn tick(&mut self, cfg: &Reminders, now: NaiveDateTime, sig: &Signals) -> Vec<Fired> {
-        let mut out = Vec::new();
-        if !cfg.is_enabled {
-            self.reset(now.date());
-            return out;
-        }
-        if self.day != Some(now.date()) {
-            self.reset(now.date());
-        }
-
-        // 锁屏 / 暂停 / 人不在：期间一律安静（弹了也没人看），区别只在于连续计时要不要清零重算，
-        // 那由 `Quiet` 的三个开关决定（见 config.rs）。
-        let away_like = sig.away || sig.present == Some(false) || sig.idle_ms >= IDLE_RESTING_MS;
-        if sig.paused || sig.locked || away_like {
-            let restart = (away_like && cfg.quiet.when_away)
-                || (sig.locked && cfg.quiet.when_locked)
-                || (sig.paused && cfg.quiet.when_paused);
-            if restart {
-                self.active_since = None;
-                self.typing_since = None;
-                self.app_since = None;
-                self.last_app = None;
-                self.switches.clear();
-                // 离开的起点取「最后一次操作」，多段连续离开也只记最早的那个。
-                let since = sig.last_input(now);
-                self.asleep_since = Some(match self.asleep_since {
-                    Some(prev) if prev < since => prev,
-                    _ => since,
+        let mut notices = Vec::new();
+        {
+            // Held for the whole check: the tracker and the extension threads both get here.
+            let mut slot = self.reminders_fired.lock();
+            let fired = slot.get_or_insert_with(|| Fired::load(&self.reminders_path()));
+            let mut totals = Totals::new(&self.db, today);
+            let mut stuck = false;
+            let hits = due(&rules, fired, today, |r| {
+                // Each question can wait ten seconds for a locked database.
+                if stuck {
+                    return None;
+                }
+                let read = totals.of(r).inspect_err(|e| {
+                    stuck = hits_all(e);
+                    log::warn!("reminder {}: today's total: {e:#}", r.id);
                 });
+                read.ok()
+            });
+            if hits.is_empty() {
+                return;
             }
-            return out;
-        }
-
-        // 回来了：先播报离开多久，其它规则从零再计。
-        if let Some(since) = self.asleep_since.take() {
-            let gone = (now - since).num_seconds();
-            let r = &cfg.rules.back;
-            if r.is_enabled && gone >= BACK_MIN_SECS.max(r.minutes.max(1) as i64 * 60) {
-                if let Some(f) = self.fire(
-                    cfg,
-                    "back",
-                    r,
-                    now,
-                    "回来了",
-                    &format!("你离开了 {}。先喝口水、转转肩膀再开始。", span_cn(gone)),
-                    "info",
-                ) {
-                    out.push(f);
-                }
+            for (r, seconds) in hits {
+                log::info!("reminder fired: rule {} ({:?})", r.id, r.kind);
+                let name = target(&self.db, r).ok().flatten().map_or_else(|| r.name.clone(), |t| t.0);
+                notices.push(notice(&name, r, seconds));
+            }
+            if let Err(e) = fired.save(&self.reminders_path()) {
+                log::warn!("reminders: saving today's state failed: {e:#}");
             }
         }
-
-        let since = *self.active_since.get_or_insert(now);
-        let active = (now - since).num_seconds().max(0);
-
-        for (id, r) in [
-            ("sedentary", &cfg.rules.sedentary),
-            ("stand", &cfg.rules.stand),
-            ("eyes", &cfg.rules.eyes),
-            ("water", &cfg.rules.water),
-        ] {
-            if !r.is_enabled || active < r.minutes.max(1) as i64 * 60 {
-                continue;
-            }
-            let (title, body, level) = match id {
-                "sedentary" => (
-                    "该起身了",
-                    format!("已经连续坐了 {}，站起来走两步、转转脖子。", span_cn(active)),
-                    if active >= 2 * r.minutes.max(1) as i64 * 60 { "warn" } else { "info" },
-                ),
-                "stand" => ("走动一下", format!("坐了 {} 了，去倒杯水或望望窗外。", span_cn(active)), "info"),
-                "eyes" => ("让眼睛歇歇", format!("盯屏幕 {} 了：看 6 米外的地方 20 秒，再眨眨眼。", span_cn(active)), "info"),
-                _ => ("喝口水", "到点补点水，顺便把手从键盘上拿开一会儿。".to_string(), "info"),
-            };
-            if let Some(f) = self.fire(cfg, id, r, now, title, &body, level) {
-                out.push(f);
+        if let Some(f) = self.on_reminder.lock().as_ref() {
+            for n in notices {
+                f(n);
             }
         }
-
-        // 连续打字：只在钩子真的在跑时判断。
-        let typing = &cfg.rules.typing;
-        if typing.is_enabled && sig.hook_on && sig.last_key_ms > 0 {
-            let quiet = sig.tick_ms.saturating_sub(sig.last_key_ms) / 1000;
-            if quiet <= typing.gap_secs().max(0) as u64 {
-                if sig.last_key_ms != self.typing_last_key {
-                    self.typing_last_key = sig.last_key_ms;
-                    let since = *self.typing_since.get_or_insert(sig.last_input(now));
-                    let typed = (now - since).num_seconds().max(0);
-                    if typed >= typing.minutes.max(1) as i64 * 60 {
-                        if let Some(f) = self.fire(
-                            cfg,
-                            "typing",
-                            typing,
-                            now,
-                            "手该歇歇了",
-                            &format!("连续敲了 {} 键盘：甩甩手、拉伸一下手腕，别硬撑。", span_cn(typed)),
-                            "info",
-                        ) {
-                            out.push(f);
-                        }
-                    }
-                }
-            } else {
-                self.typing_since = None;
-            }
-        }
-
-        // 同一应用待太久 / 来回乱切。
-        let drift = &cfg.rules.appdrift;
-        if drift.is_enabled {
-            if let Some(app) = sig.app.as_deref() {
-                if self.last_app.as_deref() != Some(app) {
-                    if self.app_since.is_some() {
-                        self.switches.push_back(now);
-                    }
-                    self.last_app = Some(app.to_string());
-                    self.app_since = Some(now);
-                }
-                while self.switches.front().is_some_and(|at| (now - *at).num_seconds() > FLURRY_WINDOW_SECS) {
-                    self.switches.pop_front();
-                }
-                let on_app = (now - self.app_since.unwrap_or(now)).num_seconds().max(0);
-                if on_app >= drift.minutes.max(1) as i64 * 60 {
-                    if let Some(f) = self.fire(
-                        cfg,
-                        "appdrift",
-                        drift,
-                        now,
-                        "还停在同一个应用",
-                        &format!("{app} 已经连续开了 {}，看看是不是该换个环节了。", span_cn(on_app)),
-                        "info",
-                    ) {
-                        out.push(f);
-                    }
-                } else if self.switches.len() >= FLURRY_SWITCHES {
-                    let n = self.switches.len();
-                    if let Some(f) = self.fire(
-                        cfg,
-                        "appdrift",
-                        drift,
-                        now,
-                        "有点静不下来",
-                        &format!("15 分钟里来回切了 {n} 次应用，要不要收掉无关窗口，只做一件事？"),
-                        "info",
-                    ) {
-                        out.push(f);
-                    }
-                }
-            }
-        }
-
-        // 夜深了（一天最多一次）。
-        let late = &cfg.rules.late;
-        let mins = now.hour() as i64 * 60 + now.minute() as i64;
-        if late.is_enabled && self.late_day != Some(now.date()) && mins >= late.minutes.max(0) as i64 {
-            if let Some(f) = self.fire(
-                cfg,
-                "late",
-                late,
-                now,
-                "不早了",
-                &format!("已经 {:02}:{:02}，还在用电脑。该给明天留点睡眠了。", now.hour(), now.minute()),
-                "warn",
-            ) {
-                self.late_day = Some(now.date());
-                out.push(f);
-            }
-        }
-
-        out
     }
 
-    /// 统一处理勿扰、延后、冷却与间隔；不该说话时返回 `None`。
-    fn fire(&mut self, cfg: &Reminders, id: &str, r: &Rule, now: NaiveDateTime, title: &str, body: &str, level: &'static str) -> Option<Fired> {
-        if !r.is_enabled {
-            return None;
-        }
-        if let Some(until) = self.snooze.get(id).copied() {
-            if until > now {
-                return None;
-            }
-            self.snooze.remove(id);
-        }
-        if cfg.in_dnd(now.hour() as i32 * 60 + now.minute() as i32) {
-            return None;
-        }
-        if !ready(&self.last_fired, id, now, r.cooldown_secs()) {
-            return None;
-        }
-        if self.last_any.is_some_and(|at| (now - at).num_seconds() < GAP_SECS) {
-            return None;
-        }
-        let f = Fired { id: id.to_string(), title: title.to_string(), body: body.to_string(), level, at: now, style: cfg.style_for(id) };
-        // 当场记账：否则同一个 tick 里后面的规则也能挤进来，两条提醒会共用一秒。
-        self.last_any = Some(now);
-        self.last_fired.insert(id.into(), now);
-        self.log.push(f.clone());
-        if self.log.len() > LOG_KEEP {
-            self.log.remove(0);
-        }
-        Some(f)
-    }
-
-    /// 已经提醒过的（设置页倒序显示）。
-    pub fn today(&self) -> Vec<Fired> {
-        self.log.iter().rev().cloned().collect()
-    }
-
-    /// 当前连续使用秒数（设置页"你已经坐了多久"）。
-    pub fn active_secs(&self, now: NaiveDateTime) -> i64 {
-        self.active_since.map(|s| (now - s).num_seconds().max(0)).unwrap_or(0)
-    }
-
-    fn reset(&mut self, day: NaiveDate) {
-        self.day = Some(day);
-        self.active_since = None;
-        self.typing_since = None;
-        self.typing_last_key = 0;
-        self.app_since = None;
-        self.last_app = None;
-        self.switches.clear();
-        self.asleep_since = None;
-        self.last_fired.clear();
-        self.snooze.clear();
-        self.last_any = None;
-        self.late_day = None;
-        self.log.clear();
+    /// Name, icon and today's state of each rule's target.
+    pub fn reminder_infos(&self, rules: &[Reminder]) -> Result<Vec<ReminderInfo>> {
+        let today = Local::now().date_naive();
+        let fired = self.reminders_fired.lock().get_or_insert_with(|| Fired::load(&self.reminders_path())).clone();
+        let mut totals = Totals::new(&self.db, today);
+        rules
+            .iter()
+            .map(|r| {
+                let found = target(&self.db, r)?;
+                let missing = found.is_none();
+                let (name, icon_file, color) = found.unwrap_or_else(|| (r.name.clone(), String::new(), String::new()));
+                let ignored = r.kind == ReminderKind::App
+                    && self.db.app_by_id(r.target_id)?.is_some_and(|a| self.filter.read().is_app_ignored(&a.name, &a.file));
+                let fired = fired.contains(r.id, today);
+                Ok(ReminderInfo { id: r.id, name, icon_file, color, seconds: totals.of(r)?, fired, missing, ignored })
+            })
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use chrono::NaiveDateTime;
+    use parking_lot::Mutex;
+
     use super::*;
-    use crate::config::{Quiet, Rules};
-    use chrono::NaiveDate;
+    use crate::config::Config;
+    use crate::models::{Category, WebCategory};
 
-    fn at(h: u32, m: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 1, 5).unwrap().and_hms_opt(h, m, 0).unwrap()
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 1, d).unwrap()
     }
 
-    /// 只有 `on` 列出的规则开着（阈值统一 5 分钟、冷却 1 分钟），其余全关。
-    fn cfg_with(on: &[&str]) -> Reminders {
-        let mut rules = Rules::default();
-        for id in Rules::IDS {
-            if let Some(r) = rules.get_mut(id) {
-                *r = Rule { is_enabled: false, minutes: 5, gap_minutes: 2, every_minutes: 1, style: None };
-            }
+    fn at(d: u32, h: u32) -> NaiveDateTime {
+        day(d).and_hms_opt(h, 0, 0).unwrap()
+    }
+
+    fn rule(id: i64, kind: ReminderKind, target_id: i64, minutes: u32) -> Reminder {
+        Reminder { id, kind, target_id, name: format!("old name {id}"), minutes, enabled: true }
+    }
+
+    fn ids(v: Vec<(&Reminder, i64)>) -> Vec<i64> {
+        v.into_iter().map(|(r, _)| r.id).collect()
+    }
+
+    #[test]
+    fn fires_at_the_limit_once_a_day() {
+        let rules = [rule(1, ReminderKind::App, 1, 60)];
+        let mut fired = Fired::default();
+        assert!(due(&rules, &mut fired, day(5), |_| Some(3599)).is_empty(), "one second short");
+        assert!(due(&rules, &mut fired, day(5), |_| None).is_empty(), "unknown total");
+        assert_eq!(due(&rules, &mut fired, day(5), |_| Some(3600)), [(&rules[0], 3600)]);
+        let asked = due(&rules, &mut fired, day(5), |_| panic!("no query for a rule that already fired"));
+        assert!(asked.is_empty());
+        assert!(fired.contains(1, day(5)) && !fired.contains(1, day(6)));
+        // the next day starts over
+        assert!(due(&rules, &mut fired, day(6), |_| Some(10)).is_empty());
+        assert_eq!(ids(due(&rules, &mut fired, day(6), |_| Some(4000))), [1]);
+    }
+
+    #[test]
+    fn disabled_rules_wait_until_switched_on() {
+        let mut rules = [rule(1, ReminderKind::App, 1, 1), rule(2, ReminderKind::App, 1, 1)];
+        rules[0].enabled = false;
+        let mut fired = Fired::default();
+        assert_eq!(ids(due(&rules, &mut fired, day(5), |r| if r.enabled { Some(60) } else { panic!("disabled") })), [2]);
+        rules[0].enabled = true;
+        assert_eq!(ids(due(&rules, &mut fired, day(5), |_| Some(60))), [1]);
+    }
+
+    #[test]
+    fn state_file_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("Data").join(STATE_FILE);
+        assert_eq!(Fired::load(&p), Fired::default());
+        let mut f = Fired::default();
+        due(&[rule(7, ReminderKind::App, 1, 1)], &mut f, day(5), |_| Some(60));
+        f.save(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"Date":"2026-01-05","Ids":[7]}"#);
+        assert_eq!(Fired::load(&p), f);
+        std::fs::write(&p, "{bad").unwrap();
+        assert_eq!(Fired::load(&p), Fired::default());
+    }
+
+    #[test]
+    fn texts() {
+        let n = notice("Bilibili", &rule(1, ReminderKind::Site, 1, 60), 3659);
+        assert_eq!(n.title, "Bilibili 今天已经用了 1小时");
+        assert_eq!(n.body, "你设的提醒是每天 60 分钟");
+        assert_eq!(notice("a", &rule(1, ReminderKind::App, 1, 5), 330).title, "a 今天已经用了 5分钟");
+        let en = |minutes| crate::i18n::with_lang("en", || notice("Chrome", &rule(1, ReminderKind::App, 1, minutes), 3725));
+        assert_eq!(en(60), Notice { title: "Chrome: 1h 2m today".into(), body: "Your reminder: 60 minutes a day".into() });
+        assert_eq!(en(1).body, "Your reminder: 1 minute a day");
+    }
+
+    /// Replacing the content gives everything new ids: rules follow the name, those without a target are dropped.
+    #[test]
+    fn rules_follow_their_target_into_other_content() {
+        let cat = |n: &str| Category { name: n.into(), ..Default::default() };
+        let old = Db::open_in_memory().unwrap();
+        for a in ["x", "y", "code"] {
+            old.ensure_app(a, "", "", "").unwrap();
         }
-        for id in on {
-            if let Some(r) = rules.get_mut(id) {
-                r.is_enabled = true;
-                r.minutes = 5;
-                r.gap_minutes = 2;
-                r.every_minutes = 1;
-            }
+        old.create_category(&cat("工作")).unwrap();
+        old.create_category(&cat(" 学习 ")).unwrap();
+        old.record_web_duration("https://a.com/x", "", 5, at(5, 10)).unwrap();
+        let rules = vec![
+            rule(1, ReminderKind::App, 3, 60),
+            rule(2, ReminderKind::Category, 1, 60),
+            rule(3, ReminderKind::Category, 2, 60),
+            rule(4, ReminderKind::Site, 1, 60),
+            rule(5, ReminderKind::App, 77, 60),
+            rule(6, ReminderKind::SiteCategory, 1, 60),
+        ];
+        let keys = target_keys(&old, &rules).unwrap();
+        assert_eq!(keys[0], Some(TargetKey::App("code".into())));
+        assert_eq!((&keys[4], &keys[5]), (&None, &None));
+
+        let new = Db::open_in_memory().unwrap();
+        for a in ["a", "b", "c", "d", "e", "f", "code"] {
+            new.ensure_app(a, "", "", "").unwrap();
         }
-        Reminders { rules, ..Reminders::default() }
+        new.create_category(&cat("学习")).unwrap();
+        new.record_web_duration("https://b.com/", "", 5, at(5, 10)).unwrap();
+        new.record_web_duration("https://a.com/y", "", 5, at(5, 10)).unwrap();
+        let (kept, lost) = remap(&new, rules, &keys).unwrap();
+        assert_eq!(kept.iter().map(|r| (r.id, r.target_id)).collect::<Vec<_>>(), [(1, 7), (3, 1), (4, 2)]);
+        assert_eq!(lost, 3);
     }
 
-    /// 从 `from` 起每秒 tick 一次，返回触发顺序。
-    fn run(e: &mut Engine, cfg: &Reminders, from: NaiveDateTime, secs: i64, mut sig: Signals) -> Vec<String> {
-        let mut ids = Vec::new();
-        // 调用方 last_key_ms != 0 表示「手一直在敲」：每 tick 都刷新成当前时刻。
-        let typing_live = sig.last_key_ms != 0;
-        for i in 0..secs {
-            // 从 1 起：0 在 Signals 里的意思是「没有按键」。
-            sig.tick_ms = (i as u64) * 1000 + 1;
-            if typing_live {
-                sig.last_key_ms = sig.tick_ms;
-            }
-            ids.extend(e.tick(cfg, from + chrono::Duration::seconds(i), &sig).into_iter().map(|f| f.id));
+    #[test]
+    fn one_reminder_stays_for_a_merged_app() {
+        let app = |id: i64, target: i64, enabled: bool| Reminder { enabled, ..rule(id, ReminderKind::App, target, 60) };
+        let get = |v: Vec<Reminder>| app_merged(v, 1, 2).iter().map(|r| (r.id, r.target_id)).collect::<Vec<_>>();
+        assert_eq!(get(vec![app(1, 1, true), app(2, 3, true)]), [(1, 2), (2, 3)]);
+        assert_eq!(get(vec![app(1, 1, true), app(2, 2, true)]), [(2, 2)], "that of the target");
+        assert_eq!(get(vec![app(1, 1, true), app(2, 2, false)]), [(1, 2)], "the one that is switched on");
+        assert_eq!(get(vec![app(1, 1, false), app(2, 2, false)]), [(2, 2)]);
+        // nothing for the source: two of the target are not touched, nor is a category with the same id
+        assert_eq!(get(vec![app(1, 2, true), app(2, 2, true)]), [(1, 2), (2, 2)]);
+        assert_eq!(get(vec![rule(1, ReminderKind::Category, 1, 60), app(2, 1, true)]), [(1, 1), (2, 2)]);
+
+        // an import that made two apps one
+        let old = Db::open_in_memory().unwrap();
+        for a in ["tg", "Telegram", "code"] {
+            old.ensure_app(a, "", "", "").unwrap();
         }
-        ids
+        let rules = vec![app(1, 1, false), app(2, 2, true), app(3, 3, true)];
+        let keys = target_keys(&old, &rules).unwrap();
+        old.merge_apps(1, 2).unwrap();
+        let (kept, lost) = remap(&old, rules, &keys).unwrap();
+        assert_eq!((kept.iter().map(|r| (r.id, r.target_id)).collect::<Vec<_>>(), lost), (vec![(2, 2), (3, 3)], 0));
     }
 
-    fn active() -> Signals {
-        Signals { app: Some("Code".into()), idle_ms: 0, hook_on: false, ..Signals::default() }
+    struct Fixture {
+        shared: Arc<Shared>,
+        seen: Arc<Mutex<Vec<Notice>>>,
+        dir: tempfile::TempDir,
     }
 
-    #[test]
-    fn disabled_master_switch_says_nothing() {
-        let mut e = Engine::default();
-        let off = Reminders { is_enabled: false, ..cfg_with(&["sedentary"]) };
-        assert!(run(&mut e, &off, at(9, 0), 900, active()).is_empty());
-        assert_eq!(e.active_secs(at(9, 15)), 0);
-    }
-
-    #[test]
-    fn sedentary_waits_for_the_threshold_then_paces_itself() {
-        let mut e = Engine::default();
-        let c = cfg_with(&["sedentary"]);
-        assert!(run(&mut e, &c, at(9, 0), 300, active()).is_empty(), "不到 5 分钟不说");
-        let ids = run(&mut e, &c, at(9, 5), 600, active());
-        assert!(ids.iter().all(|i| i == "sedentary"), "{ids:?}");
-        assert_eq!(ids.len(), 10, "到点之后按 1 分钟冷却一次说一次：{ids:?}");
-        assert_eq!(e.active_secs(at(9, 15)), 900);
-    }
-
-    #[test]
-    fn typing_needs_the_hook_and_stops_when_hands_leave() {
-        let mut e = Engine::default();
-        let c = cfg_with(&["typing"]);
-        let mut sig = active();
-        sig.hook_on = true;
-        sig.last_key_ms = 1;
-        assert_eq!(run(&mut e, &c, at(9, 0), 400, sig.clone()), vec!["typing".to_string(), "typing".to_string()]);
-        // 手离开键盘（idle 还不至于算休息）：打字计时作废
-        let mut idle = active();
-        idle.hook_on = true;
-        let ids = run(&mut e, &c, at(9, 30), 300, idle);
-        assert!(ids.is_empty(), "没有按键就不该说有连续打字：{ids:?}");
-        // 钩子没挂上时同样不出声（宁可不提醒）
-        let mut nohook = active();
-        nohook.hook_on = false;
-        assert!(run(&mut e, &c, at(10, 0), 900, nohook).is_empty());
-    }
-
-    #[test]
-    fn appdrift_counts_the_same_app() {
-        let mut e = Engine::default();
-        let c = cfg_with(&["appdrift"]);
-        let ids = run(&mut e, &c, at(10, 0), 400, active());
-        assert_eq!(ids, vec!["appdrift".to_string(), "appdrift".to_string()]);
-    }
-
-    #[test]
-    fn away_breaks_the_streak_and_back_reports_the_gap() {
-        let mut e = Engine::default();
-        let c = cfg_with(&["sedentary", "back"]);
-        let mut sig = active();
-        sig.away = true;
-        sig.idle_ms = 200_000;
-        assert!(run(&mut e, &c, at(11, 0), 300, sig.clone()).is_empty(), "离座期间闭嘴");
-        // 回来：第一句是离开多久；久坐计时从回来这一刻重新开始（240 秒不够再判久坐）
-        assert_eq!(run(&mut e, &c, at(11, 5), 240, active()), vec!["back".to_string()]);
-        assert_eq!(e.active_secs(at(11, 9)), 240);
-    }
-
-    #[test]
-    fn camera_absence_quiets_everything() {
-        let mut e = Engine::default();
-        let c = cfg_with(&["sedentary"]);
-        let mut sig = active();
-        sig.present = Some(false);
-        assert!(run(&mut e, &c, at(12, 0), 900, sig).is_empty());
-    }
-
-    #[test]
-    fn locked_and_paused_say_nothing() {
-        let mut e = Engine::default();
-        let c = cfg_with(&["sedentary", "back"]);
-        let mut l = active();
-        l.locked = true;
-        l.idle_ms = 10_000;
-        assert!(run(&mut e, &c, at(13, 0), 900, l).is_empty());
-        let mut p = active();
-        p.paused = true;
-        assert!(run(&mut e, &c, at(14, 0), 900, p).is_empty());
-    }
-
-    #[test]
-    fn dnd_and_snooze_are_respected() {
-        let mut e = Engine::default();
-        let c = Reminders { quiet: Quiet { dnd: vec!["13:00-14:00".into()], ..Quiet::default() }, ..cfg_with(&["sedentary"]) };
-        assert!(run(&mut e, &c, at(13, 0), 600, active()).is_empty(), "勿扰时段里不出声");
-        assert_eq!(run(&mut e, &c, at(14, 1), 30, active()), vec!["sedentary".to_string()]);
-
-        let mut e2 = Engine::default();
-        let c2 = cfg_with(&["sedentary"]);
-        assert!(!run(&mut e2, &c2, at(9, 0), 400, active()).is_empty());
-        e2.snooze("sedentary", at(9, 7), 10);
-        assert!(run(&mut e2, &c2, at(9, 7), 120, active()).is_empty(), "「稍后再说」之内不出声");
-        assert!(e2.today().iter().all(|f| f.id == "sedentary"));
-        e2.ack("sedentary", at(9, 9));
-        assert!(run(&mut e2, &c2, at(9, 9), 30, active()).is_empty());
-    }
-
-    #[test]
-    fn two_rules_never_share_the_same_second() {
-        let mut e = Engine::default();
-        let c = cfg_with(&["sedentary", "stand", "eyes"]);
-        let ids = run(&mut e, &c, at(9, 0), 900, active());
-        assert!(ids.len() >= 3, "三条规则都该有机会说话：{ids:?}");
-        let times: Vec<NaiveDateTime> = e.today().iter().map(|f| f.at).collect();
-        for w in times.windows(2) {
-            assert!((w[0] - w[1]).num_seconds().abs() >= GAP_SECS, "两条提醒之间至少隔 {} 秒", GAP_SECS);
+    /// Day 5: `game` 50 min and `chat` 20 min in one category; two pages of one site 40 + 40 min in one clock hour.
+    fn fixture(rules: Vec<Reminder>) -> Fixture {
+        let db = Db::open_in_memory().unwrap();
+        for (name, desc, min) in [("game", "My Game", 50), ("chat", " ", 20)] {
+            db.ensure_app(name, desc, "", "").unwrap();
+            db.record_app_duration(name, min * 60, at(5, 10)).unwrap();
         }
+        let cat = db.create_category(&Category { name: "娱乐".into(), ..Default::default() }).unwrap();
+        db.set_app_category(&[1, 2], cat).unwrap();
+        for p in ["a", "b"] {
+            db.record_web_duration(&format!("https://video.example.com/{p}"), "secret title", 40 * 60, at(5, 10)).unwrap();
+        }
+        let wcat = db.create_web_category(&WebCategory { name: "视频".into(), ..Default::default() }).unwrap();
+        db.set_site_category(&[1], wcat).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(Arc::new(db), dir.path().to_path_buf(), Config { reminders: rules, ..Default::default() });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        *shared.on_reminder.lock() = Some(Box::new(move |n| s2.lock().push(n)));
+        Fixture { shared, seen, dir }
     }
 
     #[test]
-    fn late_night_once_a_day() {
-        let mut e = Engine::default();
-        let mut c = cfg_with(&["late"]);
-        c.rules.late.minutes = 1410;
-        assert!(run(&mut e, &c, at(23, 31), 60, active()).contains(&"late".to_string()));
-        assert!(!run(&mut e, &c, at(23, 40), 60, active()).contains(&"late".to_string()), "一天只说一次");
+    fn totals_match_the_pages() {
+        let f = fixture(vec![]);
+        let sec = |kind, id| Totals::new(&f.shared.db, day(5)).of(&rule(1, kind, id, 1)).unwrap();
+        assert_eq!(sec(ReminderKind::App, 1), 3000);
+        assert_eq!(sec(ReminderKind::Category, 1), 4200);
+        assert_eq!(sec(ReminderKind::Site, 1), 3600, "a clock hour counts at most one hour");
+        assert_eq!(sec(ReminderKind::SiteCategory, 1), 3600);
+        // the main domain counts its sub-domains, a sub-domain only itself
+        f.shared.db.record_web_duration("https://example.com/", "", 300, at(5, 12)).unwrap();
+        assert_eq!((sec(ReminderKind::Site, 2), sec(ReminderKind::Site, 1)), (3900, 3600));
+        // two sub-domains of a main domain that was never opened: each one alone
+        f.shared.db.record_web_duration("https://jira.corp.com/", "", 1200, at(5, 13)).unwrap();
+        f.shared.db.record_web_duration("https://wiki.corp.com/", "", 1100, at(5, 14)).unwrap();
+        assert_eq!((sec(ReminderKind::Site, 3), sec(ReminderKind::Site, 4)), (1200, 1100));
+        f.shared.db.record_web_duration("https://www.corp.com/", "", 60, at(5, 15)).unwrap();
+        assert_eq!((sec(ReminderKind::Site, 5), sec(ReminderKind::Site, 3)), (2360, 1200));
+        for kind in [ReminderKind::App, ReminderKind::Site, ReminderKind::Category, ReminderKind::SiteCategory] {
+            assert_eq!((sec(kind, 0), sec(kind, 99)), (0, 0), "{kind:?}");
+        }
+        // an ignored app is left out while 统计里不算已忽略的应用 is on
+        let mut c = Config::default();
+        c.behavior.ignore_process_list = vec!["game".into()];
+        f.shared.set_config(c.clone());
+        assert_eq!((sec(ReminderKind::App, 1), sec(ReminderKind::Category, 1)), (0, 1200));
+        c.general.hide_ignored_in_stats = false;
+        f.shared.set_config(c);
+        assert_eq!((sec(ReminderKind::App, 1), sec(ReminderKind::Category, 1)), (3000, 4200));
+        // broken 1.x day rows: at most 24 h
+        f.shared.db.conn().execute("UPDATE DailyLogModels SET Time = 999999 WHERE AppModelID = 1", []).unwrap();
+        assert_eq!(sec(ReminderKind::App, 1), 86_400);
+    }
+
+    /// A website counted in an app category brings its time along; the browser's category has that much less.
+    #[test]
+    fn category_rules_count_websites() {
+        let f = fixture(vec![]);
+        let db = &f.shared.db;
+        db.ensure_app("chrome", "", "", "").unwrap();
+        db.record_app_duration("chrome", 3000, at(5, 12)).unwrap();
+        db.record_web_duration("https://video.example.com/a", "", 1200, at(5, 12)).unwrap();
+        let web = db.create_category(&Category { name: "上网".into(), ..Default::default() }).unwrap();
+        db.set_app_category(&[3], web).unwrap();
+        let sec = |id| Totals::new(db, day(5)).of(&rule(1, ReminderKind::Category, id, 1)).unwrap();
+        assert_eq!((sec(1), sec(web)), (4200, 3000));
+        db.set_app_category_members(&[], &[1], 1).unwrap();
+        assert_eq!((sec(1), sec(web)), (5400, 1800));
     }
 
     #[test]
-    fn style_comes_from_the_rule_override() {
-        let mut e = Engine::default();
-        let mut c = cfg_with(&["sedentary"]);
-        c.style = Style { anchor: "bottom-right".into(), ..Style::default() };
-        c.rules.sedentary.style = Some(Style { form: "sheet".into(), hard: true, ..Style::default() });
-        run(&mut e, &c, at(9, 0), 400, active());
-        let f = e.today().first().unwrap().clone();
-        assert_eq!(f.style.form, "sheet");
-        assert!(f.style.hard);
-        assert_eq!(f.style.anchor, "center", "遮罩铺满整屏，锚点归到中间");
+    fn check_fires_once_and_survives_a_restart() {
+        let rules = vec![
+            rule(1, ReminderKind::App, 1, 50),
+            rule(2, ReminderKind::App, 2, 50),
+            rule(3, ReminderKind::Category, 1, 70),
+            rule(4, ReminderKind::Site, 1, 60),
+        ];
+        let f = fixture(rules.clone());
+        let logs = crate::diag::testlog::capture(|| {
+            f.shared.check_reminders_on(day(5));
+            f.shared.check_reminders_on(day(5));
+        });
+        let titles: Vec<String> = f.seen.lock().iter().map(|n| n.title.clone()).collect();
+        assert_eq!(titles.len(), 3, "{titles:?}");
+        assert_eq!(titles[0], "My Game 今天已经用了 50分钟");
+        assert_eq!(titles[1], "娱乐 今天已经用了 1小时 10分");
+        assert!(titles[2].ends_with(" 今天已经用了 1小时"), "{titles:?}");
+        // the log names rules, never targets
+        assert_eq!(logs, ["INFO reminder fired: rule 1 (App)", "INFO reminder fired: rule 3 (Category)", "INFO reminder fired: rule 4 (Site)"]);
+
+        // a restart on the same day: only what has not fired yet
+        let again = Shared::new(f.shared.db.clone(), f.dir.path().to_path_buf(), Config { reminders: rules, ..Default::default() });
+        let s2 = f.seen.clone();
+        *again.on_reminder.lock() = Some(Box::new(move |n| s2.lock().push(n)));
+        f.seen.lock().clear();
+        again.check_reminders_on(day(5));
+        assert!(f.seen.lock().is_empty());
+        again.db.record_app_duration("chat", 30 * 60, at(5, 12)).unwrap();
+        again.check_reminders_on(day(5));
+        assert_eq!(f.seen.lock().iter().map(|n| n.title.as_str()).collect::<Vec<_>>(), ["chat 今天已经用了 50分钟"]);
+        again.check_reminders_on(day(6));
+        assert_eq!(f.seen.lock().len(), 1, "nothing used the next day");
+    }
+
+    /// Another program has the database: one question tells, the others would each wait ten seconds as well.
+    #[test]
+    fn a_locked_database_is_asked_for_one_rule_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.db");
+        let rules = (1..6).map(|id| rule(id, ReminderKind::App, 1, 1)).collect();
+        let shared = Shared::new(Arc::new(Db::open(&path).unwrap()), dir.path().to_path_buf(), Config { reminders: rules, ..Default::default() });
+        shared.db.conn().busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let logs = crate::diag::testlog::capture(|| shared.check_reminders_on(day(5)));
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].starts_with("WARN reminder 1: today's total: "), "{logs:?}");
     }
 
     #[test]
-    fn span_cn_reads_naturally() {
-        assert_eq!(span_cn(59), "0 分钟");
-        assert_eq!(span_cn(45 * 60), "45 分钟");
-        assert_eq!(span_cn(90 * 60), "1 小时 30 分");
-        assert_eq!(span_cn(2 * 3600), "2 小时");
+    fn infos_describe_the_targets() {
+        let f = fixture(vec![]);
+        let v = f.shared.reminder_infos(&[rule(1, ReminderKind::App, 2, 5), rule(2, ReminderKind::SiteCategory, 1, 5), rule(3, ReminderKind::Category, 9, 5)]).unwrap();
+        assert_eq!(v.iter().map(|i| (i.id, i.name.as_str(), i.missing)).collect::<Vec<_>>(), [(1, "chat", false), (2, "视频", false), (3, "old name 3", true)]);
+        assert!(v.iter().all(|i| !i.fired && i.seconds == 0 && !i.ignored), "nothing recorded today");
+        // an ignored app is not recorded, so its rule cannot fire; a category rule still can
+        let mut c = Config::default();
+        c.behavior.ignore_process_list = vec!["CHAT".into()];
+        f.shared.set_config(c);
+        let v = f.shared.reminder_infos(&[rule(1, ReminderKind::App, 2, 5), rule(2, ReminderKind::App, 1, 5), rule(3, ReminderKind::Category, 1, 5)]).unwrap();
+        assert_eq!(v.iter().map(|i| i.ignored).collect::<Vec<_>>(), [true, false, false]);
     }
 }

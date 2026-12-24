@@ -3,6 +3,7 @@
 // dark-mode icon treatment). Pointer events report positions inside the drawing; the card turns them into a tooltip.
 import AppIcon from "../AppIcon.vue";
 import { hideTip } from "../../lib/charts";
+import { corner } from "../../lib/corners";
 import type { IconAt, Sh } from "./geo";
 
 defineProps<{ w: number; h: number; shapes: Sh[]; icons?: IconAt[]; pointer?: boolean }>();
@@ -36,7 +37,7 @@ const st = (s: Sh) => ({
   <div class="plot" :style="{ width: w + 'px', height: h + 'px' }" @mousemove="onMove" @mouseleave="onLeave" @click="onTap">
     <svg :width="w" :height="h" :class="{ ptr: pointer }">
       <template v-for="(s, i) in shapes" :key="i">
-        <rect v-if="s.t === 'r'" :x="s.x" :y="s.y" :width="Math.max(0, s.w)" :height="Math.max(0, s.h)" :rx="s.rx" :class="s.cls" :style="st(s)" />
+        <rect v-if="s.t === 'r'" :x="s.x" :y="s.y" :width="Math.max(0, s.w)" :height="Math.max(0, s.h)" :rx="corner(s.rx ?? 0)" :class="s.cls" :style="st(s)" />
         <line v-else-if="s.t === 'l'" :x1="s.x1" :y1="s.y1" :x2="s.x2" :y2="s.y2" :class="s.cls" :style="st(s)" :stroke-linecap="s.cap" />
         <circle v-else-if="s.t === 'c'" :cx="s.cx" :cy="s.cy" :r="s.r" :class="s.cls" :style="st(s)" />
         <path v-else-if="s.t === 'p'" :d="s.d" :class="s.cls" :style="st(s)" :stroke-linecap="s.cap" :stroke-linejoin="s.join" />

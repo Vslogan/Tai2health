@@ -3,6 +3,7 @@
 // count, delete) with its process list underneath, then a quiet「新建关联」row. Each group carries a palette colour
 // square (var(--chart-N), re-themed live) and a flat member bar (11-shadcn-bento horizontal bar, 4px radius).
 // Mutates the bound array in place (deep-watched by Settings).
+import { t, tn } from "../../i18n";
 import type { Link } from "../../lib/api";
 import { confirm } from "../../lib/ui";
 import { IconButton, Input } from "../ui";
@@ -17,15 +18,15 @@ const links = defineModel<Link[]>({ required: true });
 
 function nextName(): string {
   let n = 1;
-  while (links.value.some((l) => l.Name === `新的关联${n}`)) n++;
-  return `新的关联${n}`;
+  while (links.value.some((l) => l.Name === t("set.links.newName", { n }))) n++;
+  return t("set.links.newName", { n });
 }
 function add() {
   links.value.push({ Name: nextName(), ProcessList: [] });
 }
 async function remove(i: number) {
   const l = links.value[i];
-  if (await confirm("删除关联", `确定删除「${l.Name}」吗？`, { ok: "删除", danger: true })) links.value.splice(i, 1);
+  if (await confirm(t("set.links.delete"), t("set.links.deleteAsk", { name: l.Name }), { ok: t("common.delete"), danger: true })) links.value.splice(i, 1);
 }
 function dupName(i: number): boolean {
   const n = links.value[i].Name.trim();
@@ -33,9 +34,9 @@ function dupName(i: number): boolean {
 }
 function state(l: Link): { text: string; cls: string } {
   const n = l.ProcessList.length;
-  if (n >= 2) return { text: `${n} 个应用 · 生效中`, cls: "ok" };
-  if (n === 1) return { text: "1 个应用 · 至少需要 2 个", cls: "warn" };
-  return { text: "空 · 至少需要 2 个", cls: "warn" };
+  if (n >= 2) return { text: tn("set.links.active", n), cls: "ok" };
+  if (n === 1) return { text: t("set.links.one"), cls: "warn" };
+  return { text: t("set.links.zero"), cls: "warn" };
 }
 </script>
 
@@ -44,26 +45,26 @@ function state(l: Link): { text: string; cls: string } {
     v-for="(l, i) in links"
     :key="i"
     icon="link"
-    :keywords="`关联 ${l.Name} ${l.ProcessList.join(' ')}`"
+    :keywords="`${t('set.links.kw')} ${l.Name} ${l.ProcessList.join(' ')}`"
     stack
   >
     <template #label>
       <i class="gsq" :style="{ background: chartVar(i) }" />
-      <Input v-model="l.Name" size="sm" class="name" :maxlength="20" :invalid="dupName(i)" placeholder="关联名称" />
-      <span v-if="dupName(i)" class="err">{{ l.Name.trim() ? "名称重复" : "名称不能为空" }}</span>
+      <Input v-model="l.Name" size="sm" class="name" :maxlength="20" :invalid="dupName(i)" :placeholder="t('set.links.name')" />
+      <span v-if="dupName(i)" class="err">{{ l.Name.trim() ? t("set.links.nameTaken") : t("set.links.nameEmpty") }}</span>
     </template>
     <template #control>
-      <span class="mt" :title="`${l.ProcessList.length} 个应用`">
+      <span class="mt" :title="tn('common.nApps', l.ProcessList.length)">
         <i :style="{ width: (l.ProcessList.length / maxMembers()) * 100 + '%', background: l.ProcessList.length >= 2 ? chartVar(i) : 'var(--warning)' }" />
       </span>
       <span class="st tnum" :class="state(l).cls">{{ state(l).text }}</span>
-      <IconButton icon="trash" title="删除关联" size="sm" danger @click="remove(i)" />
+      <IconButton icon="trash" :title="t('set.links.delete')" size="sm" danger @click="remove(i)" />
     </template>
-    <StringList v-model="l.ProcessList" placeholder="进程名，如 Code" :regex="false" empty-text="添加至少两个进程名才会生效" :max-height="88" />
+    <StringList v-model="l.ProcessList" :placeholder="t('set.links.placeholder')" :regex="false" :empty-text="t('set.links.empty')" :max-height="88" />
   </SettingRow>
-  <SettingRow v-if="!links.length" icon="link" label="还没有关联" description="例如把 Code 与 WindowsTerminal 放在一组，写代码时同时统计终端" />
-  <SettingRow keywords="新建关联 添加" clickable class="add" @click="add">
-    <template #label><span class="add-l"><Icon name="plus" :size="14" />新建关联</span></template>
+  <SettingRow v-if="!links.length" icon="link" :label="t('set.links.none')" :description="t('set.links.none.d')" />
+  <SettingRow :keywords="t('set.links.kwAdd')" clickable class="add" @click="add">
+    <template #label><span class="add-l"><Icon name="plus" :size="14" />{{ t("set.links.add") }}</span></template>
   </SettingRow>
 </template>
 

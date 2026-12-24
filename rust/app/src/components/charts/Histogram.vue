@@ -2,10 +2,11 @@
 // Visit-duration histogram (09 §3 shadcn bar chart): single-colour 4px-rounded bars (`color`, default primary), left
 // dashed-grid axis, the mode bucket labelled in muted text, shadcn tooltip card on hover/selection, others dimmed.
 import { computed } from "vue";
+import { t as tx, tn } from "../../i18n";
 import Chart from "../Chart.vue";
 import type { DurationBucket } from "../../lib/insights";
 import {
-  appleBar, appleValueAxis, bucketLabelZh, compactNum, durAxis, durShort, pct, resolveColor, tokens, type CalloutFn,
+  appleBar, appleValueAxis, bucketText, compactNum, durAxis, durShort, pct, resolveColor, tokens, type CalloutFn,
 } from "../../lib/charts";
 import { dur } from "../../lib/time";
 
@@ -19,7 +20,7 @@ const props = withDefaults(
     /** Bar colour (default var(--primary); var(--web) for web data). */
     color?: string;
   }>(),
-  { metric: "count", height: 170, emptyText: "没有访问记录", selected: null },
+  { metric: "count", height: 170, selected: null },
 );
 const emit = defineEmits<{ pick: [index: number] }>();
 
@@ -40,7 +41,7 @@ const option = computed(() => {
   const fmt = isCount ? compactNum : durShort;
   return {
     grid: { left: 2, right: 4, top: 16, bottom: 2 },
-    xAxis: { type: "category", data: bs.map(bucketLabelZh), axisLabel: { interval: bs.length > 8 ? "auto" : 0 } },
+    xAxis: { type: "category", data: bs.map(bucketText), axisLabel: { interval: bs.length > 8 ? "auto" : 0 } },
     yAxis: appleValueAxis(isCount ? { type: "value", minInterval: 1, splitNumber: 3, axisLabel: { formatter: compactNum } } : durAxis(max)),
     series: [
       {
@@ -66,14 +67,15 @@ const callout = computed<CalloutFn>(() => {
   return (i) => {
     const b = bs[i];
     if (!b) return null;
+    const label = (p: number) => tx("chart.binShare", { bin: bucketText(b), p });
     return props.metric === "count"
-      ? { value: `${compactNum(b.count)} 次`, color: col.value, label: `${bucketLabelZh(b)} · 占 ${pct(b.count, totalCount)}%` }
-      : { value: dur(b.seconds, true), color: col.value, label: `${bucketLabelZh(b)} · 占 ${pct(b.seconds, totalSec)}%` };
+      ? { value: tn("common.nTimes", b.count, { n: compactNum(b.count) }), color: col.value, label: label(pct(b.count, totalCount)) }
+      : { value: dur(b.seconds, true), color: col.value, label: label(pct(b.seconds, totalSec)) };
   };
 });
 
 </script>
 
 <template>
-  <Chart :option="option" :height="height" :empty="empty" :empty-text="emptyText" :callout="callout" :selected="selected" axis-click @axisclick="(i: number) => emit('pick', i)" />
+  <Chart :option="option" :height="height" :empty="empty" :empty-text="emptyText ?? tx('chart.noVisits')" :callout="callout" :selected="selected" axis-click @axisclick="(i: number) => emit('pick', i)" />
 </template>

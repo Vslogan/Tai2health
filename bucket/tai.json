@@ -1,0 +1,45 @@
+{
+    "version": "2.6.0",
+    "description": "Tracks how long you use apps and websites on Windows. All data stays on your PC.",
+    "homepage": "https://github.com/woijfwefw/Tai",
+    "license": "MIT",
+    "suggest": {
+        "Microsoft Edge WebView2 Runtime": "extras/webview2"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/woijfwefw/Tai/releases/download/v2.6.0/Tai_2.6.0_x64_portable.zip",
+            "hash": "39115976fb36db3ec354d3cc60011828a158a822c10b931b4b31ba6eb5fd0fa3"
+        }
+    },
+    "extract_dir": "Tai",
+    "bin": [
+        [
+            "tai-app.exe",
+            "Tai"
+        ]
+    ],
+    "shortcuts": [
+        [
+            "tai-app.exe",
+            "Tai"
+        ]
+    ],
+    "persist": [
+        "Data",
+        "AppIcons",
+        "WebFavicons",
+        "Log"
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/woijfwefw/Tai/releases/download/v$version/Tai_$version_x64_portable.zip"
+            }
+        },
+        "hash": {
+            "url": "$url.sha256"
+        }
+    }
+}

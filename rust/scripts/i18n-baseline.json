@@ -1,0 +1,14 @@
+{
+  "app/src-tauri/src/health.rs": 12,
+  "app/src-tauri/src/lib.rs": 1,
+  "app/src-tauri/src/presence.rs": 9,
+  "app/src/components/settings/AlarmDialog.vue": 60,
+  "app/src/components/settings/HealthDialog.vue": 121,
+  "app/src/components/settings/PresenceDialog.vue": 93,
+  "app/src/pages/Settings.vue": 47,
+  "app/src/reminder.ts": 7,
+  "crates/tai-core/src/alarms.rs": 22,
+  "crates/tai-core/src/health.rs": 21,
+  "crates/tai-core/src/presence.rs": 4,
+  "crates/tai-core/src/win.rs": 31
+}

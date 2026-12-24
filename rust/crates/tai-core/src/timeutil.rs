@@ -2,6 +2,8 @@
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 
+use crate::i18n::trf;
+
 pub fn hour_floor(t: NaiveDateTime) -> NaiveDateTime {
     t.date().and_hms_opt(t.hour(), 0, 0).expect("valid hour")
 }
@@ -66,9 +68,35 @@ pub fn year_range(year: i32) -> (NaiveDate, NaiveDate) {
     )
 }
 
+/// A duration in the UI's words, same rules and texts as `dur()` in app/src/lib/time.ts: `1小时 23分`, `45分钟`,
+/// `5分 10秒`, `8秒` / `1h 23m`, `45 min`, `5m 10s`, `8s`.
+pub fn dur_text(seconds: i64) -> String {
+    let sec = seconds.max(0);
+    let (h, m, s) = (sec / 3600, sec % 3600 / 60, sec % 60);
+    match (h, m) {
+        (0, 0) => trf("dur.s", &[("s", &s)]),
+        (0, 1..=9) if s > 0 => trf("dur.ms", &[("m", &m), ("s", &s)]),
+        (0, _) => trf("dur.m", &[("m", &m)]),
+        (_, 0) => trf("dur.h", &[("h", &h)]),
+        _ => trf("dur.hm", &[("h", &h), ("m", &m)]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_read_like_the_ui() {
+        let cases = [(-5, "0秒"), (8, "8秒"), (60, "1分钟"), (310, "5分 10秒"), (2710, "45分钟"), (7200, "2小时"), (7259, "2小时"), (11520, "3小时 12分")];
+        for (sec, text) in cases {
+            assert_eq!(dur_text(sec), text);
+        }
+        let en = [(-5, "0s"), (8, "8s"), (60, "1 min"), (310, "5m 10s"), (2710, "45 min"), (7200, "2h"), (7259, "2h"), (11520, "3h 12m")];
+        for (sec, text) in en {
+            assert_eq!(crate::i18n::with_lang("en", || dur_text(sec)), text);
+        }
+    }
 
     fn dt(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()

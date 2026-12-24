@@ -7,13 +7,14 @@ const PER_WINDOW = 20;
 let windowStart = 0;
 let sent = 0;
 
-function describe(err: unknown): string {
+export function describe(err: unknown): string {
   if (err instanceof Error) {
     const head = `${err.name}: ${err.message}`;
     // V8 stacks already start with "Name: message"
     return err.stack ? (err.stack.startsWith(head) ? err.stack : `${head}\n${err.stack}`) : head;
   }
-  if (typeof err === "string") return err;
+  // An error code of the shell: its args can hold names, only the code goes to the log.
+  if (typeof err === "string") return /^\{"(?:args|code)":/.test(err) ? `code ${/"code":"(\w+)"/.exec(err)?.[1] ?? "?"}` : err;
   try {
     return JSON.stringify(err);
   } catch {

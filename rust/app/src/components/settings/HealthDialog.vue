@@ -2,30 +2,30 @@
 // 健康提醒的设置窗口（2.0.2）。
 //
 // 三个页签：规则（什么时候说）、样式（长什么样、待在哪）、安静（勿扰与今天的记录）。
-// 所有改动都写在 `cfg.Reminders` 上，跟着设置页的「保存设置」一起落盘 —— 这里只负责让你看懂自己在改什么。
+// 所有改动都写在 `cfg.Health` 上，跟着设置页的「保存设置」一起落盘 —— 这里只负责让你看懂自己在改什么。
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   api,
   isTauri,
-  type ReminderFired,
-  type ReminderRule,
-  type ReminderRules,
-  type ReminderStatus,
-  type ReminderStyle,
-  type Reminders,
+  type HealthFired,
+  type HealthRule,
+  type HealthRules,
+  type HealthStatus,
+  type HealthStyle,
+  type Health,
 } from "../../lib/api";
 import { toast } from "../../lib/store";
 import { Button, Dialog, IconButton, Input, Segmented, Switch } from "../ui";
 
-const props = defineProps<{ reminders: Reminders }>();
+const props = defineProps<{ health: Health }>();
 const open = defineModel<boolean>("open", { required: true });
 
-const r = computed(() => props.reminders);
+const r = computed(() => props.health);
 const tab = ref<"rules" | "style" | "quiet">("rules");
 
 // ---------------------------------------------------------------- 规则表
 interface Meta {
-  key: keyof ReminderRules;
+  key: keyof HealthRules;
   /** 引擎里用的 id（提醒记录、稍后再说都用它）。 */
   id: string;
   name: string;
@@ -52,17 +52,17 @@ const META: Meta[] = [
 
 const ONESHOT = new Set(["back", "late"]);
 
-function rule(m: Meta): ReminderRule {
+function rule(m: Meta): HealthRule {
   return r.value.Rules[m.key];
 }
 /** 规则没有单独样式时显示的全局值。 */
-function effective(m: Meta): ReminderStyle {
+function effective(m: Meta): HealthStyle {
   return rule(m).Style ?? r.value.Style;
 }
-function formText(s: ReminderStyle): string {
+function formText(s: HealthStyle): string {
   return { banner: "横幅", card: "卡片", sheet: "遮罩", os: "系统通知" }[s.Form] ?? s.Form;
 }
-function anchorText(s: ReminderStyle): string {
+function anchorText(s: HealthStyle): string {
   return ANCHOR_LABELS[s.Anchor] ?? s.Anchor;
 }
 
@@ -108,10 +108,10 @@ const SOUNDS: { value: string; label: string }[] = [
 
 /** 样式页正在编辑谁：`global` 或某条规则的 id。 */
 const target = ref<string>("global");
-const editing = computed<ReminderStyle>(() =>
+const editing = computed<HealthStyle>(() =>
   target.value === "global" ? r.value.Style : (ruleById(target.value)?.Style ?? r.value.Style),
 );
-function ruleById(id: string): ReminderRule | undefined {
+function ruleById(id: string): HealthRule | undefined {
   const m = META.find((x) => x.id === id);
   return m ? rule(m) : undefined;
 }
@@ -134,7 +134,7 @@ function resetStyle() {
   r.value.Style = defaultStyle();
   toast("已恢复默认样式");
 }
-function defaultStyle(): ReminderStyle {
+function defaultStyle(): HealthStyle {
   return {
     Form: "banner",
     Anchor: "top-right",
@@ -163,7 +163,7 @@ watch(isSheet, (v) => {
 async function preview() {
   if (!isTauri) return toast("请在桌面版里预览", "error");
   editing.value.Opacity = clampOpacity(editing.value.Opacity);
-  const ok = await api.reminderPreview({ ...editing.value }).catch(() => false);
+  const ok = await api.healthPreview({ ...editing.value }).catch(() => false);
   toast(ok ? "已按现在的样式弹出一条示例" : "没弹出来：提醒总开关是关的", ok ? "info" : "error");
 }
 const clampOpacity = (v: number) => Math.min(1, Math.max(0.35, Number(v) || 0.96));
@@ -174,14 +174,14 @@ function num(v: unknown, lo: number, hi: number): number {
 }
 
 // ---------------------------------------------------------------- 勿扰 / 记录
-const status = ref<ReminderStatus | null>(null);
-const log = ref<ReminderFired[]>([]);
+const status = ref<HealthStatus | null>(null);
+const log = ref<HealthFired[]>([]);
 let timer: number | undefined;
 
 async function refresh() {
   if (!isTauri) return;
   try {
-    const [s, l] = await Promise.all([api.reminderStatus(), api.reminderLog()]);
+    const [s, l] = await Promise.all([api.healthStatus(), api.healthLog()]);
     status.value = s;
     log.value = l;
   } catch {
@@ -206,7 +206,7 @@ function dndDrop(i: number) {
 }
 function dismissNow() {
   if (!isTauri) return;
-  api.reminderHide().catch(() => undefined);
+  api.healthHide().catch(() => undefined);
   toast("已收起当前提醒");
 }
 

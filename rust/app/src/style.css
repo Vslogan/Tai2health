@@ -169,6 +169,8 @@
   --chart-gap: var(--tile);              /* 1px separators between stacked segments = surface colour */
 
   /* ================================================================ radius */
+  --corner: 1;                           /* 设置 › 外观 › 圆角 (lib/corners.ts); vite.config.ts puts it into every px radius */
+  --corner-s: min(var(--corner), 1.5);   /* radii up to 3px and icons */
   --radius-sm: 4px;                      /* badges, menu items, checkbox, kbd */
   --radius-md: 6px;                      /* controls: button, input, select, tabs track, tooltip */
   --radius-lg: 8px;                      /* popover, menu, toast */
@@ -188,7 +190,8 @@
   --shadow-pill: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 0.5px rgba(0, 0, 0, 0.04);  /* active tab / segment pill */
 
   /* ================================================================ typography */
-  --font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-base: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font: var(--font-base);   /* 设置 › 外观 › 字体 overrides it (lib/store.ts applyFont) */
   --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", Consolas, monospace;
   /* 12 §3 density scale */
@@ -540,9 +543,9 @@ input:focus-visible, textarea:focus-visible { outline: none; }
 .ml-auto { margin-left: auto; }
 .hairline { border-top: 1px solid var(--border-soft); }
 
-/* route transition */
-.fade-enter-active, .fade-leave-active { transition: opacity var(--dur-2) var(--ease-out); }
-.fade-enter-from, .fade-leave-to { opacity: 0; }
+/* page change: the new page fades in, the old one goes at once (App.vue) */
+.page-in { animation: page-in var(--dur-2) var(--ease-out); }
+@keyframes page-in { from { opacity: 0; } }
 
 /* ================================================================ bento + shadcn card utilities (09 §1) */
 /* .bento = 12-col grid that fills its height; rows set per page via grid-template-rows (default 6 equal rows).
@@ -616,4 +619,23 @@ input:focus-visible, textarea:focus-visible { outline: none; }
 @keyframes tile-in { from { opacity: 0; } }
 @media (max-height: 640px) {
   .bento { height: auto !important; grid-auto-rows: minmax(120px, auto); }
+}
+
+/* 设置 › 外观 › 圆角 › 方圆. Continuous-curvature corners: squircle (superellipse(2)) instead of a circular arc
+   (superellipse(1)), whose curvature jumps where the corner meets the edge. Chromium 139+ / WebView2; older runtimes
+   skip the block. Circles and pills stay round: any new border-radius 50% / var(--radius-full) element belongs in this
+   list. !important: buttons with `all: unset` would drop it. */
+@supports (corner-shape: squircle) {
+  :where(html.squircle *) {
+    corner-shape: squircle !important;
+  }
+  :where(html.squircle) :where(
+    .dot, .sdot, .cs-mk.ring, .emo.none, .loc, .radio, .spin, .new,
+    .b-dot, .ni-dot, .sd, .cdot, .tg i, .ui-dot,
+    .ai.circle, .ai.circle .ai-fallback, .ui-skel.circle,
+    .ui-meter, .mtr-tr, .pb, .pb i,
+    .ui-switch .track, .ui-switch .thumb
+  ) {
+    corner-shape: round !important;
+  }
 }

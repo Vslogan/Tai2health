@@ -46,7 +46,7 @@ const props = withDefaults(
     height?: number | string;
     emptyText?: string;
   }>(),
-  { xLabel: "x", yLabel: "y", xLog: false, labelTop: 8, sizeRange: () => [6, 18], median: false, height: "100%", emptyText: "这段时间没有记录" },
+  { xLabel: "x", yLabel: "y", xLog: false, labelTop: 8, sizeRange: () => [6, 18], median: false, height: "100%" },
 );
 const emit = defineEmits<{ select: [id: string | number]; hover: [id: string | number | null] }>();
 

@@ -31,6 +31,7 @@
  *        menu({ id, event })   right-click
  */
 import { computed, onMounted, ref, watch } from "vue";
+import { t, tn } from "../../i18n";
 import { dur } from "../../lib/time";
 import AppIcon from "../AppIcon.vue";
 import { DIM, durShort, hideTip, iconRadius, normalizeColor, pct, showTip, tip, tipIconTitle, tipRow, tokens } from "../../lib/charts";
@@ -73,7 +74,6 @@ const props = withDefaults(
     gap: 4,
     selected: null,
     icons: undefined,
-    emptyText: "这段时间没有记录",
   },
 );
 const emit = defineEmits<{
@@ -107,7 +107,7 @@ const rows = computed(() => {
     out.push({
       key: "__other",
       id: -1,
-      name: `其他 ${rest.length} 项`,
+      name: tn("common.nOthers", rest.length),
       sub: undefined,
       value: rest.reduce((a, i) => a + i.value, 0),
       color: "var(--chart-other, var(--muted-foreground))",
@@ -140,7 +140,7 @@ function onMove(ev: MouseEvent, r: (typeof rows.value)[number]) {
     emit("hover", r.id);
   }
   const title = tipIconTitle(r.name, showIcons.value && !r.other ? r.icon : undefined, r.kind);
-  showTip(ev, tip(title, tipRow(r.color, "时长", dur(r.value)), tipRow(null, "占比", `${pct(r.value, denom.value)}%`, { muted: true })));
+  showTip(ev, tip(title, tipRow(r.color, t("common.duration"), dur(r.value)), tipRow(null, t("common.share"), `${pct(r.value, denom.value)}%`, { muted: true })));
 }
 function onLeave() {
   hov.value = null;
@@ -151,7 +151,7 @@ function onLeave() {
 
 <template>
   <div class="bl" :class="fill" :style="{ '--rh': rowHeight + 'px', '--dim': DIM }">
-    <div v-if="!rows.length" class="bl-empty">{{ emptyText }}</div>
+    <div v-if="!rows.length" class="bl-empty">{{ emptyText ?? t('common.noRecords') }}</div>
     <div v-else class="bl-rows" :class="{ hasAct: act != null }" :style="{ gap: gap + 'px' }" @mouseleave="onLeave">
       <button
         v-for="r in rows"

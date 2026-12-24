@@ -10,12 +10,13 @@ import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import AppIcon from "../AppIcon.vue";
 import ChartShell from "./ChartShell.vue";
+import { t as tx, tn } from "../../i18n";
 import { api, type CatalogKind } from "../../lib/api";
 import { chartWindow, CO_USE_MIN_SECS } from "../../lib/catalog";
 import { hideTip, showTip, tip, tipRow, tipTitle } from "../../lib/charts";
 import { itemColor, MONO } from "../../lib/iconColor";
 import type { Sel } from "../../lib/time";
-import { ITEM_WORD, metaOf, openItem, periodFacts, textW, useChartData, windowWord, type Item } from "./chartData";
+import { metaOf, openItem, periodFacts, textW, useChartData, windowIn, windowWord, type Item } from "./chartData";
 
 const props = withDefaults(
   defineProps<{
@@ -32,6 +33,7 @@ const pf = computed(() => periodFacts(props.sel));
 const winDays = computed(() => (props.kind === "site" ? 60 : 30));
 const win = computed(() => chartWindow(props.sel, winDays.value));
 const winWord = computed(() => windowWord(pf.value, winDays.value));
+const winIn = computed(() => windowIn(pf.value, winDays.value));
 const minM = computed(() => Math.round(CO_USE_MIN_SECS[props.kind] / 60));
 
 interface Node { item: Item; hours: number }
@@ -68,21 +70,21 @@ const weak = computed(() => {
 const nameOf = (i: number) => data.value?.nodes[i]?.item.short ?? "";
 
 const desc = computed(() => {
-  const base = `${winWord.value}同一小时都开着（各 ≥${minM.value}m）`;
+  const base = tx("apps.co.desc", { period: winIn.value, m: minM.value });
   if (weak.value || !data.value?.pairs.length) return base;
-  return `${base} · ${pf.value.long ? "线越粗越常一起" : `彩色 = ${pf.value.word}也一起开着`}`;
+  return `${base} · ${pf.value.long ? tx("apps.co.thick") : tx("apps.co.colored", { period: pf.value.within })}`;
 });
 
 const foot = computed(() => {
   const ps = data.value?.pairs ?? [];
   if (!ps.length) return "";
-  const [a0, b0] = [nameOf(ps[0].i), nameOf(ps[0].j)];
-  if (weak.value) return `最多：${a0} + ${b0}，${ps[0].n} 小时`;
-  if (pf.value.long) return `${a0} 和 ${b0} 一起开了 ${ps[0].n} 小时`;
+  const names = (p: Pair) => ({ a: nameOf(p.i), b: nameOf(p.j) });
+  if (weak.value) return tn("apps.co.most", ps[0].n, names(ps[0]));
+  if (pf.value.long) return tn("apps.co.together", ps[0].n, names(ps[0]));
   const pp = ps.reduce((m, p) => (p.nin > m.nin ? p : m), ps[0]);
   return pp.nin > 0
-    ? `${pf.value.word}最多：${nameOf(pp.i)} + ${nameOf(pp.j)}，${pp.nin} 小时`
-    : `${pf.value.word}还没有一起开着的；平时最多：${a0} + ${b0}`;
+    ? tn("apps.co.mostIn", pp.nin, { period: pf.value.within, ...names(pp) })
+    : tx("apps.co.notYet", { period: pf.value.within, ...names(ps[0]) });
 });
 
 const hoverNode = ref<number | null>(null);
@@ -135,20 +137,19 @@ function layout(pw: number, ph: number) {
 }
 
 function arcTip(ev: MouseEvent, p: Pair) {
-  const extra = pf.value.long ? null : `${pf.value.word} ${p.nin} 小时`;
   showTip(
     ev,
     tip(
       tipTitle(`${nameOf(p.i)} + ${nameOf(p.j)}`),
-      tipRow(null, `一起开了（${winWord.value}）`, `${p.n} 小时`, { strong: true }),
-      extra && tipRow(null, pf.value.word, `${p.nin} 小时`, { muted: true }),
+      tipRow(null, tx("apps.co.tip.together", { period: winWord.value }), tn("common.nHours", p.n), { strong: true }),
+      !pf.value.long && tipRow(null, pf.value.word, tn("common.nHours", p.nin), { muted: true }),
     ),
   );
 }
 function nodeTip(ev: MouseEvent, i: number) {
   const n = data.value!.nodes[i];
   hoverNode.value = i;
-  showTip(ev, tip(tipTitle(n.item.name), tipRow(null, `开着的小时（${winWord.value}）`, `${n.hours} 小时`, { strong: true })));
+  showTip(ev, tip(tipTitle(n.item.name), tipRow(null, tx("apps.co.tip.hours", { period: winWord.value }), tn("common.nHours", n.hours), { strong: true })));
 }
 function nodeLeave() {
   hoverNode.value = null;
@@ -165,10 +166,10 @@ const open = (it: Item) => openItem(router, it.kind, it.id, props.sel);
 </script>
 
 <template>
-  <ChartShell title="常一起用的" :desc="desc" :foot="foot" :busy="loading">
+  <ChartShell :title="tx('apps.co.title')" :desc="desc" :foot="foot" :busy="loading">
     <template #default="{ w, h }">
       <template v-if="data">
-        <div v-if="!data.pairs.length" class="empty">{{ winWord }}没有同时开着的{{ ITEM_WORD[kind] }}</div>
+        <div v-if="!data.pairs.length" class="empty">{{ tx(`apps.co.none.${kind}`, { period: winIn }) }}</div>
         <div v-else-if="weak" class="prs">
           <div v-for="p in listRows(h)" :key="p.i + '-' + p.j" class="pr">
             <button type="button" class="pn" @click="open(data.nodes[p.i].item)">
@@ -183,7 +184,7 @@ const open = (it: Item) => openItem(router, it.kind, it.id, props.sel);
             <span class="sp" />
             <b>{{ p.n }}h</b>
           </div>
-          <div class="prn">{{ ITEM_WORD[kind] }}之间很少同时开着，所以这里只列出来，不画弧线</div>
+          <div class="prn">{{ tx(`apps.co.rare.${kind}`) }}</div>
         </div>
         <template v-else>
           <template v-for="L in [layout(w, h)]" :key="'l'">

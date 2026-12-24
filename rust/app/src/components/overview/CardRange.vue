@@ -3,6 +3,8 @@
 // (same look as the 屏幕时间 seg); the last option 自定义 opens the RangePicker in a popover instead of switching at once
 // (cancel keeps the old value). While a custom range is active its option shows "11/20–12/14" and reopens the picker.
 import { computed, ref } from "vue";
+import { t } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
 import { parseYmd, rangeShort, ymd, type Period } from "../../lib/time";
 import { Popover } from "../ui";
 import RangePicker from "../RangePicker.vue";
@@ -26,8 +28,13 @@ const props = withDefaults(
 const emit = defineEmits<{ pick: [v: string]; custom: [r: { s: string; e: string }] }>();
 const open = ref(false);
 const ALLOWED: Period[] = ["custom"];
-const customLabel = computed(() => (props.value === "custom" && props.custom ? rangeShort({ start: parseYmd(props.custom.s), end: parseYmd(props.custom.e) }) : "自定义"));
-const foldedLabel = computed(() => (props.value === "custom" ? customLabel.value : props.options.find((o) => o.v === props.value)?.l ?? "自定义"));
+const customLabel = computed(() => (props.value === "custom" && props.custom ? rangeShort({ start: parseYmd(props.custom.s), end: parseYmd(props.custom.e) }) : t("period.unit.custom")));
+const foldedLabel = computed(() => (props.value === "custom" ? customLabel.value : props.options.find((o) => o.v === props.value)?.l ?? t("period.unit.custom")));
+const pickTitle = computed(() =>
+  props.value === "custom" && props.custom
+    ? `${t("period.isoRange", { a: dateText("date.iso", props.custom.s), b: dateText("date.iso", props.custom.e) })} · ${t("period.pickDates")}`
+    : t("period.pickAny"),
+);
 function apply(sel: { anchor: Date; end: Date | null }, close: () => void) {
   emit("custom", { s: ymd(sel.anchor), e: ymd(sel.end ?? sel.anchor) });
   close();
@@ -47,7 +54,7 @@ function apply(sel: { anchor: Date; end: Date | null }, close: () => void) {
           class="tnum"
           :aria-checked="value === 'custom' || folded"
           :class="{ on: value === 'custom' || folded }"
-          :title="value === 'custom' && custom ? `${custom.s} ~ ${custom.e} · 选择日期` : '选择任意日期范围'"
+          :title="pickTitle"
           @click="toggle"
         >{{ folded ? foldedLabel : customLabel }}</button>
       </div>

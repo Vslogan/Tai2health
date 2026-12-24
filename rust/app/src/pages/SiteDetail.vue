@@ -13,10 +13,11 @@
 // year and says so in the t card's footer (「已跳到最近看过的一天 · 回到今天」).
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import { t } from "../i18n";
 import { api, type IgnoreState, type SiteDetail, type WebSite } from "../lib/api";
 import { fail, state, webCategoryOf } from "../lib/store";
 import { parseYmd, rangeOf, selFromQuery, selToQuery, today, ymd, type Period, type Sel } from "../lib/time";
-import { detailArgs, md, periodShort, windowWord } from "../lib/detail";
+import { detailArgs, md, periodShort, periodWithin, windowWord } from "../lib/detail";
 import { normalizeColor } from "../lib/charts";
 import { useIconColor } from "../lib/iconColor";
 import { siteName } from "../lib/actions";
@@ -94,7 +95,7 @@ async function load(silent = false) {
       mayJump = false;
       const last = parseYmd(r.facts.last.slice(0, 10));
       if (rangeOf(sel.value.period, sel.value.anchor).start > last) {
-        jumpedFrom.value = periodShort(sel.value);
+        jumped.value = true;
         anchor.value = last; // reloads through the sel watcher
         return;
       }
@@ -117,8 +118,8 @@ async function all() {
 }
 all();
 watch(sel, () => {
-  if (jumpedFrom.value && !jumpedAnchor) jumpedAnchor = ymd(anchor.value);
-  else if (jumpedAnchor && ymd(anchor.value) !== jumpedAnchor) jumpedFrom.value = "";
+  if (jumped.value && !jumpedAnchor) jumpedAnchor = ymd(anchor.value);
+  else if (jumpedAnchor && ymd(anchor.value) !== jumpedAnchor) jumped.value = false;
   load();
 });
 watch(
@@ -137,25 +138,24 @@ watch(
 );
 
 // ------------------------------------------------------------------ the auto jump notice (t card footer)
-const jumpedFrom = ref("");
+const jumped = ref(false);
 let jumpedAnchor = "";
 const jump = computed(() => {
-  if (!jumpedFrom.value || !d.value) return null;
-  const unit = { day: "一天", week: "一周", month: "个月", year: "一年", custom: "一段" }[period.value];
-  const back = { day: "回到今天", week: "回到本周", month: "回到本月", year: "回到今年", custom: "回到今天" }[period.value];
+  if (!jumped.value || !d.value) return null;
   const webEnd = d.value.dataEnd.slice(0, 10);
-  const stop = webEnd && webEnd < ymd(today()) ? `网页记录停在 ${md(webEnd)} · ` : "";
-  return { text: `${stop}已跳到最近看过的${unit === "个月" ? "一个月" : unit}`, back };
+  const stop = webEnd && webEnd < ymd(today()) ? `${t("detail.webEnd", { date: md(webEnd) })} · ` : "";
+  return { text: stop + t(`detail.jumped.${period.value}.site`), back: t(`period.back.${period.value === "custom" ? "day" : period.value}`) };
 });
 function backToToday() {
-  jumpedFrom.value = "";
+  jumped.value = false;
   jumpedAnchor = "";
   anchor.value = today();
 }
 
 // ------------------------------------------------------------------ derived
-const name = computed(() => (site.value ? siteName(site.value) : site.value === null ? "未找到" : "…"));
+const name = computed(() => (site.value ? siteName(site.value) : site.value === null ? t("detail.notFound") : "…"));
 const ps = computed(() => periodShort(sel.value));
+const within = computed(() => periodWithin(sel.value));
 const catFallback = computed(() => {
   const cid = site.value?.categoryId ?? 0;
   const c = cid ? webCategoryOf(cid).color : "";
@@ -164,6 +164,8 @@ const catFallback = computed(() => {
 const color = useIconColor(computed(() => site.value?.iconFile ?? null), catFallback);
 const facts = computed(() => (d.value ? siteFactRows(d.value, narrow.value) : []));
 const domainLine = computed(() => (d.value?.grouped && d.value.members.length > 1 ? d.value.domain : site.value?.domain ?? ""));
+/** Every website the page counts. */
+const group = computed(() => [...new Set([id, ...(d.value?.grouped ? d.value.members.map((m) => m.id) : [])])]);
 const navQuery = computed(() => selToQuery(sel.value, "p", "week"));
 const coWin = computed(() => {
   const x = d.value;
@@ -202,8 +204,8 @@ function afterChange() {
   <div class="sdp" :style="{ '--sd-c': color }">
     <Teleport to="#tb-title" defer>
       <span class="tb-crumb">
-        <IconButton icon="left" size="sm" title="返回明细" @click="back" />
-        <button v-if="!narrow" type="button" class="crumb" @click="back">明细</button>
+        <IconButton icon="left" size="sm" :title="t('detail.back')" @click="back" />
+        <button v-if="!narrow" type="button" class="crumb" @click="back">{{ t("nav.apps") }}</button>
         <span v-if="!narrow" class="crumb-sep">/</span>
         <span class="tb-nm truncate" :title="name">{{ name }}</span>
         <span v-if="site && !narrow" class="tb-p">· {{ ps }}</span>
@@ -213,13 +215,13 @@ function afterChange() {
       <PeriodNav v-if="site !== null" v-model:period="period" v-model:anchor="anchor" v-model:end="end" :periods="PERIODS" size="sm" hotkeys />
     </Teleport>
 
-    <EmptyState v-if="site === null" class="nf" icon="globe" title="网站不存在或已被删除" description="它可能已被清空统计，或者链接已失效。">
-      <template #action><Button size="sm" icon="left" @click="router.push({ path: '/apps', query: { tab: 'sites' } })">返回明细</Button></template>
+    <EmptyState v-if="site === null" class="nf" icon="globe" :title="t('detail.missing.site')" :description="t('detail.missing.siteNote')">
+      <template #action><Button size="sm" icon="left" @click="router.push({ path: '/apps', query: { tab: 'sites' } })">{{ t("detail.back") }}</Button></template>
     </EmptyState>
 
     <div v-else-if="loadErr && !d" class="nf">
-      <EmptyState icon="alert" title="加载失败" size="sm">
-        <template #action><Button size="sm" icon="refresh" @click="all()">重试</Button></template>
+      <EmptyState icon="alert" :title="t('common.loadFailed')" size="sm">
+        <template #action><Button size="sm" icon="refresh" @click="all()">{{ t("common.retry") }}</Button></template>
       </EmptyState>
     </div>
 
@@ -231,6 +233,8 @@ function afterChange() {
           :ig="ig"
           :rows="facts"
           :domain="domainLine"
+          :group="group"
+          :sel="sel"
           :loading="!d"
           @changed="afterChange"
           @cleared="all()"
@@ -246,12 +250,13 @@ function afterChange() {
           :pages="d.pages"
           :pages-all="d.pagesAll"
           :sections="d.sections"
+          :sections-all="d.sectionsAll"
           :url-count="d.urlCount"
-          :ps="ps"
+          :ps="within"
           :sel="sel"
           :busy="busy"
         />
-        <UrlFlowCard class="a-w" :u="d.urlBins" :ps="ps" :color="color" :busy="busy" />
+        <UrlFlowCard class="a-w" :u="d.urlBins" :ps="within" :color="color" :busy="busy" />
         <YearLinesCard class="a-h" :day0="d.day0" :daily="d.daily" :stops="d.stops" :facts="d.facts" :sel="sel" :color="color" :busy="busy" />
       </template>
       <template v-else>
@@ -294,6 +299,13 @@ function afterChange() {
 .tb-p {
   color: var(--muted-foreground);
   white-space: nowrap;
+}
+@media (max-width: 1439px) {
+  html:not(:lang(zh)) .tb-p,
+  html:not(:lang(zh)) .crumb,
+  html:not(:lang(zh)) .crumb-sep {
+    display: none;
+  }
 }
 .nf {
   margin-top: 60px;

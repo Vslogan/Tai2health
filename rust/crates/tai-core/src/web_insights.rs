@@ -236,7 +236,8 @@ impl Db {
         // (the writer drops `seconds <= 0` and C# never wrote negatives), so a (page, hour) group has
         // > 0 seconds exactly when one of its rows does.
         let mut s = c.prepare(
-            "SELECT LogTime, SUM(COALESCE(Duration,0)), COUNT(DISTINCT CASE WHEN Duration > 0 THEN UrlId END)
+            // seconds capped per clock hour across all sites, like `web_totals` (#252)
+            "SELECT LogTime, MIN(SUM(COALESCE(Duration,0)), 3600), COUNT(DISTINCT CASE WHEN Duration > 0 THEN UrlId END)
              FROM WebBrowseLogModels WHERE LogTime>=?1 AND LogTime<=?2
              GROUP BY LogTime HAVING SUM(COALESCE(Duration,0)) > 0",
         )?;
@@ -334,8 +335,9 @@ impl Db {
     pub fn web_coverage(&self, start: NaiveDate, end: NaiveDate) -> Result<WebCoverage> {
         let c = self.conn();
         // Only the seconds are needed; `web_totals` also counts distinct sites/pages (2 temp b-trees).
+        // Capped per clock hour like `web_totals` (#252).
         let web_seconds: i64 = c.query_row(
-            "SELECT COALESCE(SUM(Duration),0) FROM WebBrowseLogModels WHERE LogTime>=?1 AND LogTime<=?2",
+            &format!("SELECT COALESCE(SUM(secs),0) FROM ({})", crate::web::WEB_HOURS_CAPPED),
             params![ds(start), de(end)],
             |r| r.get(0),
         )?;
@@ -375,7 +377,7 @@ impl Db {
         {
             let c = self.conn();
             let mut s = c.prepare(&format!(
-                "SELECT SiteId, LogTime, SUM(Duration) FROM WebBrowseLogModels
+                "SELECT SiteId, LogTime, MIN(SUM(COALESCE(Duration,0)), 3600) FROM WebBrowseLogModels
                  WHERE LogTime>=?1 AND LogTime<=?2 AND SiteId IN ({ids}) GROUP BY SiteId, LogTime"
             ))?;
             let mut rows = s.query(params![ds(start), de(end)])?;
@@ -460,7 +462,7 @@ impl Db {
         let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let c = self.conn();
         let mut s = c.prepare(&format!(
-            "SELECT SiteId, LogTime, SUM(COALESCE(Duration,0)) FROM WebBrowseLogModels
+            "SELECT SiteId, LogTime, MIN(SUM(COALESCE(Duration,0)), 3600) FROM WebBrowseLogModels
              WHERE LogTime>=?1 AND LogTime<=?2 AND SiteId IN ({ids}) GROUP BY SiteId, LogTime"
         ))?;
         let v = s
@@ -518,10 +520,7 @@ impl Db {
         let mut totals = vec![0i64; n];
         {
             let c = self.conn();
-            let mut s = c.prepare(
-                "SELECT LogTime, SUM(COALESCE(Duration,0)) FROM WebBrowseLogModels
-                 WHERE LogTime>=?1 AND LogTime<=?2 GROUP BY LogTime",
-            )?;
+            let mut s = c.prepare(crate::web::WEB_HOURS_CAPPED)?;
             let mut rows = s.query(params![ds(start), de(end)])?;
             while let Some(r) = rows.next()? {
                 let t = r.get::<_, Option<String>>(0)?.unwrap_or_default();
@@ -553,7 +552,7 @@ impl Db {
         let other: Vec<i64> = (0..n).map(|i| (totals[i] - series.iter().map(|s| s.values[i]).sum::<i64>()).max(0)).collect();
         let other_total: i64 = other.iter().sum();
         if other_total > 0 {
-            series.push(SiteStreamSeries { site: None, name: "其他".into(), total: other_total, values: other });
+            series.push(SiteStreamSeries { site: None, name: crate::i18n::tr("rs.other").into(), total: other_total, values: other });
         }
         Ok(SiteStream { hourly, labels, series, totals })
     }

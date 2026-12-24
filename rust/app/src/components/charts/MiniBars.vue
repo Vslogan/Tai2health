@@ -2,6 +2,7 @@
 // Tiny HTML bar distribution (09 §3 shadcn: one primary colour, 4px rounded tops, 2–6px gaps, hover dims the others
 // and shows a small card value label). `highlight` keeps the "you are here" bar in colour, others neutral.
 import { computed, ref } from "vue";
+import { t } from "../../i18n";
 import { DIM, durShort } from "../../lib/charts";
 
 const props = withDefaults(
@@ -16,7 +17,7 @@ const props = withDefaults(
     titles?: string[];
     emptyText?: string;
   }>(),
-  { height: 128, color: "var(--primary)", mutedColor: "var(--chart-other)", highlight: undefined, emptyText: "这段时间没有记录" },
+  { height: 128, color: "var(--primary)", mutedColor: "var(--chart-other)", highlight: undefined },
 );
 const emit = defineEmits<{ pick: [index: number] }>();
 
@@ -33,7 +34,7 @@ const barH = (v: number) => (v > 0 ? `max(2px, ${(v / max.value) * 100}%)` : "1p
 
 <template>
   <div class="mb" :class="{ pad: !empty, hasAct: hover != null }" :style="{ height: height + 'px', '--dim': DIM }">
-    <div v-if="empty" class="chart-empty">{{ emptyText }}</div>
+    <div v-if="empty" class="chart-empty">{{ emptyText ?? t('common.noRecords') }}</div>
     <template v-else>
       <div class="bars" :style="{ gap: gap + 'px' }" @mouseleave="hover = null">
         <div

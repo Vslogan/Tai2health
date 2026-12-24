@@ -25,6 +25,7 @@
  * Emits: select(id), hover(id | null)
  */
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { t } from "../../i18n";
 import { dur } from "../../lib/time";
 import { DIM, durShort, hideTip, normalizeColor, pct, showTip, tip, tipRow, tipTitle, tokens } from "../../lib/charts";
 
@@ -52,7 +53,7 @@ const props = withDefaults(
     selected?: number | string | null;
     emptyText?: string;
   }>(),
-  { relative: false, max: 4, thickness: 10, gap: 4, sweep: 360, legend: false, selected: null, emptyText: "没有记录" },
+  { relative: false, max: 4, thickness: 10, gap: 4, sweep: 360, legend: false, selected: null },
 );
 const emit = defineEmits<{ select: [id: number | string]; hover: [id: number | string | null] }>();
 
@@ -115,14 +116,14 @@ const hov = ref<number | string | null>(null);
 const act = computed(() => hov.value ?? props.selected);
 const first = computed(() => arcs.value[0]);
 const cValue = computed(() => props.centerValue ?? (empty.value ? "—" : first.value ? `${Math.round(first.value.frac * 100)}%` : "—"));
-const cLabel = computed(() => props.centerLabel ?? (empty.value ? props.emptyText : first.value?.name ?? ""));
+const cLabel = computed(() => props.centerLabel ?? (empty.value ? (props.emptyText ?? t("chart.none")) : first.value?.name ?? ""));
 
 function onMove(ev: MouseEvent, a: (typeof arcs.value)[number]) {
   if (hov.value !== a.id) {
     hov.value = a.id;
     emit("hover", a.id);
   }
-  showTip(ev, tip(tipTitle(a.name), tipRow(a.color, props.format ? "数值" : "时长", props.format ? props.format(a.value) : dur(a.value)), tipRow(null, "占比", `${pct(a.value, denom.value)}%`, { muted: true })));
+  showTip(ev, tip(tipTitle(a.name), tipRow(a.color, t(props.format ? "chart.value" : "common.duration"), props.format ? props.format(a.value) : dur(a.value)), tipRow(null, t("common.share"), `${pct(a.value, denom.value)}%`, { muted: true })));
 }
 function onLeave() {
   hov.value = null;

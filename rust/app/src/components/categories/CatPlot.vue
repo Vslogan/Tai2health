@@ -3,6 +3,7 @@
 // laid over it (app / site icons through AppIcon, category emoji / 未分类 through CatIcon) and invisible hit shapes
 // that carry the tooltip, the click and the context menu of what is under them.
 import { hideTip, showTip } from "../../lib/charts";
+import { corner } from "../../lib/corners";
 import AppIcon from "../AppIcon.vue";
 import type { Sh } from "../appdetail/geo";
 import CatIcon from "./CatIcon.vue";
@@ -56,7 +57,7 @@ function onMenu(ev: MouseEvent, hit: PlotHit) {
   <div class="cplot" :style="{ width: w + 'px', height: h + 'px' }">
     <svg :width="w" :height="h">
       <template v-for="(s, i) in shapes" :key="i">
-        <rect v-if="s.t === 'r'" :x="s.x" :y="s.y" :width="Math.max(0, s.w)" :height="Math.max(0, s.h)" :rx="s.rx" :class="s.cls" :style="st(s)" />
+        <rect v-if="s.t === 'r'" :x="s.x" :y="s.y" :width="Math.max(0, s.w)" :height="Math.max(0, s.h)" :rx="corner(s.rx ?? 0)" :class="s.cls" :style="st(s)" />
         <line v-else-if="s.t === 'l'" :x1="s.x1" :y1="s.y1" :x2="s.x2" :y2="s.y2" :class="s.cls" :style="st(s)" :stroke-linecap="s.cap" />
         <circle v-else-if="s.t === 'c'" :cx="s.cx" :cy="s.cy" :r="s.r" :class="s.cls" :style="st(s)" />
         <path v-else-if="s.t === 'p'" :d="s.d" :class="s.cls" :style="st(s)" :stroke-linecap="s.cap" :stroke-linejoin="s.join" fill-rule="evenodd" />

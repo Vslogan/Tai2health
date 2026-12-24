@@ -18,7 +18,7 @@ onBeforeUnmount(hideTip);
   <section class="dc" :class="{ compact }" :style="area ? { gridArea: area } : undefined">
     <header class="dc-h">
       <div class="dc-t">
-        <h3><slot name="title">{{ title }}</slot></h3>
+        <h3><slot name="title"><span>{{ title }}</span></slot></h3>
         <p v-if="desc" class="dc-d" :title="desc">{{ desc }}</p>
       </div>
       <div v-if="$slots.right" class="dc-r"><slot name="right" /></div>
@@ -74,6 +74,16 @@ h3 {
   align-items: center;
   gap: 7px;
   min-width: 0;
+  /* what has no room (the chip first) wraps below and is hidden */
+  flex-wrap: wrap;
+  max-height: 19px;
+  overflow: hidden;
+}
+h3 > span,
+:slotted(span:not(.hero, .chip)) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dc-d {
   margin: 2px 0 0;
@@ -125,6 +135,8 @@ h3 {
 .dc-f :deep(b) {
   color: var(--foreground);
   font-weight: 600;
+}
+html:lang(zh) .dc-f :deep(b) {
   margin: 0 3px;
 }
 </style>

@@ -4,9 +4,12 @@
 // 6 点 → 次日 6 点 axis. Hours with >= 5 min merge into one rounded bar (shade = how full those hours were, the
 // range written inside when it fits); shorter hours are small dots. Hover = the row's spans; click a day = that day.
 import { computed } from "vue";
+import { t, th, tn } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
 import type { DetailGantt, GanttRow } from "../../lib/api";
 import { hideTip, showTip, tip, tipRow, tipSub, tipTitle } from "../../lib/charts";
-import { dur, hourWord, md, isPeriodWindow, periodShort, weekday } from "../../lib/detail";
+import { corner } from "../../lib/corners";
+import { dur, hourWord, md, isPeriodWindow, periodWithin, rollingDays } from "../../lib/detail";
 import { state } from "../../lib/store";
 import { parseYmd, type Sel } from "../../lib/time";
 import DCard from "./DCard.vue";
@@ -15,60 +18,56 @@ import { lead, mix, tw } from "./draw";
 const props = defineProps<{ g: DetailGantt; sel: Sel; color: string; live: boolean; pend: string; busy?: boolean }>();
 const emit = defineEmits<{ day: [ymd: string] }>();
 
-const USE = 300;
+/** minutes an hour counts from */
+const MIN = 5;
+const USE = MIN * 60;
 const monthRows = computed(() => props.g.rows.some((r) => r.key.length === 7));
 const mode = computed<"day" | "week" | "month" | "year">(() => {
   if (monthRows.value) return "year";
   if (props.sel.period === "day") return "day";
   return props.g.rows.length <= 7 ? "week" : "month";
 });
-const PS = computed(() => periodShort(props.sel));
-
 const title = computed(() => {
+  const { period } = props.sel;
   switch (mode.value) {
     case "day":
-      return `${PS.value} 和平时看得多的几天几点在看`;
+      return t("detail.spans.title.day.site", { period: periodWithin(props.sel) });
     case "week":
-      return props.sel.period === "week" ? `${props.live ? "本周" : "这周"}每天几点在看` : "每天几点在看";
+      if (period !== "week") return t("detail.spans.title.days.site");
+      return t(props.live ? "detail.spans.title.thisWeek.site" : "detail.spans.title.thatWeek.site");
     case "month":
-      return props.sel.period === "month" ? `${PS.value}每天几点在看` : "每天几点在看";
+      return period === "month" ? t("detail.spans.title.month.site", { period: periodWithin(props.sel) }) : t("detail.spans.title.days.site");
     default:
-      return "每个月几点在看";
+      return t("detail.spans.title.months.site");
   }
 });
-const desc = computed(() =>
-  mode.value === "day" ? "满 5 分钟的小时并成一条，小点 = 不到 5 分钟 · 下面是前 30 天看得最多的 6 天" : "一小时满 5 分钟算在看，连着的并成一条 · 小点 = 不到 5 分钟",
-);
+const desc = computed(() => t(mode.value === "day" ? "detail.spans.desc.day.site" : "detail.spans.desc.site", { m: MIN }));
 
-const winWord = computed(() => {
-  const n = Math.round((parseYmd(props.g.to).getTime() - parseYmd(props.g.from).getTime()) / 86400000) + 1;
-  if (isPeriodWindow(props.sel, props.g.from, props.g.to)) return PS.value;
-  if (props.g.to === props.pend && (n === 30 || n === 90)) return `近 ${n} 天`;
-  return PS.value;
-});
 const foot = computed(() => {
   const g = props.g;
-  let s = "";
-  if (g.usualStart != null && g.usualEnd != null) {
-    s = `${lead(winWord.value)}多在 <b>${hourWord(g.usualStart)}</b>开始、<b>${hourWord(g.usualEnd)}</b>收工`;
+  const out: string[] = [];
+  const period = lead(periodWithin(props.sel));
+  const usual = g.usualStart != null && g.usualEnd != null ? { a: hourWord(g.usualStart), b: hourWord(g.usualEnd) } : null;
+  if (mode.value === "year") {
+    out.push(tn("detail.spans.months.site", g.rows.filter((r) => r.total > 0).length, { period }));
+    if (usual) out.push(th("detail.spans.usualYear.site", usual));
+  } else if (usual) {
+    const n = g.to === props.pend && !isPeriodWindow(props.sel, g.from, g.to) ? rollingDays(g.from, g.to) : 0;
+    out.push(th("detail.spans.usual.site", { ...usual, period: n ? tn("period.in.lastDays", n) : period }));
     if (mode.value === "day" && g.rows[0]) {
       const hrs = g.rows[0].hours;
       let idx = hrs.map((v, i) => (v >= USE ? i : -1)).filter((i) => i >= 0);
       if (!idx.length) idx = hrs.map((v, i) => (v > 0 ? i : -1)).filter((i) => i >= 0);
-      if (idx.length) s += ` · ${md(g.rows[0].key)} 是 ${hourWord(idx[0] + 6)}到 ${hourWord(idx[idx.length - 1] + 7)}`;
+      if (idx.length) out.push(t("detail.spans.theDay", { date: md(g.rows[0].key), a: hourWord(idx[0] + 6), b: hourWord(idx[idx.length - 1] + 7) }));
     }
   }
-  if (mode.value === "year") {
-    const used = g.rows.filter((r) => r.total > 0).length;
-    s = `${lead(PS.value)}有 ${used} 个月看过` + (s ? ` · ${s.replace(/^.*?多在/, "多在")}` : "");
-  }
-  return s;
+  return out.join(" · ");
 });
 
 const rowLabel = (r: GanttRow) => {
-  if (r.key.length === 7) return `${Number(r.key.slice(5, 7))} 月`;
+  if (r.key.length === 7) return dateText("date.mSp", r.key);
   if (mode.value === "month") return String(parseYmd(r.key).getDate());
-  return `${weekday(r.key)} ${md(r.key)}`;
+  return dateText("date.wdMd", r.key);
 };
 const isWeekend = (r: GanttRow) => r.key.length === 10 && [0, 6].includes(parseYmd(r.key).getDay());
 const isBig = (r: GanttRow, i: number) => (mode.value === "day" ? i === 0 : mode.value === "week" && props.live && r.key === props.pend);
@@ -77,7 +76,7 @@ function geo(pw: number, ph: number) {
   const rows = props.g.rows;
   const n = Math.max(1, rows.length);
   const M = mode.value;
-  const LBL = M === "month" ? 34 : 64;
+  const LBL = M === "month" ? 34 : Math.max(64, ...rows.map((r) => tw(rowLabel(r), 11.5) + 5));
   const RT = 46;
   const AXH = 16;
   const plotX = LBL;
@@ -105,10 +104,12 @@ function geo(pw: number, ph: number) {
   const vmax = year ? Math.max(1, ...rows.flatMap((r) => r.hours)) : 3600;
   const thr = year ? 30 : USE;
   const dark = state.dark;
+  const hour = (i: number) => (i === 18 ? t("detail.axis.nextH") : t("clock.h", { h: (6 + i) % 24 }));
+  const every = [0, 6, 12, 18, 24].reduce((a, i) => a + tw(hour(i), 10) + 5, 0) > plotW ? 12 : 6;
   const grid = [0, 3, 6, 9, 12, 15, 18, 21, 24].map((i) => ({
     x: xh(i),
     cls: i % 6 === 0 ? "vgrid" : "vgrid2",
-    label: i % 6 === 0 ? ({ 0: "6 点", 6: "12 点", 12: "18 点", 18: "次日 0 点", 24: "6 点" } as Record<number, string>)[i] : "",
+    label: i % every === 0 ? hour(i) : "",
     anchor: i === 0 ? "start" : i === 24 ? "end" : "middle",
   }));
   let y = 2;
@@ -141,7 +142,7 @@ function geo(pw: number, ph: number) {
         const x1 = xh(j + 1) - 1;
         const a = (6 + i) % 24;
         const b = (6 + j + 1) % 24 || 24;
-        const txt = j > i ? `${a}–${b} 点` : `${a} 点`;
+        const txt = j > i ? t("detail.hoursShort", { a, b }) : t("clock.h", { h: a });
         segs.push({ x0, x1, fill: mix(props.color, Math.round(op)), txt: x1 - x0 >= tw(txt, 10.5) + 10 && bh >= 11 ? txt : "", dk: op >= 70 && !dark });
         i = j + 1;
         continue;
@@ -161,7 +162,7 @@ function geo(pw: number, ph: number) {
   const foldLab: { y: number; text: string }[] = [];
   for (const row of out)
     if (row.fold > 1) {
-      if (row.rh >= 9) idle.push({ y: row.yc + 3.5, text: `${row.fold} 天没看` });
+      if (row.rh >= 9) idle.push({ y: row.yc + 3.5, text: tn("detail.spans.idle.site", row.fold) });
       const a = parseYmd(row.r.key).getDate();
       foldLab.push({ y: row.yc + 3.5, text: `${a}–${a + row.fold - 1}` });
     }
@@ -170,7 +171,7 @@ function geo(pw: number, ph: number) {
 
 function hover(e: MouseEvent, row: ReturnType<typeof geo>["rows"][number]) {
   const r = row.r;
-  const name = r.key.length === 7 ? `${r.key.slice(0, 4)} 年 ${Number(r.key.slice(5, 7))} 月` : `${md(r.key)} ${weekday(r.key)}`;
+  const name = dateText(r.key.length === 7 ? "date.ymSp" : "date.mdNumW", r.key);
   const list: string[] = [];
   const vals = r.hours;
   const thr = mode.value === "year" ? 30 : USE;
@@ -187,10 +188,10 @@ function hover(e: MouseEvent, row: ReturnType<typeof geo>["rows"][number]) {
     e,
     tip(
       tipTitle(name),
-      tipRow(null, "一共", r.total > 0 ? dur(r.total) : "没看", { strong: true }),
+      tipRow(null, t("apps.col.ever"), r.total > 0 ? dur(r.total) : t("detail.notUsed.site"), { strong: true }),
       ...list.slice(0, 8),
-      r.reference && mode.value === "day" ? tipSub("前 30 天里看得多的一天") : null,
-      r.key.length === 10 && r.total > 0 && !(mode.value === "day" && row.ri === 0) ? tipSub("点一下看这一天") : null,
+      r.reference && mode.value === "day" ? tipSub(t("detail.spans.busyDay.site")) : null,
+      r.key.length === 10 && r.total > 0 && !(mode.value === "day" && row.ri === 0) ? tipSub(t("detail.click.aDay")) : null,
     ),
   );
 }
@@ -220,7 +221,7 @@ function click(row: ReturnType<typeof geo>["rows"][number]) {
             <text v-if="G.M === 'month' && row.showLab" :class="['ax', { b: row.wkend }]" :x="G.LBL - 6" :y="row.yc + 3.5" text-anchor="end">{{ rowLabel(row.r) }}</text>
             <text v-else-if="G.M !== 'month'" :class="row.dim ? 'ph' : ['nm', { b: row.big }]" x="0" :y="row.yc + 4">{{ rowLabel(row.r) }}</text>
             <template v-for="s in row.segs" :key="s.x0">
-              <rect :x="s.x0" :y="row.yc - row.bh / 2" :width="s.x1 - s.x0" :height="row.bh" :rx="Math.min(row.bh / 2, 5)" :fill="s.fill" :opacity="row.op" />
+              <rect :x="s.x0" :y="row.yc - row.bh / 2" :width="s.x1 - s.x0" :height="row.bh" :rx="corner(Math.min(row.bh / 2, 5))" :fill="s.fill" :opacity="row.op" />
               <text v-if="s.txt" :class="['inl', { dk: s.dk }]" :x="(s.x0 + s.x1) / 2" :y="row.yc + 3.8" text-anchor="middle">{{ s.txt }}</text>
             </template>
             <circle v-for="dt in row.dots" :key="dt.cx" :cx="dt.cx" :cy="row.yc" :r="dt.r" :fill="mix(color, 60)" :opacity="row.op" />
@@ -238,8 +239,8 @@ function click(row: ReturnType<typeof geo>["rows"][number]) {
               @click="click(row)"
             />
           </g>
-          <text v-for="t in G.idle" :key="t.y" class="ph halo" :x="G.plotX + G.plotW / 2" :y="t.y" text-anchor="middle">{{ t.text }}</text>
-          <text v-for="t in G.foldLab" :key="'f' + t.y" class="ax" :x="G.LBL - 6" :y="t.y" text-anchor="end">{{ t.text }}</text>
+          <text v-for="s in G.idle" :key="s.y" class="ph halo" :x="G.plotX + G.plotW / 2" :y="s.y" text-anchor="middle">{{ s.text }}</text>
+          <text v-for="s in G.foldLab" :key="'f' + s.y" class="ax" :x="G.LBL - 6" :y="s.y" text-anchor="end">{{ s.text }}</text>
         </template>
       </svg>
     </template>

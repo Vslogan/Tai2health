@@ -80,6 +80,15 @@ h3 {
   align-items: center;
   gap: 7px;
   min-width: 0;
+  /* what has no room (the chip first) wraps below and is hidden */
+  flex-wrap: wrap;
+  max-height: 19px;
+  overflow: hidden;
+}
+:slotted(span:not(.hero, .chip)) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dc-d {
   margin: 2px 0 0;
@@ -130,6 +139,8 @@ h3 {
 .fl b {
   color: var(--foreground);
   font-weight: 600;
+}
+html:lang(zh) .fl b {
   margin: 0 3px;
 }
 /* title parts shared by every card */

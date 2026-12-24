@@ -20,7 +20,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tai_core::alarms::{self, Item as AlarmItem};
 use tai_core::config::Style;
-use tai_core::reminders::Fired;
+use tai_core::health::Fired;
 use tai_core::tracker::Shared;
 use tauri::window::Color;
 use tauri::{
@@ -56,7 +56,7 @@ enum Msg {
 
 /// 可克隆的句柄：命令、core 回调、托盘都通过它跟工作线程说话（只塞队列，绝不阻塞调用方）。
 #[derive(Clone, Default)]
-pub struct ReminderHost {
+pub struct HealthHost {
     tx: Arc<Mutex<Option<Sender<Msg>>>>,
     quit: Arc<AtomicBool>,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -64,7 +64,7 @@ pub struct ReminderHost {
     last: Arc<Mutex<Option<Value>>>,
 }
 
-impl ReminderHost {
+impl HealthHost {
     /// 起工作线程（`setup` 里调用一次）。线程本身不建窗口，收到提醒才建，平时几乎不耗资源。
     pub fn start(app: &AppHandle) -> Self {
         let host = Self::default();
@@ -298,7 +298,7 @@ impl Worker {
         let style = style.normalized();
         let ack_only = payload["ackOnly"].as_bool().unwrap_or(false);
         let sticky = payload["sticky"].as_bool().unwrap_or(false);
-        // 先记下，窗口若是刚刚才建起来，页面加载完自己来取（见 `reminder_current`）。
+        // 先记下，窗口若是刚刚才建起来，页面加载完自己来取（见 `health_current`）。
         *self.last.lock() = Some(payload.clone());
 
         let win = match self.window(&style) {
@@ -603,62 +603,62 @@ pub struct Status {
 }
 
 #[tauri::command]
-pub fn reminder_status(st: tauri::State<AppState>) -> Status {
+pub fn health_status(st: tauri::State<AppState>) -> Status {
     let cfg = st.shared.config.read();
     let t = now();
-    let e = st.shared.reminders.lock();
+    let e = st.shared.health.lock();
     Status {
-        enabled: cfg.reminders.is_enabled,
+        enabled: cfg.health.is_enabled,
         keys: st.keys.lock().watching(),
         active_secs: e.active_secs(t),
-        dnd: cfg.reminders.in_dnd(t.hour() as i32 * 60 + t.minute() as i32),
+        dnd: cfg.health.in_dnd(t.hour() as i32 * 60 + t.minute() as i32),
         fired_today: e.today().len(),
     }
 }
 
 /// 现在屏幕上是什么（`reminder.html` 加载完第一时间来问，避免错过事件）。
 #[tauri::command]
-pub fn reminder_current(st: tauri::State<AppState>) -> Option<Value> {
-    st.reminders.lock().clone().and_then(|h| h.last.lock().clone())
+pub fn health_current(st: tauri::State<AppState>) -> Option<Value> {
+    st.health.lock().clone().and_then(|h| h.last.lock().clone())
 }
 
 /// 今天已经提醒过的（倒序）。纯内存，重启即清，不进数据库。
 #[tauri::command]
-pub fn reminder_log(st: tauri::State<AppState>) -> Vec<Fired> {
-    st.shared.reminders.lock().today()
+pub fn health_log(st: tauri::State<AppState>) -> Vec<Fired> {
+    st.shared.health.lock().today()
 }
 
 /// 「稍后再说」：这条规则 `mins` 分钟内不再开口，同时收起当前弹层。
 #[tauri::command]
-pub fn reminder_snooze(st: tauri::State<AppState>, id: String, mins: i64) {
-    st.shared.reminders.lock().snooze(&id, now(), mins);
+pub fn health_snooze(st: tauri::State<AppState>, id: String, mins: i64) {
+    st.shared.health.lock().snooze(&id, now(), mins);
     hide_now(&st);
 }
 
 /// 「知道了」：按规则自己的冷却时间重来。预览那条不用记账。
 #[tauri::command]
-pub fn reminder_ack(st: tauri::State<AppState>, id: String) {
+pub fn health_ack(st: tauri::State<AppState>, id: String) {
     if !id.is_empty() && id != "preview" {
-        st.shared.reminders.lock().ack(&id, now());
+        st.shared.health.lock().ack(&id, now());
     }
     hide_now(&st);
 }
 
 fn hide_now(st: &tauri::State<AppState>) {
-    if let Some(h) = st.reminders.lock().clone() {
+    if let Some(h) = st.health.lock().clone() {
         h.hide();
     }
 }
 
 /// 只把当前弹层收掉，不动冷却（设置页的「收起当前提醒」）。
 #[tauri::command]
-pub fn reminder_hide(st: tauri::State<AppState>) {
+pub fn health_hide(st: tauri::State<AppState>) {
     hide_now(&st);
 }
 
 /// 设置页「立即预览」：不带样式时用配置里存的那套。
 #[tauri::command]
-pub fn reminder_preview(st: tauri::State<AppState>, style: Option<Value>) -> bool {
+pub fn health_preview(st: tauri::State<AppState>, style: Option<Value>) -> bool {
     let style = match style {
         Some(v) => match serde_json::from_value::<Style>(v) {
             Ok(s) => s,
@@ -667,9 +667,9 @@ pub fn reminder_preview(st: tauri::State<AppState>, style: Option<Value>) -> boo
                 return false;
             }
         },
-        None => st.shared.config.read().reminders.style.clone(),
+        None => st.shared.config.read().health.style.clone(),
     };
-    match st.reminders.lock().clone() {
+    match st.health.lock().clone() {
         Some(h) => {
             h.preview(style);
             true
@@ -742,7 +742,7 @@ pub fn alarm_close(st: tauri::State<AppState>, ids: Vec<usize>, hush: bool, card
             }
         }
     }
-    if let Some(h) = st.reminders.lock().clone() {
+    if let Some(h) = st.health.lock().clone() {
         h.hide_kind("alarm");
     }
 }
@@ -781,7 +781,7 @@ pub fn alarm_preview(st: tauri::State<AppState>, idx: usize) -> bool {
         "countdown": null,
         "hint": alarms_hint(it),
     });
-    match st.reminders.lock().clone() {
+    match st.health.lock().clone() {
         Some(h) => {
             h.popup(Popup { payload, style: st2, kind: "alarm" });
             true
@@ -794,7 +794,7 @@ pub fn alarm_preview(st: tauri::State<AppState>, idx: usize) -> bool {
 /// 屏幕上那张倒计时卡片也一起收掉——它显示的是已经被改掉的条目。健康横幅不受影响。
 pub fn alarms_changed(app: &AppHandle) {
     app.state::<AppState>().alarms.lock().forget();
-    if let Some(h) = app.state::<AppState>().reminders.lock().clone() {
+    if let Some(h) = app.state::<AppState>().health.lock().clone() {
         h.hide_kind("alarm");
     }
 }

@@ -11,6 +11,7 @@ export const lanesNeed = (n: number) => Math.min(8, n) * 36 + 14;
 // no other card shows (A's strip has only the leading app per hour; E has no apps). Lanes = as many as fit (2–6).
 // No left accent edges, no icon plates (§9.3.1 / §9.3.3).
 import { computed, ref } from "vue";
+import { t as tx, tn } from "../../i18n";
 import AppIcon from "../AppIcon.vue";
 import { esc, hideTip, showTip, tip, tipIconTitle, tipRow, tipSub } from "../../lib/charts";
 import { durShort } from "./fmt";
@@ -94,9 +95,9 @@ function onTip(ev: MouseEvent, l: Lane) {
     ev,
     tip(
       tipIconTitle(l.name, l.icon),
-      tipRow(l.color, "一共", durShort(l.total), { strong: true }),
+      tipRow(l.color, tx("apps.col.ever"), durShort(l.total), { strong: true }),
       ...used.slice(0, 4).map((x) => tipRow(null, esc(props.slotNames[x.i]), durShort(x.v), { muted: true })),
-      used.length > 4 && tipSub(`另外 ${used.length - 4} 个${props.full === 3600 ? "小时" : "天"}用得少`),
+      used.length > 4 && tipSub(tn(props.full === 3600 ? "ov.when.rest.hour" : "ov.when.rest.day", used.length - 4)),
     ),
   );
 }

@@ -1,0 +1,87 @@
+{
+  "app/src/components/TopBar.vue": {
+    "Tai": "the app's name"
+  },
+  "app/src/components/appdetail/geo.ts": {
+    "/\\s*[（(][^)）]*[)）]\\s*$/": "reads names in both kinds of brackets",
+    "/^(Google|Microsoft|Mozilla|Adobe|Apple|JetBrains|Tencent|腾讯)\\s+(.+)$/i": "reads company names in front of app names"
+  },
+  "app/src/components/categories/CatUncCard.vue": {
+    "其他": "a category name to look up",
+    "其它": "a category name to look up"
+  },
+  "app/src/components/ui/SearchInput.vue": {
+    "Ctrl F": "keys"
+  },
+  "app/src/lib/catalog.ts": {
+    "/^\\s*[(（]\\d+[)）]\\s*/": "reads page titles",
+    "/\\s*[(（][^)）]*[)）]\\s*$/": "reads names in both kinds of brackets",
+    "Windows 资源管理器": "a name to look up",
+    "网易UU远程服务": "a name to look up",
+    "UU远程服务": "a product name",
+    "流迹 FlowTrace": "a name to look up",
+    "QQ音乐 听我想听": "a name to look up",
+    "QQ音乐": "a product name",
+    "辅助功能屏幕键盘": "a name to look up"
+  },
+  "app/src/lib/notes.ts": {
+    "/^(下载|download)/i": "reads the headings of the release notes"
+  },
+  "app/src/pages/Settings.vue": {
+    "Tai": "the app's name",
+    "Chrome / Edge": "browser names",
+    "Firefox": "a browser name",
+    "ws://127.0.0.1:8908": "an address",
+    "· Rust + Tauri": "names",
+    "github.com/woijfwefw/Tai": "an address"
+  },
+  "crates/tai-core/src/config.rs": {
+    "新的关联": "the 1.x default of a stored name"
+  },
+  "crates/tai-core/src/detail.rs": {
+    "^\\(\\d+ (封私信|条消息)( / \\d+ 条消息)?\\)": "reads page titles",
+    "_哔哩哔哩_bilibili$| - 知乎$|-bilibili$": "reads page titles",
+    "知乎": "reads page titles"
+  },
+  "crates/tai-core/src/filter.rs": {
+    "安装": "reads program descriptions",
+    "卸载": "reads program descriptions",
+    "服务": "reads program descriptions",
+    "问题报告": "reads program descriptions"
+  },
+  "crates/tai-core/src/i18n.rs": {
+    "简体中文": "the language's own name"
+  },
+  "crates/tai-core/src/titles.rs": {
+    "wps 文字": "another program's name, looked for in its titles",
+    "wps 表格": "another program's name, looked for in its titles",
+    "wps 演示": "another program's name, looked for in its titles",
+    "文件资源管理器": "another program's name, looked for in its titles",
+    "记事本": "another program's name, looked for in its titles",
+    "vlc 媒体播放器": "another program's name, looked for in its titles",
+    "只读": "reads what other programs write into their titles",
+    "兼容模式": "reads what other programs write into their titles",
+    "已保存": "reads what other programs write into their titles",
+    "已保存到这台电脑": "reads what other programs write into their titles",
+    "受保护的视图": "reads what other programs write into their titles",
+    "自动恢复": "reads what other programs write into their titles",
+    "已恢复": "reads what other programs write into their titles",
+    "已修复": "reads what other programs write into their titles",
+    "fps\\s*[:=：]?\\s*\\d+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?\\s*fps|(?:已完成|完成)\\s*\\d{1,3}(?:\\.\\d+)?\\s*%|\\d{1,3}(?:\\.\\d+)?\\s*%(?:\\s*(?:complete|completed|done|已完成|完成))?": "reads what other programs write into their titles",
+    "\\b(?:fps|vps)\\s*[:=：]?\\s*\\d+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?\\s*(?:fps\\b|vps\\b|ms\\b|%|[kmg]i?b/s)": "reads what other programs write into their titles",
+    "\\s*[(（](?:not responding|未响应|无响应|沒有回應)[)）]$": "reads what other programs write into their titles",
+    "^[(\\[【（]\\s*\\d{1,4}\\+?\\s*(?:条消息|条新消息|封私信|unread)?\\s*[)\\]】）]\\s*": "reads what other programs write into their titles",
+    "\\s*[-–—]?\\s*[(（]\\d{1,4}\\+?[)）]$": "reads what other programs write into their titles",
+    "^(?:(?:select|选择)\\s+)?(?:administrator|管理员)\\s*[:：]\\s*": "reads what other programs write into their titles",
+    "\\s*[(\\[【（]\\s*(?:": "reads what other programs write into their titles",
+    "|\\d{1,3}:\\d{2})\\s*[)\\]】）]": "reads what other programs write into their titles",
+    "\\s*[(\\[【（][\\s,，;；/|·-]*[)\\]】）]": "reads what other programs write into their titles",
+    "\\s*\\[(?:只读|read-only|兼容模式|compatibility mode|受保护的视图|protected view)\\]\\s*": "reads what other programs write into their titles",
+    "^(?:powerpoint 幻灯片放映|powerpoint slide show)\\s*[-–—]\\s*\\[(.+)\\]$": "reads what other programs write into their titles",
+    "\\s+(?:和另外 \\d+ 个选项卡|and \\d+ more tabs?)$": "reads what other programs write into their titles"
+  },
+  "crates/tai-core/src/url.rs": {
+    "Google 翻译": "a stored site name",
+    "哔哩哔哩": "a stored site name"
+  }
+}

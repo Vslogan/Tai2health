@@ -49,7 +49,7 @@ const props = withDefaults(
     /** Radar radius (ECharts %; default "72%"). */
     radius?: string;
   }>(),
-  { radius: "72%", shape: "polygon", dots: true, fillOpacity: 0.3, legend: undefined, height: 220, emptyText: "这段时间没有记录" },
+  { radius: "72%", shape: "polygon", dots: true, fillOpacity: 0.3, legend: undefined, height: 220 },
 );
 const emit = defineEmits<{ pick: [axisIndex: number]; select: [seriesIndex: number] }>();
 

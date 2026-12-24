@@ -22,6 +22,7 @@
  * Emits: select(key)   hover(key | null)
  */
 import { computed, ref } from "vue";
+import { t as tx } from "../../i18n";
 import Chart from "../Chart.vue";
 import { ANIM, DIM, alpha, cssColor, durShort, pct, tip, tipRow, tipTitle, tokens } from "../../lib/charts";
 
@@ -48,7 +49,7 @@ const props = withDefaults(
     height?: number | string;
     emptyText?: string;
   }>(),
-  { legend: "none", legendValue: "pct", pie: false, thickness: 34, active: null, height: "100%", emptyText: "这段时间没有记录" },
+  { legend: "none", legendValue: "pct", pie: false, thickness: 34, active: null, height: "100%" },
 );
 const emit = defineEmits<{ select: [key: string | number]; hover: [key: string | number | null] }>();
 
@@ -131,7 +132,7 @@ const boxStyle = computed(() => (props.size ? { width: props.size + "px", height
       <div v-if="!pie && (cValue || centerLabel)" class="dn-c">
         <slot name="center">
           <b v-if="cValue" class="dn-v">{{ cValue }}</b>
-          <span v-if="centerLabel" class="dn-l">{{ empty ? emptyText : centerLabel }}</span>
+          <span v-if="centerLabel" class="dn-l">{{ empty ? (emptyText ?? tx('common.noRecords')) : centerLabel }}</span>
         </slot>
       </div>
     </div>

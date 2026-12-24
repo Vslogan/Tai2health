@@ -11,6 +11,7 @@ export const rankNeedMax = (n: number) => n * 30 + 22;
 // rows are 26px and grow up to 30px (36px when the card stands alone, §9.6) when there are fewer apps than rows; the last line says how many apps there were
 // ("共 N 个应用 · 其余 <1m"). Never an empty 0-width bar.
 import { computed, ref } from "vue";
+import { t, tn } from "../../i18n";
 import AppIcon from "../AppIcon.vue";
 import { esc, hideTip, showTip, tip, tipIconTitle, tipRow } from "../../lib/charts";
 import { durShort, pctOf } from "./fmt";
@@ -31,7 +32,7 @@ export interface RankRow {
 
 const props = withDefaults(
   defineProps<{ rows: RankRow[]; total: number; prevLabel: string; appCount: number; showDelta?: boolean; emptyText?: string }>(),
-  { showDelta: true, emptyText: "这段时间没有记录" },
+  { showDelta: true },
 );
 const emit = defineEmits<{ select: [id: number]; menu: [p: { id: number; event: MouseEvent }] }>();
 
@@ -51,17 +52,17 @@ const w = (v: number) => `${Math.max(0, Math.min(100, (v / peak.value) * 100))}%
 const foot = computed(() => {
   const hidden = eligible.value.length - shown.value.length;
   const small = Math.max(0, props.appCount - eligible.value.length);
-  const parts = [`共 ${props.appCount} 个应用`];
-  if (hidden > 0) parts.push(`另有 ${hidden} 个未列出`);
-  if (small > 0) parts.push(hidden > 0 ? `${small} 个 <1m` : "其余 <1m");
+  const parts = [tn("ov.rank.count", props.appCount)];
+  if (hidden > 0) parts.push(t("ov.rank.hidden", { n: hidden }));
+  if (small > 0) parts.push(hidden > 0 ? t("ov.rank.small", { n: small }) : t("ov.rank.smallRest"));
   return parts.join(" · ");
 });
 
 function delta(r: RankRow): { t: string; c: string } | null {
-  if (r.isNew && !(r.prev > 60)) return { t: "新", c: "nw" };
+  if (r.isNew && !(r.prev > 60)) return { t: t("cmp.cell.new"), c: "nw" };
   if (!(r.prev > 60)) return null;
   const d = ((r.value - r.prev) / r.prev) * 100;
-  if (Math.abs(d) < 3) return { t: "持平", c: "" };
+  if (Math.abs(d) < 3) return { t: t("ov.rank.same"), c: "" };
   const a = Math.abs(d);
   return { t: `${d > 0 ? "+" : "−"}${a >= 1000 ? Math.round(a / 100) / 10 + "k" : Math.round(a)}%`, c: d > 0 ? "up" : "dn" };
 }
@@ -71,11 +72,11 @@ function onTip(ev: MouseEvent, r: RankRow) {
     ev,
     tip(
       tipIconTitle(r.name, r.icon),
-      tipRow(r.color, "时长", durShort(r.value)),
-      tipRow(null, "占比", `${pctOf(r.value, props.total)}%`),
-      tipRow(null, esc(props.prevLabel), r.prev > 0 ? durShort(r.prev) : "没有用", { muted: true }),
-      !props.showDelta && dd && tipRow(null, "变化", dd.t, { muted: true }),
-      r.cat && tipRow(null, "分类", r.cat, { muted: true }),
+      tipRow(r.color, t("common.duration"), durShort(r.value)),
+      tipRow(null, t("common.share"), `${pctOf(r.value, props.total)}%`),
+      tipRow(null, esc(props.prevLabel), r.prev > 0 ? durShort(r.prev) : t("ov.notUsed"), { muted: true }),
+      !props.showDelta && dd && tipRow(null, t("ov.rank.change"), dd.t, { muted: true }),
+      r.cat && tipRow(null, t("common.category"), r.cat, { muted: true }),
     ),
   );
 }
@@ -83,7 +84,7 @@ function onTip(ev: MouseEvent, r: RankRow) {
 
 <template>
   <div ref="box" class="ar" @mouseleave="hideTip">
-    <div v-if="!shown.length" class="ar-empty">{{ emptyText }}</div>
+    <div v-if="!shown.length" class="ar-empty">{{ emptyText ?? t("common.noRecords") }}</div>
     <template v-else>
       <div
         v-for="r in shown"
@@ -106,7 +107,7 @@ function onTip(ev: MouseEvent, r: RankRow) {
         <span class="v tnum">{{ durShort(r.value) }}</span>
         <span v-if="showDelta" class="d tnum" :class="delta(r)?.c">{{ delta(r)?.t ?? "" }}</span>
       </div>
-      <div class="ar-f">{{ foot }}</div>
+      <div class="ar-f"><span class="truncate">{{ foot }}</span></div>
     </template>
   </div>
 </template>
@@ -132,7 +133,7 @@ function onTip(ev: MouseEvent, r: RankRow) {
 .ar-r {
   flex: none;
   display: grid;
-  grid-template-columns: minmax(92px, 1fr) minmax(28px, 34%) auto 34px;
+  grid-template-columns: minmax(64px, 1fr) minmax(28px, 34%) auto 34px;
   align-items: center;
   column-gap: 8px;
   min-width: 0;
@@ -144,7 +145,7 @@ function onTip(ev: MouseEvent, r: RankRow) {
   transition: background-color 120ms;
 }
 .ar-r.nod {
-  grid-template-columns: minmax(92px, 1fr) minmax(28px, 34%) auto;
+  grid-template-columns: minmax(64px, 1fr) minmax(28px, 34%) auto;
 }
 .ar-r:hover {
   background: color-mix(in oklab, var(--muted) 55%, transparent);

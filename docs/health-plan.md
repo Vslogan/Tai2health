@@ -1,5 +1,11 @@
 # 功能二设计：健康提醒（软提醒，形式与位置完全可自定义）
 
+> **2.6.1 起的命名**：主仓库 2.6.0 自己有一套「使用时长提醒」（`tai_core::reminders`，配置节 `Reminders` 是一个数组），
+> 与本文件的软提醒撞名。因此本功能的模块 / 类型 / 配置节统一改叫 **health**：
+> `tai_core::health`、`Health` 结构、`Config.Health`、外壳命令 `health_*`、设置分区 `id="health"`。
+> 下文出现的 `Reminders` 节、`reminder_status()` 等名字是设计当时的写法；旧配置文件里的对象形状 `Reminders`
+> 会在 `Config::parse` 中自动搬到 `Health`，用户不需要改任何东西。
+
 目标版本：`v2.0.2`（只递增第三段版本号；发布沿用 `.github/workflows/release.yml` 打 tag 的机制，
 NSIS `installMode: currentUser` + 同一 `identifier` + 不改数据库结构 → 覆盖安装旧版、数据全保留）。
 

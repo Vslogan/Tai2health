@@ -6,19 +6,22 @@
 // strip of that category / item from the first record on, the event's month solid. Not tied to the page period.
 // Click: a category event → members page; an item event → its detail page on that month.
 import { computed, ref } from "vue";
+import { t } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
+import T from "../../i18n/T";
 import { catInfos, catNameWord, detectEvents, eventRows, eventsFoot, selectEvents, type CatEvent, type CatPage, type CatalogKind } from "../../lib/categories";
 import { shortName } from "../../lib/catalog";
-import { tip, tipTitle, tipSub } from "../../lib/charts";
+import { tip, tipSub, tipTitle } from "../../lib/charts";
 import type { Sh } from "../appdetail/geo";
 import CatCard from "./CatCard.vue";
 import CatPlot, { type PlotHit, type PlotIcon } from "./CatPlot.vue";
-import { catCol, clip, dark, hf, mix, tw } from "./draw";
+import { catCol, clip, dark, hf, md, mix, tipNote, type FootText } from "./draw";
 
 const props = defineProps<{ kind: CatalogKind; page: CatPage | null }>();
 const emit = defineEmits<{ openCat: [id: number]; openItem: [p: { id: number; month: string }] }>();
 
 const infos = computed(() => new Map(catInfos(props.kind).map((c) => [c.id, c])));
-const catName = (id: number) => infos.value.get(id)?.name ?? "未分类";
+const catName = (id: number) => infos.value.get(id)?.name ?? t("cat.uncategorized");
 const nameOf = (id: number) => props.page?.items.find((i) => i.id === id)?.name ?? "";
 const iconOf = (id: number) => props.page?.items.find((i) => i.id === id)?.iconFile ?? "";
 const tl = computed(() => props.page?.timeline ?? null);
@@ -37,19 +40,20 @@ interface Out {
 }
 function layout(bw: number, bh: number): Out {
   const o: Out = { S: [], I: [], H: [] };
-  const T = tl.value;
-  if (!T || !T.first || bw <= 0) return o;
+  const line = tl.value;
+  if (!line?.first || bw <= 0) return o;
   const AXIS_H = 14;
   const small = bw < 400;
   const evs = selectEvents(events.value, eventRows(bh));
   const n = evs.length;
   if (!n) {
-    o.S.push({ t: "x", x: bw / 2, y: bh / 2, s: "还没有可说的变化：各类一直在用", a: "middle", cls: "ph" });
+    o.S.push({ t: "x", x: bw / 2, y: bh / 2, s: t("cats.events.none"), a: "middle", cls: "ph" });
     return o;
   }
-  const RH = (bh - AXIS_H) / n;
-  const first = T.first.slice(0, 7);
-  const last = T.last.slice(0, 7);
+  // few events stay together at the top
+  const RH = Math.min(84, (bh - AXIS_H) / n);
+  const first = line.first.slice(0, 7);
+  const last = line.last.slice(0, 7);
   const nm = Math.max(1, monthIdx(first, last) + 1);
   const MS = Array.from({ length: nm }, (_, i) => monthAt(first, i));
   const DX = 34;
@@ -65,7 +69,7 @@ function layout(bw: number, bh: number): Out {
     const cy = top + RH / 2;
     if (i) o.S.push({ t: "l", x1: TX, x2: bw, y1: top, y2: top, cls: "hgrid" });
     const y = e.date.slice(0, 4);
-    const dl = e.kind.startsWith("cat") ? `${+e.date.slice(5, 7)}/${+e.date.slice(8, 10)}` : `${+e.month.slice(5)} 月`;
+    const dl = e.kind.startsWith("cat") ? md(e.date) : dateText("date.mSp", e.month);
     if (y !== yshown) {
       o.S.push({ t: "x", x: DX, y: cy - 2, s: y, a: "end", cls: "ax b" });
       o.S.push({ t: "x", x: DX, y: cy + 10, s: dl, a: "end", cls: "val m" });
@@ -87,22 +91,23 @@ function layout(bw: number, bh: number): Out {
     const ser = e.series;
     const mx = Math.max(1, ...ser);
     const by = cy + 13;
-    const hh = RH - 14;
+    // from cy + 13 up: more than 40 px would leave the row
+    const hh = Math.min(40, RH - 14);
     MS.forEach((mo, j) => {
-      const v = ser[monthIdx(T.month0, mo)] ?? 0;
+      const v = ser[monthIdx(line.month0, mo)] ?? 0;
       if (v <= 0) return;
       const h = Math.max(1.5, (v / mx) * hh);
       const on = mo === e.month;
       const x = MX + j * bwid;
       o.S.push({ t: "r", x, y: by - h, w: Math.max(1, bwid - 0.8), h, rx: 0.6, fill: on ? col : mix(col, dark.value ? 34 : 30) });
-      o.H.push({ t: "r", key: `b${i}-${j}`, x, y: by - hh, w: bwid, h: hh, tip: () => tipTitle(`${mo.replace("-", "/")} · ${hf(v)}`) });
+      o.H.push({ t: "r", key: `b${i}-${j}`, x, y: by - hh, w: bwid, h: hh, tip: () => tipTitle(`${dateText("date.ymPad", mo)} · ${hf(v)}`) });
     });
     o.S.push({ t: "l", x1: MX, x2: bw, y1: by, y2: by, stroke: "var(--border)", sw: 1 });
     // row hit (text part): full context in the tooltip
     const id = e.item ? e.item.ids[0] : e.cat;
     o.H.push({
       t: "r", key: `r${i}`, x: 0, y: top, w: MX - 4, h: RH,
-      tip: () => tip(tipTitle(e.head), tipSub(e.ctx), `<div style="font-size:10.5px;color:var(--subtle-foreground);margin-top:4px">${e.item ? "点一下看它那个月" : "点一下看成员"}</div>`),
+      tip: () => tip(tipTitle(e.head), tipSub(e.ctx), tipNote(t(e.item ? "cats.events.tip" : "cats.tip.members"), "margin-top:4px")),
       click: () => (e.item ? emit("openItem", { id, month: e.month }) : emit("openCat", e.cat)),
     });
   });
@@ -118,37 +123,27 @@ const L = computed(() => {
   void dark.value;
   return layout(size.value.w, size.value.h);
 });
-const foot = computed(() => {
-  const T = tl.value;
-  if (!T || !T.first) return { lead: "", b: "", tail: "", grey: "" };
-  const f = eventsFoot(props.kind, events.value, T);
-  if (!f.stop) {
-    const d = T.first;
-    return { lead: `${f.inUse} 类都还在用`, b: "", tail: "", grey: `最早的记录 ${+d.slice(0, 4)}/${+d.slice(5, 7)}/${+d.slice(8, 10)}` };
-  }
-  const names = f.news.map((e) => shortName(e.item?.name ?? ""));
-  return {
-    lead: `${catNameWord(catName(f.stop.cat))}已经 `,
-    b: `${f.stop.ago}`,
-    tail: " 天没用了",
-    grey: names.length ? `同期起用的 ${names.join("、")} 都还没归类` : "",
-  };
+const foot = computed((): FootText | null => {
+  const line = tl.value;
+  if (!line?.first) return null;
+  const f = eventsFoot(props.kind, events.value, line);
+  if (!f.stop) return { k: "cats.events.allUsed", n: f.inUse, p: {}, grey: t("cats.events.earliest", { date: dateText("date.ymdNum", line.first) }) };
+  const names = f.news.map((e) => shortName(e.item?.name ?? "")).join(t("common.listSep"));
+  return { k: "cats.events.stopped", n: f.stop.ago, p: { name: catNameWord(catName(f.stop.cat)) }, grey: names && t("cats.events.newUnc", { names }) };
 });
 const desc = computed(() => {
   const f = tl.value?.first;
-  if (!f) return "各类什么时候开始、什么时候停";
-  return size.value.w && size.value.w < 400 ? "各类什么时候开始、什么时候停" : `从 ${+f.slice(0, 4)}/${+f.slice(5, 7)} 起，各类什么时候开始、什么时候停 · 右边小柱 = 每月用量`;
+  return !f || (size.value.w && size.value.w < 400) ? t("cats.events.descShort") : t("cats.events.desc", { date: dateText("date.ymNum", f) });
 });
-void tw;
 </script>
 
 <template>
-  <CatCard title="分类大事记" :desc="desc" @size="(w, h) => (size = { w, h })">
+  <CatCard :title="t('cats.events.title')" :desc="desc" @size="(w, h) => (size = { w, h })">
     <template #default="{ w, h }">
       <CatPlot :w="w" :h="h" :shapes="L.S" :icons="L.I" :hits="L.H" />
     </template>
     <template #foot>
-      <span class="fl">{{ foot.lead }}<b v-if="foot.b">{{ foot.b }}</b>{{ foot.tail }}<span v-if="foot.grey" class="mu2">{{ foot.grey }}</span></span>
+      <span class="fl"><template v-if="foot"><T :k="foot.k" :n="foot.n" :p="foot.p" /><span v-if="foot.grey" class="mu2">{{ foot.grey }}</span></template></span>
     </template>
   </CatCard>
 </template>

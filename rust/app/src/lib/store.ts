@@ -1,16 +1,30 @@
 // Small global store: config, categories, tracker status, live refresh tick, toasts.
 import { reactive, ref, watch } from "vue";
 import { listen } from "@tauri-apps/api/event";
-import { api, isTauri, type Category, type Config, type Status, type WebCategory } from "./api";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { applyCorners } from "./corners";
+import { api, dataGen, isTauri, type BackupStatus, type Category, type Config, type Live, type Status, type TitleRule, type Update, type WebCategory } from "./api";
+import { backupWarning } from "./backup";
+import { errText } from "./err";
+import { logError } from "./errlog";
+import { refreshDay, today, ymd } from "./time";
+import { langs, setLang, t as tx } from "../i18n";
 
 export const state = reactive({
   config: null as Config | null,
   categories: [] as Category[],
   webCategories: [] as WebCategory[],
+  /** Website -> the app category it is counted in. */
+  siteAppCats: new Map<number, number>(),
+  /** Windows that count in another category than their app, by their title. */
+  windowRules: [] as TitleRule[],
   status: { state: "idle", process: null } as Status,
   /** Bumped whenever the tracker writes data; pages re-query on change. */
   tick: 0,
   dark: false,
+  /** A newer version of Tai (null = none known): its dialog and the dot on 设置 (lib/update.ts). */
+  update: null as Update | null,
+  backup: null as BackupStatus | null,
 });
 
 export const toasts = ref<{ id: number; text: string; kind: "info" | "error" }[]>([]);
@@ -25,20 +39,33 @@ export function toast(text: string, kind: "info" | "error" = "info") {
 export interface UndoToast {
   id: number;
   text: string;
-  undo: () => Promise<void>;
+  /** What the button does. */
+  undo: () => Promise<void> | void;
+  /** Another text on the button than 撤销. */
+  label?: string;
+  /** It stays until it is closed: a notice or a question, not something that was done. */
+  sticky?: boolean;
   at?: { left: number; bottom: number; width: number };
 }
 export const undoToast = ref<UndoToast | null>(null);
 let undoTimer: ReturnType<typeof setTimeout> | undefined;
-export function toastUndo(text: string, undo: () => Promise<void>, at?: UndoToast["at"]) {
+function showUndo(t: Omit<UndoToast, "id">, ms?: number) {
   const id = ++toastId;
-  undoToast.value = { id, text, undo, at };
+  undoToast.value = { id, ...t };
   clearTimeout(undoTimer);
+  if (!ms) return;
   undoTimer = setTimeout(() => {
     if (undoToast.value?.id === id) undoToast.value = null;
-  }, 8000);
+  }, ms);
 }
-/** Run the undo of the current undo toast (the toast closes first, errors go to `fail`). */
+export function toastUndo(text: string, undo: () => Promise<void>, at?: UndoToast["at"]) {
+  showUndo({ text, undo, at }, 8000);
+}
+/** The same bar with a button of its own; `sticky`: it stays until it is closed. */
+export function toastAction(text: string, label: string, run: UndoToast["undo"], sticky = false) {
+  showUndo({ text, label, undo: run, sticky }, sticky ? undefined : 8000);
+}
+/** Run what the button of the current undo toast does (the toast closes first, errors go to `fail`). */
 export async function runUndo() {
   const t = undoToast.value;
   undoToast.value = null;
@@ -50,25 +77,64 @@ export async function runUndo() {
   }
 }
 export function fail(e: unknown) {
-  toast(typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e), "error");
+  toast(errText(e), "error");
 }
 
+export async function loadSiteAppCats() {
+  state.siteAppCats = new Map(await api.siteAppCategories());
+}
+export async function loadWindowRules() {
+  state.windowRules = await api.windowRules();
+}
 export async function loadCategories() {
-  [state.categories, state.webCategories] = await Promise.all([api.categories(), api.webCategories()]);
+  [state.categories, state.webCategories] = await Promise.all([api.categories(), api.webCategories(), loadSiteAppCats(), loadWindowRules()]);
+  // Deleting a category also deletes its reminders: pick that up, or the next save would bring them back.
+  if (state.config?.Reminders.length) state.config = await api.config();
 }
 
 export function categoryOf(id: number): { name: string; color: string; iconFile: string } {
   const c = state.categories.find((c) => c.id === id);
-  return c ?? { name: "未分类", color: "#a1a1aa", iconFile: "" };
+  return c ?? { name: tx("cat.uncategorized"), color: "#a1a1aa", iconFile: "" };
 }
 export function webCategoryOf(id: number): { name: string; color: string; iconFile: string } {
   const c = state.webCategories.find((c) => c.id === id);
-  return c ?? { name: "未分类", color: "#a1a1aa", iconFile: "" };
+  return c ?? { name: tx("cat.uncategorized"), color: "#a1a1aa", iconFile: "" };
 }
 
 export async function saveConfig(c: Config) {
+  const before = state.config;
   await api.saveConfig(c);
-  state.config = JSON.parse(JSON.stringify(c));
+  const saved: Config = JSON.parse(JSON.stringify(c));
+  // `c` can be older than the notice about window titles; the shell keeps it as well.
+  if (before?.Behavior.IsTitleNoticeShown) saved.Behavior.IsTitleNoticeShown = true;
+  // the shell takes these from `setLive` and `setUpdateCheck` only
+  if (state.config) {
+    saved.Live = state.config.Live;
+    saved.General.CheckUpdateOnStart = state.config.General.CheckUpdateOnStart;
+  }
+  state.config = saved;
+  if (c.General.Language !== before?.General.Language) await loadLanguage();
+}
+
+/** Switches of the live displays; the tray and their own menus change them too (`tai://live`). */
+export async function setLive(patch: Partial<Live>) {
+  try {
+    const live = await api.setLive(patch);
+    if (state.config) state.config.Live = live;
+  } catch (e) {
+    fail(e);
+  }
+}
+
+/** Speak the language the shell has settled on. */
+async function loadLanguage() {
+  try {
+    const l = await api.uiLanguage();
+    langs.value = l.list;
+    await setLang(l.code);
+  } catch (e) {
+    logError("language", e);
+  }
 }
 
 // ------------------------------------------------------------------ theme
@@ -86,17 +152,6 @@ export function isCustomAccent(c: string | undefined | null): boolean {
   const v = c.trim().toLowerCase();
   return /^#[0-9a-f]{6}$/.test(v) && !LEGACY_ACCENTS.includes(v);
 }
-
-/** Default data colours (legacy name `RINGS`, no ring UI exists): the light-theme DEFAULTS from style.css before the
- *  random palette applies. The real colours change at runtime — prefer the CSS tokens (`--primary` / `--web` /
- *  `--success`, legacy `--move` / `--stand` / `--exercise`) or lib/charts token getters.
- *  `end` equals `color`: there are no gradients. */
-export const RINGS = {
-  move: { color: "#2563EB", end: "#2563EB", label: "应用" },
-  exercise: { color: "#22C55E", end: "#22C55E", label: "正向" },
-  stand: { color: "#0D9488", end: "#0D9488", label: "网站" },
-} as const;
-export type RingKey = keyof typeof RINGS;
 
 let themeApplied = false;
 let fadeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -124,34 +179,126 @@ function applyTheme() {
 media.addEventListener("change", applyTheme);
 watch(() => state.config?.General.Theme, applyTheme);
 
+// ------------------------------------------------------------------ font (#296)
+
+/** General.FontFamily for 跟随系统. */
+export const SYSTEM_FONT = "system-ui";
+/** Only --font: what uses --font-display (hero numbers) or --font-mono (paths, code) keeps its own. */
+function applyFont() {
+  const name = (state.config?.General.FontFamily ?? "").replace(/["\\]/g, "").trim();
+  const root = document.documentElement;
+  if (!name) root.style.removeProperty("--font");
+  else root.style.setProperty("--font", name === SYSTEM_FONT ? `system-ui, "Microsoft YaHei UI", sans-serif` : `"${name}", var(--font-base)`);
+}
+watch(() => state.config?.General.FontFamily, applyFont);
+
+// Two sources, not one array: that would be new after every save and put back what the slider in 设置 shows already.
+watch([() => state.config?.General.CornerSize, () => state.config?.General.IsSquircle], () => applyCorners(state.config?.General));
+
+// ------------------------------------------------------------------ window shown / hidden to the tray (#335)
+
+let shown = true;
+/** The window is on the screen, not only running in the tray. */
+export const onScreen = ref(false);
+let poll: ReturnType<typeof setInterval> | undefined;
+async function loadStatus() {
+  try {
+    state.status = await api.status();
+  } catch {
+    /* ignore */
+  }
+}
+/** Pages re-query; the day first, so that they already ask for the new one after midnight. */
+function refresh() {
+  refreshDay();
+  // a new sub-domain joins the category of its main domain while recording
+  if (state.siteAppCats.size) loadSiteAppCats().catch((e) => logError("site categories", e));
+  state.tick++;
+}
+function setPolling(on: boolean) {
+  clearInterval(poll);
+  poll = on
+    ? setInterval(() => {
+        loadStatus();
+        if (refreshDay()) state.tick++;
+      }, 3000)
+    : undefined;
+}
+/** At most once a day. */
+let warnedOn = "";
+function warnBackup() {
+  const text = backupWarning(state.backup, state.config);
+  const day = ymd(today());
+  if (!text || warnedOn === day) return;
+  warnedOn = day;
+  toast(text, "error");
+}
+/** Hidden: no status polling and no re-queries. Shown again: catch up with one refresh. */
+function setShown(v: boolean) {
+  if (v === shown) return;
+  shown = v;
+  onScreen.value = v;
+  setPolling(v);
+  if (!v) return;
+  loadStatus();
+  refresh();
+  warnBackup();
+}
+
 // ------------------------------------------------------------------ boot
 
 export async function boot() {
   applyTheme();
   if (!isTauri) return;
+  await loadLanguage();
+  // Before anything is read. Sent after a merge of apps or an import, also when another page asked for it: this one may
+  // have been loaded in the middle of it, and would save the old settings later.
+  await listen("tai://changed", async () => {
+    try {
+      state.config = await api.config();
+      await loadCategories();
+    } catch (e) {
+      logError("changed", e);
+    }
+    dataGen.value++;
+  });
   state.config = await api.config();
   applyTheme();
+  applyFont();
+  applyCorners(state.config.General);
   await loadCategories();
   state.status = await api.status();
   // Pushed on every tracker status change (incl. pause/resume from the tray); the poll below is a fallback.
   await listen<Status>("tai://status", (e) => {
     state.status = e.payload;
   });
+  await listen<Live>("tai://live", (e) => {
+    if (state.config) state.config.Live = e.payload;
+  });
   let pending = false;
   await listen("tai://updated", () => {
     // Coalesce bursts (one write per segment) into one refresh.
-    if (pending) return;
+    if (pending || !shown) return;
     pending = true;
     setTimeout(() => {
       pending = false;
-      state.tick++;
+      if (shown) refresh();
     }, 800);
   });
-  setInterval(async () => {
-    try {
-      state.status = await api.status();
-    } catch {
-      /* ignore */
-    }
-  }, 3000);
+  // The check after starting comes ~30 s later; what an earlier one found is known at once.
+  await listen<Update>("tai://update", (e) => (state.update = e.payload));
+  state.update = await api.knownUpdate();
+  await listen<BackupStatus>("tai://backup", (e) => (state.backup = e.payload));
+  state.backup = await api.backupStatus();
+  setPolling(true);
+  // Sent by the shell when the window is hidden to the tray or shown again; an autostart begins hidden.
+  let told = false;
+  await listen<boolean>("tai://visible", (e) => {
+    told = true;
+    setShown(e.payload);
+  });
+  const visible = await getCurrentWindow().isVisible();
+  if (!told) setShown(visible);
+  onScreen.value = shown;
+  if (shown) warnBackup();
 }

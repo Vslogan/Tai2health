@@ -26,7 +26,9 @@
  * Emits: hover({ row, col, value, event } | null)   pick({ row, col, value, event })   (click a cell)
  */
 import { computed, ref } from "vue";
+import { t } from "../../i18n";
 import { dur } from "../../lib/time";
+import { corner } from "../../lib/corners";
 import { hideTip, hourRange, quantileLevels, showTip, tip, tipRow, tipTitle } from "../../lib/charts";
 
 export interface HeatCellEvent {
@@ -65,7 +67,6 @@ const props = withDefaults(
     selected: null,
     highlightRow: null,
     height: "100%",
-    emptyText: "这段时间没有记录",
   },
 );
 const emit = defineEmits<{ hover: [e: HeatCellEvent | null]; pick: [e: HeatCellEvent] }>();
@@ -104,7 +105,7 @@ function onMove(ev: MouseEvent, r: number, c: number) {
     hov.value = [r, c];
     emit("hover", { row: r, col: c, value: v, event: ev });
   }
-  if (props.tooltip) showTip(ev, tip(tipTitle(`${props.rowTitles?.[r] ?? props.rows[r]} · ${colText(c)}`), tipRow(ramp.value[Math.max(1, level.value(v))], "时长", v > 0 ? fmt(v) : "无记录")));
+  if (props.tooltip) showTip(ev, tip(tipTitle(`${props.rowTitles?.[r] ?? props.rows[r]} · ${colText(c)}`), tipRow(ramp.value[Math.max(1, level.value(v))], t("common.duration"), v > 0 ? fmt(v) : t("chart.noneDay"))));
 }
 function onLeave() {
   hov.value = null;
@@ -118,7 +119,7 @@ const isSel = (r: number, c: number) => !!props.selected && props.selected[0] ==
 const rootStyle = computed(() => ({
   height: typeof props.height === "number" ? props.height + "px" : props.height,
   "--hg-gap": props.gap + "px",
-  "--hg-r": props.radius + "px",
+  "--hg-r": corner(props.radius) + "px",
   "--hg-lw": props.rowLabelWidth ? props.rowLabelWidth + "px" : "max-content",
   "--hg-cols": nCols.value,
   "--hg-rows": Math.max(1, props.rows.length),
@@ -147,11 +148,11 @@ const rootStyle = computed(() => ({
         <span v-for="(l, c) in colLabels" :key="c" class="hg-t">{{ ticks.has(c) ? l : "" }}</span>
       </span>
     </div>
-    <div v-if="empty" class="hg-empty">{{ emptyText }}</div>
+    <div v-if="empty" class="hg-empty">{{ emptyText ?? t('common.noRecords') }}</div>
     <div v-if="legend" class="hg-lg">
-      <span>少</span>
+      <span>{{ t('chart.less') }}</span>
       <i v-for="k in 5" :key="k" :style="{ background: ramp[k - 1] }" />
-      <span>多</span>
+      <span>{{ t('chart.more') }}</span>
     </div>
   </div>
 </template>

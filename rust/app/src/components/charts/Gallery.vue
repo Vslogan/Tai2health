@@ -17,11 +17,14 @@ import { Badge, Card, KpiCard, Segmented } from "../ui";
 import type { App, AppUsage, Bucket, CategoryBucket } from "../../lib/api";
 import type { DurationBucket, PunchCell } from "../../lib/insights";
 import {
-  WEEK_SHORT, durShort, heatRamp, normalizeColor, palette, periodBarOption, periodCallout, tokens,
+  durShort, heatRamp, normalizeColor, palette, periodBarOption, periodCallout, tokens,
   type CatMeta, type ChartRow, type ChartSeries,
 } from "../../lib/charts";
 import { state } from "../../lib/store";
 import { addDays, today, weekStart, ymd } from "../../lib/time";
+import { weekdays } from "../../i18n/fmt";
+
+const WEEK_SHORT = weekdays("narrow");
 
 // deterministic pseudo-random
 let seed = 7;

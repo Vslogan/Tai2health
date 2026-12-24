@@ -15,7 +15,8 @@
 //!
 //! Rules shared by all of them: a category id that does not exist counts as 0 (未分类); app days come from
 //! `DailyLogModels`, site days from `WebBrowseLogModels` summed per `(SiteId, LogTime)` and capped at one hour (the
-//! catalogue's rule); "one item" = the records with the same display name ([`name_key`]).
+//! catalogue's rule); "one item" = the records with the same display name ([`name_key`]). Seconds of an app category
+//! include the websites and windows counted in it ([`crate::site_share`]), which are taken out of their app.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -30,6 +31,7 @@ use crate::catalog::{app_hours, de, ds, first_month, month_index, months_between
 use crate::db::Db;
 use crate::filter::{is_installer, is_local_site};
 use crate::models::{App, WebSite};
+use crate::site_share::DayMove;
 use crate::store::{row_app, DAY_CAP, HOUR_CAP};
 use crate::web::{row_site, SITE_COLS};
 
@@ -69,11 +71,22 @@ pub struct CatLine {
     pub total: i64,
     /// Records filed here now (apps / sites, used or not). 未分类 = records with category 0 or a deleted one.
     pub members: i64,
+    /// App categories: websites counted here.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sites: i64,
+    /// App categories: other apps with windows that count here ([`crate::window_rules`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub windows: i64,
     /// Seconds per calendar month from `CategoryTimeline::month0` through the month of `end`.
     pub months: Vec<i64>,
-    /// The record with the most seconds in this category on `first` / `last` (0 = none).
+    /// The record with the most seconds in this category on `first` / `last` (0 = none); a website in an app category
+    /// is its [`crate::site_share::site_code`], windows of an app are its [`crate::site_share::title_code`].
     pub top_first: i64,
     pub top_last: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 /// One item = the records with the same display name ([`name_key`]), all time up to `end`.
@@ -612,6 +625,20 @@ fn majority(cats: impl IntoIterator<Item = i64>) -> Option<(i64, i64)> {
     }
 }
 
+/// `(day, category, item, seconds > 0)` of the app day rows `rows` as the categories count them: `moves` take time out of
+/// the apps and add it as items of their own.
+fn category_days(rows: &[(NaiveDate, i64, i64)], moves: &[DayMove], cat: impl Fn(i64) -> i64) -> Vec<(NaiveDate, i64, i64, i64)> {
+    let mut taken: HashMap<(NaiveDate, i64), i64> = HashMap::new();
+    let mut parts: BTreeMap<(NaiveDate, i64, i64), i64> = BTreeMap::new();
+    for m in moves {
+        *taken.entry((m.day, m.app)).or_default() += m.secs;
+        *parts.entry((m.day, m.to, m.part.code(m.app))).or_default() += m.secs;
+    }
+    let mut out: Vec<_> = rows.iter().map(|&(d, id, v)| (d, cat(id), id, v - taken.get(&(d, id)).copied().unwrap_or(0))).filter(|r| r.3 > 0).collect();
+    out.extend(parts.into_iter().map(|((d, cat, item), v)| (d, cat, item, v)));
+    out
+}
+
 fn mstr(m0: NaiveDate) -> String {
     m0.format("%Y-%m").to_string()
 }
@@ -635,6 +662,14 @@ impl Db {
         for r in &recs {
             cats[slot[&r.cat]].members += 1;
         }
+        if kind == Kind::App {
+            for (cat, n) in self.sites_per_app_category(&c)? {
+                cats[slot[&cat]].sites = n;
+            }
+            for &(_, cat) in self.window_counts(&c)?.keys() {
+                cats[slot[&cat]].windows += 1;
+            }
+        }
         let first = first_month(&c, kind)?;
         let last = last_day(&c, kind, end)?;
         let (Some(m0), Some(last)) = (first, last) else {
@@ -651,8 +686,8 @@ impl Db {
         let first_d = rows.iter().map(|r| r.0).min();
         // (category, day) seconds and the biggest record of the day per category.
         let mut cday: HashMap<(i64, NaiveDate), (i64, i64, i64)> = HashMap::new(); // secs, top id, top secs
-        for &(d, id, v) in rows {
-            let cid = rec_of.get(&id).map_or(0, |r| r.cat);
+        let moves = if kind == Kind::App { self.day_moves(&c, m0, end)? } else { Vec::new() };
+        for (d, cid, id, v) in category_days(rows, &moves, |id| rec_of.get(&id).map_or(0, |r| r.cat)) {
             let e = cday.entry((cid, d)).or_insert((0, 0, 0));
             e.0 += v;
             if v > e.2 || (v == e.2 && id < e.1) {
@@ -763,12 +798,10 @@ impl Db {
                     Kind::App => day_item_rows(&c, kind, &ds(y0), &de(hi))?,
                     Kind::Site => all_day_rows(self, &c, kind, &de(hi))?.iter().filter(|r| r.0 >= y0).copied().collect(),
                 };
-                let hidden = if kind == Kind::App { self.stats_hidden(&c)? } else { Default::default() };
-                for (d, id, v) in rows {
-                    if hidden.contains(&id) {
-                        continue;
-                    }
-                    *per.entry(d).or_default().entry(cat_of.get(&id).copied().unwrap_or(0)).or_default() += v;
+                let rows = self.without_stats_hidden(&c, kind, &rows)?.unwrap_or(rows);
+                let moves = if kind == Kind::App { self.day_moves(&c, y0, hi)? } else { Vec::new() };
+                for (d, cat, _, v) in category_days(&rows, &moves, |id| cat_of.get(&id).copied().unwrap_or(0)) {
+                    *per.entry(d).or_default().entry(cat).or_default() += v;
                 }
                 for (d, m) in per {
                     let best = |named: bool| {
@@ -951,6 +984,18 @@ impl Db {
             e.0 += v;
             if mine.contains(&id) {
                 e.1 += v;
+            }
+        }
+        if kind == Kind::App {
+            let (lo, hi) = (start.and_hms_opt(0, 0, 0).expect("midnight"), end.and_hms_opt(23, 0, 0).expect("last hour"));
+            for m in self.hour_moves(&c, lo, hi)? {
+                let e = per.entry(m.hour).or_default();
+                if mine.contains(&m.app) {
+                    e.1 -= m.secs;
+                }
+                if m.to == cat_id {
+                    e.1 += m.secs;
+                }
             }
         }
         let days: HashSet<NaiveDate> = per.keys().map(|t| t.date()).collect();

@@ -2,12 +2,10 @@
 // Appearance picker in the macOS style: three thumbnails (浅色 / 深色 / 跟随系统), each a tiny window showing a
 // miniature shadcn bento (11-shadcn-bento): zinc chrome (white / zinc-950) with data drawn in the LIVE random palette
 // (--primary / --chart-* / --web), so the thumbnails re-theme on every roll. v-model = General.Theme (0 / 1 / 2).
+import { t } from "../../i18n";
+import { themeName } from "./names";
+
 const model = defineModel<number>({ required: true });
-const OPTS = [
-  { v: 0, label: "浅色" },
-  { v: 1, label: "深色" },
-  { v: 2, label: "跟随系统" },
-];
 /** mini hourly bars (relative heights) for the hero tile */
 const BARS = [0.25, 0.4, 0.3, 0.7, 1, 0.8, 0.55, 0.9, 0.45];
 /** mini 24h strip for the 时段 tile */
@@ -17,20 +15,20 @@ const SPLIT = [0.38, 0.24, 0.16];
 </script>
 
 <template>
-  <div class="tp" role="radiogroup" aria-label="主题">
+  <div class="tp" role="radiogroup" :aria-label="t('set.theme')">
     <button
-      v-for="o in OPTS"
-      :key="o.v"
+      v-for="v in [0, 1, 2]"
+      :key="v"
       type="button"
       class="opt"
-      :class="{ on: model === o.v }"
+      :class="{ on: model === v }"
       role="radio"
-      :aria-checked="model === o.v"
-      @click="model = o.v"
+      :aria-checked="model === v"
+      @click="model = v"
     >
-      <span class="thumb" :class="`t${o.v}`">
-        <span v-for="half in o.v === 2 ? ['l', 'd'] : [o.v === 1 ? 'd' : 'l']" :key="half" class="pane" :class="half">
-          <span class="bento">
+      <span class="thumb" :class="`t${v}`">
+        <span v-for="half in v === 2 ? ['l', 'd'] : [v === 1 ? 'd' : 'l']" :key="half" class="pane" :class="half">
+          <span class="mini">
             <span class="tl hero">
               <span class="num" />
               <span class="bars">
@@ -46,7 +44,7 @@ const SPLIT = [0.38, 0.24, 0.16];
           </span>
         </span>
       </span>
-      <span class="lb">{{ o.label }}</span>
+      <span class="lb">{{ themeName(v) }}</span>
     </button>
   </div>
 </template>
@@ -95,7 +93,7 @@ const SPLIT = [0.38, 0.24, 0.16];
   flex: none;
   width: 50%;
 }
-.t2 .pane.d .bento {
+.t2 .pane.d .mini {
   left: -32px;
 }
 /* neutral zinc chrome (fixed per thumbnail); data colours come from the live palette vars */
@@ -115,7 +113,7 @@ const SPLIT = [0.38, 0.24, 0.16];
   --m-track: #27272a;
   background: var(--m-bg);
 }
-.bento {
+.mini {
   position: absolute;
   left: 5px;
   top: 5px;

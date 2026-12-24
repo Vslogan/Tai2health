@@ -5,17 +5,20 @@
 // items (topped up with 30-day regulars so low-data days are never blank), a hairline, then 2–3 很久没用 rows (faded,
 // `2025/8 后没再用`). Dashed end line at the period end (`12/14` / `现在`); 月/年 shade the period. X axis from the first
 // recorded month, year ticks + half-year dotted lines.
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import AppIcon from "../AppIcon.vue";
 import ChartShell from "./ChartShell.vue";
 import { useWindowWidth } from "./useWindowWidth";
+import { t, tn } from "../../i18n";
+import { dateText } from "../../i18n/fmt";
 import { api, type CatalogKind, type Lifeline } from "../../lib/api";
 import { durShort, STALE_DAYS } from "../../lib/catalog";
-import { hideTip, showTip, tip, tipIconTitle, tipRow } from "../../lib/charts";
+import { hideTip, showTip, textPx, tip, tipIconTitle, tipRow } from "../../lib/charts";
+import { corner } from "../../lib/corners";
 import { itemColor } from "../../lib/iconColor";
 import { addDays, parseYmd, rangeOf, today, ymd, type Sel } from "../../lib/time";
-import { dayDiff, fitText, ITEM_WORD, mdText, metaOf, openItem, periodFacts, textW, uid, usageOf, useChartData, type Item } from "./chartData";
+import { dayDiff, fitText, mdText, metaOf, openItem, periodFacts, textW, uid, usageOf, useChartData, type Item } from "./chartData";
 
 const props = withDefaults(
   defineProps<{
@@ -34,7 +37,6 @@ const router = useRouter();
 const ww = useWindowWidth();
 
 const pf = computed(() => periodFacts(props.sel));
-const item = computed(() => ITEM_WORD[props.kind]);
 const MAX_ROWS = 13;
 
 interface Row { l: Lifeline; item: Item; stopped: boolean }
@@ -66,14 +68,17 @@ const { data, loading } = useChartData<Data>(
 );
 
 const narrow = computed(() => ww.value < 1200);
-const desc = computed(() =>
-  narrow.value
-    ? `${pf.value.word}用得最多的 · 颜色深 = 那个月用得多 · 虚线 = 停过`
-    : `${pf.value.word}用得最多的，线下 = 很久没用的 · 颜色深 = 那个月用得多 · 虚线 = 停了一个半月以上`,
-);
+const shell = ref<{ w: number; h: number } | null>(null);
+/** the short form where the long one would run into the column heads on the right */
+const desc = computed(() => {
+  const full = t("apps.life.desc", { period: pf.value.within });
+  const room = (shell.value?.w || Infinity) - RG;
+  return narrow.value || textPx(full, "400 11px") > room ? t("apps.life.descShort", { period: pf.value.within }) : full;
+});
 
 const thisYear = () => today().getFullYear();
-const ymw = (s: string) => (Number(s.slice(0, 4)) === thisYear() ? mdText(s) : `${s.slice(0, 4)}/${Number(s.slice(5, 7))}`);
+const ymText = (d: string | Date) => dateText("date.ymNum", d);
+const ymw = (s: string) => (Number(s.slice(0, 4)) === thisYear() ? mdText(s) : ymText(s));
 
 const LG = 78;
 const RG = 196;
@@ -103,23 +108,23 @@ function layout(pw: number, ph: number) {
   for (let y = m0.getFullYear(); y <= endD.getFullYear(); y++) {
     const first = y === m0.getFullYear();
     const x = xt(first ? m0 : new Date(y, 0, 1));
-    grid.push({ x, dotted: false, label: first ? `${y}/${m0.getMonth() + 1}` : String(y) });
+    grid.push({ x, dotted: false, label: first ? ymText(m0) : String(y) });
     if (!first) {
       const x2 = xt(new Date(y, 6, 1));
       if (x2 < LG + plotW - 30) grid.push({ x: x2, dotted: true });
     }
   }
   // drop year labels that would collide with the previous one
-  let lastX = -1e9;
+  let free = -1e9;
   for (const g of grid) {
     if (!g.label) continue;
-    if (g.x - lastX < textW(g.label, 10) + 6) g.label = undefined;
-    else lastX = g.x;
+    if (g.x < free) g.label = undefined;
+    else free = g.x + textW(g.label, 10) + 6;
   }
   const xn = xt(endD);
   const r = rangeOf(props.sel.period, props.sel.anchor, props.sel.end);
   const shade = pf.value.long ? { x: xt(r.start), w: Math.max(1, xn - xt(r.start)) } : null;
-  const endLabel = pf.value.live ? "现在" : mdText(pf.value.end);
+  const endLabel = pf.value.live ? t("apps.life.now") : mdText(pf.value.end);
   const nameW = RG - 10 - 84;
 
   const out = rows.map((row, i) => {
@@ -144,7 +149,7 @@ function layout(pw: number, ph: number) {
       return { k, x: xt(ms), w: xt(me) - xt(ms) + 0.4, op: op * fade };
     });
     const xi = xt(f) - 18;
-    const stopText = row.stopped ? `${l.last.slice(0, 4)}/${Number(l.last.slice(5, 7))} 后没再用` : "";
+    const stopText = row.stopped ? t("apps.life.stopped", { date: ymText(l.last) }) : "";
     const xe = xt(last) + 6;
     const stop = stopText && xe + textW(stopText, 10) < LG + plotW - 4 ? { x: xe, t: stopText } : null;
     // gap labels: at most the 2 longest gaps of a row; `停了 N 天` inside the gap when it fits with 6 px each side, else a
@@ -163,7 +168,7 @@ function layout(pw: number, ph: number) {
     for (const k of [...keep].sort((a, b) => l.gaps[b].days - l.gaps[a].days)) {
       const g = gaps[k];
       const lx = (g.x0 + g.x1) / 2;
-      const big = `停了 ${l.gaps[k].days} 天`;
+      const big = t("apps.life.gap", { n: l.gaps[k].days });
       const bw = textW(big, 10);
       const bb: [number, number] = [lx - bw / 2 - 3, lx + bw / 2 + 3];
       if (g.x1 - g.x0 > bw + 12 && free(inline, bb)) {
@@ -172,7 +177,7 @@ function layout(pw: number, ph: number) {
         continue;
       }
       if (rh < 24) continue;
-      const sm = `停 ${l.gaps[k].days} 天`;
+      const sm = t("apps.life.gapShort", { n: l.gaps[k].days });
       const sw = textW(sm, 9);
       const sb: [number, number] = [lx - sw / 2 - 3, lx + sw / 2 + 3];
       if (free(above, sb)) {
@@ -190,7 +195,7 @@ function layout(pw: number, ph: number) {
       months,
       gaps,
       xi,
-      since: `${ymw(l.first)} 起`,
+      since: t("apps.life.since", { date: ymw(l.first) }),
       stop,
       name: fitText(row.item.short, nameW, 11),
       fade,
@@ -203,12 +208,13 @@ const foot = computed(() => {
   const d = data.value;
   if (!d) return "";
   const parts: string[] = [];
-  if (props.listTotal != null && props.listStale != null) parts.push(`${props.listTotal} 个${item.value}里 ${props.listStale} 个已经两个月没打开`);
+  if (props.listTotal != null && props.listStale != null) parts.push(t(`apps.life.stale.${props.kind}`, { all: props.listTotal, n: props.listStale }));
   const fresh = d.act.find((r) => dayDiff(r.l.first, pf.value.end) <= 30);
-  if (fresh) parts.push(`${fresh.item.short} 是 ${mdText(fresh.l.first)} 才开始用的`);
+  if (fresh) parts.push(t("apps.life.fresh", { name: fresh.item.short, date: mdText(fresh.l.first) }));
   else if (d.act.length) {
     const old = d.act.reduce((m, r) => (r.l.first < m.l.first ? r : m), d.act[0]);
-    parts.push(`${old.item.short} 从 ${ymw(old.l.first)} 用到 ${pf.value.live ? "现在" : mdText(pf.value.end)}`);
+    const p = { name: old.item.short, from: ymw(old.l.first) };
+    parts.push(pf.value.live ? t("apps.life.still", p) : t("apps.life.span", { ...p, to: mdText(pf.value.end) }));
   }
   return parts.join(" · ");
 });
@@ -222,21 +228,21 @@ function rowTip(ev: MouseEvent, L: ReturnType<typeof layout>, g: ReturnType<type
     const k = g.months.findIndex((m) => x >= m.x && x < m.x + m.w);
     if (k >= 0) {
       const ms = monthStart(L.m0, k);
-      rows.push(tipRow(g.c, `${ms.getFullYear()} 年 ${ms.getMonth() + 1} 月`, l.months[k] > 0 ? durShort(l.months[k]) : "没用", { strong: true }));
+      rows.push(tipRow(g.c, dateText("date.ymSp", ms), l.months[k] > 0 ? durShort(l.months[k]) : t("apps.notUsed"), { strong: true }));
     }
   }
-  rows.push(tipRow(null, "第一次用", l.first.replace(/-/g, "/"), { muted: true }));
-  rows.push(tipRow(null, g.row.stopped ? "最后一次" : "最近一天", l.last.replace(/-/g, "/"), { muted: true }));
-  rows.push(tipRow(null, "用过几天", `${l.days} 天`, { muted: true }));
+  rows.push(tipRow(null, t("list.sort.first"), dateText("date.ymdPad", l.first), { muted: true }));
+  rows.push(tipRow(null, t(g.row.stopped ? "apps.life.tip.last" : "apps.life.tip.recent"), dateText("date.ymdPad", l.last), { muted: true }));
+  rows.push(tipRow(null, t("list.sort.nd"), tn("common.nDays", l.days), { muted: true }));
   showTip(ev, tip(...rows));
 }
 const open = (it: Item) => openItem(router, it.kind, it.id, props.sel);
 </script>
 
 <template>
-  <ChartShell title="从哪天开始用的" :desc="desc" :foot="foot" :busy="loading">
+  <ChartShell ref="shell" :title="t('apps.life.title')" :desc="desc" :foot="foot" :busy="loading">
     <template #default="{ w, h }">
-      <div v-if="data && !data.act.length && !data.stp.length" class="empty">还没有{{ item }}记录</div>
+      <div v-if="data && !data.act.length && !data.stp.length" class="empty">{{ t(`apps.life.none.${kind}`) }}</div>
       <template v-else-if="data">
         <template v-for="L in [layout(w, h)]" :key="'l'">
           <svg class="lf" :width="w" :height="h">
@@ -247,13 +253,13 @@ const open = (it: Item) => openItem(router, it.kind, it.id, props.sel);
             <rect v-if="L.shade" :x="L.shade.x" y="0" :width="L.shade.w" :height="h - AXH" class="shade" />
             <line :x1="L.xn" :x2="L.xn" y1="0" :y2="h - AXH" class="now" />
             <text class="ax b" :x="L.xn" :y="h - 4" text-anchor="middle">{{ L.endLabel }}</text>
-            <text class="ax" :x="LG + L.plotW + 10" y="3">{{ item }}</text>
-            <text class="ax" :x="w - 2" y="3" text-anchor="end">用过几天 · 一共</text>
+            <text class="ax" :x="LG + L.plotW + 10" y="3">{{ t(kind === "app" ? "common.app" : "common.site") }}</text>
+            <text class="ax" :x="w - 2" y="3" text-anchor="end">{{ t("apps.life.cols") }}</text>
             <line v-if="L.sepY != null" x1="0" :x2="w" :y1="L.sepY" :y2="L.sepY" class="sep" />
             <g v-for="g in L.rows" :key="g.row.l.id" class="row" @click="open(g.row.item)">
               <rect class="hit" x="0" :y="g.yc - L.rh / 2" :width="w" :height="L.rh" @mousemove="rowTip($event, L, g)" @mouseleave="hideTip" />
               <clipPath :id="g.clip">
-                <rect v-for="(s, si) in g.segs" :key="si" :x="s.x" :y="g.yc - 4" :width="s.w" height="8" rx="2" />
+                <rect v-for="(s, si) in g.segs" :key="si" :x="s.x" :y="g.yc - 4" :width="s.w" height="8" :rx="corner(2)" />
               </clipPath>
               <g :clip-path="`url(#${g.clip})`" class="nohit">
                 <rect v-for="m in g.months" :key="m.k" :x="m.x" :y="g.yc - 4" :width="m.w" height="8" :fill="g.c" :opacity="m.op" />
@@ -266,7 +272,7 @@ const open = (it: Item) => openItem(router, it.kind, it.id, props.sel);
               <text v-if="g.stop" class="ph nohit" :x="g.stop.x" :y="g.yc + 4">{{ g.stop.t }}</text>
               <text class="rv nohit" :x="LG + L.plotW + 10" :y="g.yc + 4"><tspan :class="g.row.stopped ? 'm' : 'n'">{{ g.name }}</tspan></text>
               <text class="rv nohit" :x="w - 2" :y="g.yc + 4" text-anchor="end">
-                <tspan class="m">{{ g.row.l.days }} 天</tspan><tspan dx="8" class="b">{{ durShort(g.row.l.total) }}</tspan>
+                <tspan class="m">{{ tn("common.nDays", g.row.l.days) }}</tspan><tspan dx="8" class="b">{{ durShort(g.row.l.total) }}</tspan>
               </text>
             </g>
           </svg>

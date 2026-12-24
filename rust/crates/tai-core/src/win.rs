@@ -7,7 +7,8 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, MAX_PATH};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, MAX_PATH, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
@@ -22,13 +23,17 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumChildWindows, GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindowTextLengthW,
-    GetWindowThreadProcessId, PrivateExtractIconsW, HICON, ICONINFO,
+    DestroyIcon, EnumChildWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PrivateExtractIconsW, GA_ROOTOWNER, GWL_EXSTYLE, GW_HWNDNEXT, HICON, ICONINFO, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
+
+use crate::filter::Filter;
+use crate::session::PadState;
 
 /// The app owning the foreground window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +42,10 @@ pub struct ForegroundApp {
     /// Process name without `.exe` (C#: `Process.ProcessName`).
     pub process: String,
     pub exe_path: String,
-    /// Shell components (desktop, taskbar, start menu...) are not tracked.
+    /// Shell components (desktop, taskbar, start menu...) and our own windows are not tracked.
     pub is_system: bool,
+    /// The top-level window, for [`window_title`]; of a UWP app its frame.
+    pub hwnd: isize,
 }
 
 const SYS_CLASSES: &[&str] = &[
@@ -57,45 +64,269 @@ const SYS_CLASSES: &[&str] = &[
 
 const SYS_PROCESSES: &[&str] = &["ShellExperienceHost", "StartMenuExperienceHost", "SearchHost", "SearchApp", "LockApp"];
 
-pub fn foreground_app() -> Option<ForegroundApp> {
+/// The app the foreground time belongs to. An overlay in front (invisible, DWM-cloaked, zero-size or click-through
+/// window, or a process on the overlay list: frame generation, GPU driver overlays) passes the time on to the first
+/// normal top-level window below it (discussions #368, #410); None when there is none.
+pub fn foreground_app(filter: &Filter) -> Option<ForegroundApp> {
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
             return None;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return None;
+        let app = app_of_window(fg)?;
+        if !is_passthrough(&window_traits(fg), filter.is_overlay_process(&app.process)) {
+            return Some(app);
         }
-        let mut exe = process_path(pid)?;
-        let mut proc_name = stem(&exe);
-        let mut real_pid = pid;
+        let mut h = fg;
+        for _ in 0..MAX_OVERLAY_WALK {
+            h = GetWindow(h, GW_HWNDNEXT).ok()?;
+            if !IsWindowVisible(h).as_bool() || !is_normal_target(&window_traits(h)) {
+                continue;
+            }
+            let Some(below) = app_of_window(h) else { continue };
+            // A normal window of the same process counts: the one in front may be the app's own hidden helper window.
+            if filter.is_overlay_process(&below.process) {
+                continue;
+            }
+            return Some(below);
+        }
+        None
+    }
+}
 
-        // UWP apps are hosted by ApplicationFrameHost; the real app owns a child window.
-        if proc_name.eq_ignore_ascii_case("ApplicationFrameHost") {
-            if let Some(child) = uwp_child_pid(hwnd, pid) {
-                if let Some(p) = process_path(child) {
-                    exe = p;
-                    proc_name = stem(&exe);
-                    real_pid = child;
+/// Top-level windows looked at below an overlay before giving up.
+const MAX_OVERLAY_WALK: usize = 1024;
+
+/// What decides whether a top-level window is an overlay or a normal window (see [`is_passthrough`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WinTraits {
+    pub visible: bool,
+    /// Hidden by DWM (`DWMWA_CLOAKED`: other virtual desktop, suspended UWP app, some overlays).
+    pub cloaked: bool,
+    /// Zero width or height.
+    pub empty: bool,
+    /// `WS_EX_TRANSPARENT | WS_EX_LAYERED`: mouse input goes through it.
+    pub click_through: bool,
+    pub tool: bool,
+    pub minimized: bool,
+}
+
+/// The foreground window does not own its time: it is invisible, cloaked, empty, click-through, or belongs to an
+/// overlay process.
+pub fn is_passthrough(w: &WinTraits, overlay_process: bool) -> bool {
+    overlay_process || !w.visible || w.cloaked || w.empty || w.click_through
+}
+
+/// A window below an overlay that can take its time: visible, on screen, takes input, not a tool window.
+pub fn is_normal_target(w: &WinTraits) -> bool {
+    w.visible && !w.cloaked && !w.empty && !w.click_through && !w.tool && !w.minimized
+}
+
+pub(crate) fn window_traits(hwnd: HWND) -> WinTraits {
+    unsafe {
+        let mut cloaked = 0u32;
+        let cloaked = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok() && cloaked != 0;
+        let mut r = RECT::default();
+        let empty = GetWindowRect(hwnd, &mut r).is_ok() && (r.right <= r.left || r.bottom <= r.top);
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let through = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+        WinTraits {
+            visible: IsWindowVisible(hwnd).as_bool(),
+            cloaked,
+            empty,
+            click_through: ex & through == through,
+            tool: ex & WS_EX_TOOLWINDOW.0 != 0,
+            minimized: IsIconic(hwnd).as_bool(),
+        }
+    }
+}
+
+/// The app owning a top-level window (UWP frames resolved to the hosted app).
+unsafe fn app_of_window(hwnd: HWND) -> Option<ForegroundApp> {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let (mut proc_name, mut exe) = process_identity(pid)?;
+    let mut real_pid = pid;
+
+    // UWP apps are hosted by ApplicationFrameHost; the real app owns a child window.
+    if proc_name.eq_ignore_ascii_case("ApplicationFrameHost") {
+        if let Some(child) = uwp_child_pid(hwnd, pid) {
+            if let Some(p) = process_path(child) {
+                exe = p;
+                proc_name = stem(&exe);
+                real_pid = child;
+            }
+        }
+    }
+
+    let is_system = if pid == GetCurrentProcessId() {
+        true
+    } else if proc_name.eq_ignore_ascii_case("explorer") {
+        let class = class_name(hwnd);
+        if class.is_empty() {
+            GetWindowTextLengthW(hwnd) <= 0
+        } else {
+            SYS_CLASSES.contains(&class.as_str())
+        }
+    } else {
+        SYS_PROCESSES.iter().any(|s| s.eq_ignore_ascii_case(&proc_name))
+    };
+
+    Some(ForegroundApp { pid: real_pid, process: proc_name, exe_path: exe, is_system, hwnd: hwnd.0 as isize })
+}
+
+/// The title of a window; of a dialog or a window without a title that of the window it belongs to. Empty for our own
+/// windows: reading those sends a message to our own main thread, which may be waiting for this one.
+pub fn window_title(hwnd: isize) -> String {
+    let h = HWND(hwnd as *mut c_void);
+    unsafe {
+        let pid = window_pid(h);
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return String::new();
+        }
+        let title = window_text(h);
+        if !title.is_empty() && class_name(h) != "#32770" {
+            return title;
+        }
+        let owner = GetAncestor(h, GA_ROOTOWNER);
+        if owner == h || !IsWindowVisible(owner).as_bool() || window_pid(owner) != pid {
+            return title;
+        }
+        let above = window_text(owner);
+        if above.trim().is_empty() { title } else { above }
+    }
+}
+
+/// `GetWindowTextW` takes the text of other programs' windows from Windows itself, so a program that hangs does not
+/// hold us up (`WM_GETTEXT` would).
+fn window_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+/// The browsers installed on this PC, as [`crate::filter::process_key`]s: those Windows can offer as the default one.
+pub fn registered_browsers() -> std::collections::HashSet<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ,
+    };
+    let mut out = std::collections::HashSet::new();
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut key = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(root, &HSTRING::from(r"SOFTWARE\Clients\StartMenuInternet"), None, KEY_READ, &mut key).is_err() {
+                continue;
+            }
+            for i in 0..100 {
+                let mut name = [0u16; 256];
+                if RegEnumKeyW(key, i, Some(&mut name)).is_err() {
+                    break;
+                }
+                let name = String::from_utf16_lossy(&name);
+                let command = HSTRING::from(format!(r"{}\shell\open\command", name.trim_end_matches('\0')));
+                let mut buf = [0u16; 1024];
+                let mut size = std::mem::size_of_val(&buf) as u32;
+                if RegGetValueW(key, &command, None, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)).is_ok() {
+                    let text = String::from_utf16_lossy(&buf[..(size as usize / 2).min(buf.len())]);
+                    out.extend(program_of(text.trim_end_matches('\0')));
+                }
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+    out
+}
+
+/// The program that is connected from its port `theirs` to the port `ours` on this PC (IPv4), as a
+/// [`crate::filter::process_key`].
+pub fn local_peer(ours: u16, theirs: u16) -> Option<String> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_CONNECTIONS};
+    const AF_INET: u32 = 2;
+    // The number of rows, then six numbers for each: state, local address and port, remote address and port, process.
+    let mut table = vec![0u32; 4096];
+    let mut filled = false;
+    for _ in 0..4 {
+        let mut size = std::mem::size_of_val(&table[..]) as u32;
+        let r = unsafe { GetExtendedTcpTable(Some(table.as_mut_ptr().cast()), &mut size, false, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) };
+        filled = r == 0;
+        if filled {
+            break;
+        }
+        // Too small: with some room for connections made meanwhile.
+        table = vec![0; size as usize / 4 + 600];
+    }
+    let port = |v: u32| u16::from_be(v as u16);
+    let (rows, table) = table.split_first().filter(|_| filled)?;
+    let row = table.chunks_exact(6).take(*rows as usize).find(|r| port(r[2]) == theirs && port(r[4]) == ours && r[1] == r[3])?;
+    Some(crate::filter::process_key(&process_identity(row[5])?.0))
+}
+
+/// The program a command line starts, as a [`crate::filter::process_key`].
+fn program_of(command: &str) -> Option<String> {
+    let c = command.trim();
+    let path = match c.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => c.split(" -").next()?.split(" /").next()?.trim(),
+    };
+    Some(crate::filter::process_key(&stem(path))).filter(|k| !k.is_empty())
+}
+
+/// `(name without .exe, full path)` of a process. When the process cannot be opened (elevated or anti-cheat
+/// protected games, #99) the name comes from a process snapshot and the path is empty.
+fn process_identity(pid: u32) -> Option<(String, String)> {
+    if let Some(p) = process_path(pid) {
+        return Some((stem(&p), p));
+    }
+    let name = snapshot_name(pid)?;
+    Some((name, String::new()))
+}
+
+/// Snapshot names of unreadable processes, cached per pid for a minute (the foreground game is asked every second).
+fn snapshot_name(pid: u32) -> Option<String> {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<Option<(u32, String, u64)>> = const { RefCell::new(None) };
+    }
+    let now = tick_millis();
+    if let Some(n) = CACHE.with_borrow(|c| c.as_ref().filter(|(p, _, at)| *p == pid && now.saturating_sub(*at) < 60_000).map(|(_, n, _)| n.clone())) {
+        return Some(n);
+    }
+    let name = process_name_by_pid(pid)?;
+    CACHE.with_borrow_mut(|c| *c = Some((pid, name.clone(), now)));
+    Some(name)
+}
+
+/// Image name (without `.exe`) of a process from a Toolhelp32 snapshot: works when `OpenProcess` is denied.
+pub fn process_name_by_pid(pid: u32) -> Option<String> {
+    let mut found = None;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                if e.th32ProcessID == pid {
+                    let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                    found = Some(stem(&String::from_utf16_lossy(&e.szExeFile[..n])));
+                    break;
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
                 }
             }
         }
-
-        let is_system = if proc_name.eq_ignore_ascii_case("explorer") {
-            let class = class_name(hwnd);
-            if class.is_empty() {
-                GetWindowTextLengthW(hwnd) <= 0
-            } else {
-                SYS_CLASSES.contains(&class.as_str())
-            }
-        } else {
-            SYS_PROCESSES.iter().any(|s| s.eq_ignore_ascii_case(&proc_name))
-        };
-
-        Some(ForegroundApp { pid: real_pid, process: proc_name, exe_path: exe, is_system })
+        let _ = CloseHandle(snap);
     }
+    found.filter(|n| !n.is_empty())
 }
 
 fn stem(path: &str) -> String {
@@ -239,6 +470,11 @@ pub fn processes_named(exe_name: &str) -> Vec<(u32, String)> {
     pids.into_iter().filter_map(|pid| process_path(pid).map(|p| (pid, p))).collect()
 }
 
+/// UI language of Windows for this user, as a language id (0x0804 = Chinese, simplified).
+pub fn ui_langid() -> u16 {
+    unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() }
+}
+
 /// Decode bytes in the console's OEM code page (what console tools write to a pipe). Lossy on failure.
 pub fn decode_oem(bytes: &[u8]) -> String {
     use windows::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
@@ -282,6 +518,32 @@ pub fn idle_millis() -> u64 {
         let now = GetTickCount64() as u32;
         now.wrapping_sub(li.dwTime) as u64
     }
+}
+
+/// Milliseconds since boot (monotonic), for [`crate::session::PadWatch`].
+pub fn tick_millis() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+/// XInput state of a controller slot (0–3), None when no controller is connected there.
+pub fn gamepad_state(slot: u32) -> Option<PadState> {
+    use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+    let mut st = XINPUT_STATE::default();
+    // ERROR_SUCCESS = 0; ERROR_DEVICE_NOT_CONNECTED otherwise.
+    let ok = unsafe { XInputGetState(slot, &mut st) } == 0;
+    let g = st.Gamepad;
+    ok.then_some(PadState {
+        buttons: g.wButtons.0,
+        triggers: [g.bLeftTrigger, g.bRightTrigger],
+        sticks: [(g.sThumbLX, g.sThumbLY), (g.sThumbRX, g.sThumbRY)],
+    })
+}
+
+/// True while a Direct3D exclusive full-screen app (a game) runs. Only `QUNS_RUNNING_D3D_FULL_SCREEN`: the broader
+/// `QUNS_BUSY` (any full-screen window, presentations) would keep away detection off far too often.
+pub fn is_d3d_fullscreen() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
 /// True when the current session shows the lock screen.
@@ -346,8 +608,39 @@ impl Default for AudioMeter {
 
 /// A `REG_SZ` / `REG_DWORD` value under `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion`.
 fn nt_version_value(name: &str) -> Option<String> {
+    machine_value("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", name)
+}
+
+/// The id Windows got when it was installed; "" when it cannot be read.
+pub fn machine_guid() -> String {
+    machine_value("SOFTWARE\\Microsoft\\Cryptography", "MachineGuid").unwrap_or_default()
+}
+
+/// The name of this computer; "" when Windows does not tell.
+pub fn computer_name() -> String {
+    use windows::Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW};
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    match unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, Some(PWSTR(buf.as_mut_ptr())), &mut len) } {
+        Ok(()) => String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]),
+        Err(_) => String::new(),
+    }
+}
+
+/// Free space for this user on the drive of the folder `dir`.
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+/// A `REG_SZ` / `REG_DWORD` value under `HKEY_LOCAL_MACHINE`.
+fn machine_value(key: &str, name: &str) -> Option<String> {
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
-    let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0".encode_utf16().collect();
+    let key: Vec<u16> = format!("{key}\0").encode_utf16().collect();
     let val: Vec<u16> = format!("{name}\0").encode_utf16().collect();
     unsafe {
         let mut buf = [0u16; 256];
@@ -377,6 +670,130 @@ pub fn os_version() -> String {
     format!("{product} {display} (build {build}{ubr}, {arch})").replace("  ", " ")
 }
 
+/// Ask Windows to start Tai again (with `args`) after a crash or a hang it ended; Windows only does so for a process
+/// that ran for 60 s. Not after an update or a reboot: that is the autostart entry's job.
+pub fn register_restart(args: &str) -> windows::core::Result<()> {
+    use windows::Win32::System::Recovery::{RegisterApplicationRestart, RESTART_NO_PATCH, RESTART_NO_REBOOT};
+    unsafe { RegisterApplicationRestart(&windows::core::HSTRING::from(args), RESTART_NO_PATCH | RESTART_NO_REBOOT) }
+}
+
+/// How a program started by [`run_as_admin`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminRun {
+    /// It ended with this exit code.
+    Exit(u32),
+    /// The user said no, or closed the question of Windows.
+    Declined,
+    /// It did not start, or did not end in time.
+    Failed,
+}
+
+/// Start a program of the Windows system folder without a window, as administrator: Windows asks the user, over the
+/// window `owner`. Waits for its end, at most `max`. Call it on a thread of its own.
+pub fn run_as_admin(owner: isize, program: &str, args: &str, max: std::time::Duration) -> AdminRun {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let mut dir = [0u16; MAX_PATH as usize];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
+    if n == 0 || n >= dir.len() {
+        return AdminRun::Failed;
+    }
+    // The full path: a program with the same name in another folder must never get these rights.
+    let file = HSTRING::from(format!(r"{}\{program}", String::from_utf16_lossy(&dir[..n])));
+    let args = HSTRING::from(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: HWND(owner as *mut c_void),
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // ShellExecuteEx can hand the start over to shell extensions, which need COM.
+    let started = unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let r = ShellExecuteExW(&mut info);
+        if com {
+            CoUninitialize();
+        }
+        r
+    };
+    if let Err(e) = started {
+        if e.code() == ERROR_CANCELLED.to_hresult() {
+            return AdminRun::Declined;
+        }
+        log::warn!("{program} as administrator: {e}");
+        return AdminRun::Failed;
+    }
+    if info.hProcess.is_invalid() {
+        return AdminRun::Failed;
+    }
+    let mut code = 0;
+    let ended = unsafe {
+        let ended = WaitForSingleObject(info.hProcess, max.as_millis() as u32) == WAIT_OBJECT_0
+            && GetExitCodeProcess(info.hProcess, &mut code).is_ok();
+        let _ = CloseHandle(info.hProcess);
+        ended
+    };
+    if ended { AdminRun::Exit(code) } else { AdminRun::Failed }
+}
+
+/// Whether this window is the one the user works in.
+pub fn is_in_front(window: isize) -> bool {
+    unsafe { GetForegroundWindow().0 as isize == window }
+}
+
+/// Windows is shutting down, or the user is signing out.
+pub fn shutting_down() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+/// Undo [`register_restart`] before a deliberate exit.
+pub fn unregister_restart() {
+    let _ = unsafe { windows::Win32::System::Recovery::UnregisterApplicationRestart() };
+}
+
+/// Where the tray icon is drawn. Any change (scaling, resolution, Explorer restarted) means the icon has to be set
+/// again, or Windows keeps showing a stretched copy (#206).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarDisplay {
+    taskbar: isize,
+    dpi: u32,
+    screen: (i32, i32),
+}
+
+impl TaskbarDisplay {
+    /// None while there is no taskbar (Explorer not started yet, or restarting).
+    pub fn current() -> Option<Self> {
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        unsafe {
+            let taskbar = FindWindowW(windows::core::w!("Shell_TrayWnd"), None).ok()?;
+            let dpi = GetDpiForWindow(taskbar);
+            (dpi > 0).then(|| Self { taskbar: taskbar.0 as isize, dpi, screen: (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) })
+        }
+    }
+
+    /// Side of the small icon at the taskbar's scaling, in pixels (16 at 100 %, 32 at 200 %).
+    pub fn icon_size(&self) -> u32 {
+        small_icon_size(self.dpi)
+    }
+}
+
+fn small_icon_size(dpi: u32) -> u32 {
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16) as u32
+}
+
 /// A modal error box (works before any window exists).
 pub fn error_box(title: &str, text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
@@ -385,6 +802,59 @@ pub fn error_box(title: &str, text: &str) {
     unsafe {
         MessageBoxW(None, PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
     }
+}
+
+/// Give this process an explicit AppUserModelID, the one its notifications are sent under. Call before any window.
+pub fn set_app_id(id: &str) -> windows::core::Result<()> {
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    unsafe { SetCurrentProcessExplicitAppUserModelID(&windows::core::HSTRING::from(id)) }
+}
+
+fn app_id_key(id: &str) -> windows::core::HSTRING {
+    format!(r"Software\Classes\AppUserModelId\{id}").into()
+}
+
+/// Register the name and icon shown on this AppUserModelID's notifications (HKCU). Windows drops notifications of an
+/// unknown id, and without the installer (portable, Scoop) no start menu shortcut makes it known.
+pub fn register_app_id(id: &str, name: &str, icon: &Path) -> windows::core::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let key = app_id_key(id);
+    for (value, text) in [("DisplayName", HSTRING::from(name)), ("IconUri", HSTRING::from(icon.as_os_str()))] {
+        // The size includes the terminating NUL.
+        let size = (text.len() as u32 + 1) * 2;
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(value), REG_SZ.0, Some(text.as_ptr().cast()), size).ok()? };
+    }
+    Ok(())
+}
+
+fn toast(title: &str, body: &str) -> windows::core::Result<windows::UI::Notifications::ToastNotification> {
+    use windows::core::{h, HSTRING};
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager, ToastTemplateType};
+    let xml = ToastNotificationManager::GetTemplateContent(ToastTemplateType::ToastText02)?;
+    let slots = xml.GetElementsByTagName(h!("text"))?;
+    for (i, text) in [title, body].into_iter().enumerate() {
+        slots.Item(i as u32)?.AppendChild(&xml.CreateTextNode(&HSTRING::from(text))?)?;
+    }
+    ToastNotification::CreateToastNotification(&xml)
+}
+
+/// Show a Windows notification under a registered AppUserModelID. Windows drops it without an error when notifications
+/// are switched off, see [`toasts_blocked`].
+pub fn show_toast(id: &str, title: &str, body: &str) -> windows::core::Result<()> {
+    use windows::UI::Notifications::ToastNotificationManager;
+    com_init();
+    ToastNotificationManager::CreateToastNotifierWithId(&windows::core::HSTRING::from(id))?.Show(&toast(title, body)?)
+}
+
+/// Notifications are switched off in the Windows settings, for everything or for this registered AppUserModelID.
+/// false when Windows does not say.
+pub fn toasts_blocked(id: &str) -> bool {
+    use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
+    com_init();
+    ToastNotificationManager::CreateToastNotifierWithId(&windows::core::HSTRING::from(id))
+        .and_then(|n| n.Setting())
+        .is_ok_and(|s| s != NotificationSetting::Enabled)
 }
 
 /// Initialize COM (multithreaded) for the current thread.
@@ -1433,6 +1903,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finds_the_program_at_the_other_end() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (ours, theirs) = (l.local_addr().unwrap().port(), c.local_addr().unwrap().port());
+        let me = crate::filter::process_key(&stem(&process_path(std::process::id()).unwrap()));
+        assert_eq!(local_peer(ours, theirs), Some(me));
+        drop((c, l));
+        assert_eq!(local_peer(1, 1), None);
+    }
+
+    #[test]
     fn reads_own_exe_info() {
         let exe = std::env::current_exe().unwrap();
         let p = process_path(std::process::id()).unwrap();
@@ -1562,6 +2043,99 @@ mod tests {
         // 行距不够 / 空指针 → None
         assert!(nv12_to_rgba(planar.as_ptr(), 1, 2, 2, false).is_none());
         assert!(yuy2_to_rgba(std::ptr::null(), 4, 2, 1, false).is_none());
+    }
+
+    #[test]
+    fn snapshot_names_processes() {
+        let me = process_name_by_pid(std::process::id()).unwrap();
+        assert!(me.eq_ignore_ascii_case(&stem(&process_path(std::process::id()).unwrap())), "{me}");
+        assert_eq!(process_identity(std::process::id()).map(|(n, _)| n), Some(me));
+        assert_eq!(process_name_by_pid(u32::MAX - 2), None);
+        // the probes never panic
+        let _ = (is_d3d_fullscreen(), gamepad_state(0), gamepad_state(9));
+    }
+
+    #[test]
+    fn programs_of_command_lines() {
+        for (command, want) in [
+            (r#""C:\Program Files\Google\Chrome\Application\chrome.exe""#, Some("chrome")),
+            (r#""C:\Program Files (x86)\My Browser\Browser.EXE" --start "x""#, Some("browser")),
+            (r"C:\Program Files\Some Browser\some.exe -url", Some("some")),
+            (r"C:\b\some.exe", Some("some")),
+            ("", None),
+            (r#""""#, None),
+        ] {
+            assert_eq!(program_of(command).as_deref(), want, "{command}");
+        }
+        assert!(registered_browsers().iter().all(|b| !b.is_empty() && *b == b.to_lowercase() && !b.ends_with(".exe")));
+    }
+
+    /// Any window of another program will do; its title is not looked at.
+    #[test]
+    fn reading_titles_never_fails() {
+        assert_eq!(window_title(0), "");
+        if let Some(f) = foreground_app(&Filter::new(&Default::default())) {
+            assert_ne!(f.hwnd, 0);
+            let _ = window_title(f.hwnd);
+        }
+    }
+
+    /// Discussions #368 / #410: which foreground windows pass their time on, and which windows can take it.
+    #[test]
+    fn overlay_rules() {
+        let normal = WinTraits { visible: true, ..Default::default() };
+        assert!(!is_passthrough(&normal, false) && is_normal_target(&normal));
+        assert!(is_passthrough(&normal, true), "overlay process");
+        for w in [
+            WinTraits { visible: false, ..normal },
+            WinTraits { cloaked: true, ..normal },
+            WinTraits { empty: true, ..normal },
+            WinTraits { click_through: true, ..normal },
+        ] {
+            assert!(is_passthrough(&w, false), "{w:?}");
+            assert!(!is_normal_target(&w), "{w:?}");
+        }
+        // a tool or minimized window in front keeps its time, but is skipped as a target below an overlay
+        for w in [WinTraits { tool: true, ..normal }, WinTraits { minimized: true, ..normal }] {
+            assert!(!is_passthrough(&w, false) && !is_normal_target(&w), "{w:?}");
+        }
+    }
+
+    /// A registered id is enough for Windows to take a notification (no start menu shortcut). Silent: it goes straight
+    /// to the notification centre and is removed again. Needs notifications switched on in the Windows settings.
+    /// `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn registered_id_can_show_a_toast() {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+        use windows::UI::Notifications::ToastNotificationManager;
+        com_init();
+        let id = "io.github.woijfwefw.tai.unittest";
+        let hid = HSTRING::from(id);
+        register_app_id(id, "Tai test", Path::new(r"C:\nowhere\icon.png")).unwrap();
+        let blocked = toasts_blocked(id);
+        let shown = (|| {
+            let t = toast("A & B <c>", "text")?;
+            t.SetSuppressPopup(true)?;
+            ToastNotificationManager::CreateToastNotifierWithId(&hid)?.Show(&t)?;
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let history = ToastNotificationManager::History()?;
+            let list = history.GetHistoryWithId(&hid)?;
+            let found = (list.Size()?, list.GetAt(0)?.Content()?.GetXml()?.to_string());
+            history.ClearWithId(&hid)?;
+            windows::core::Result::Ok(found)
+        })();
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &app_id_key(id)).ok().unwrap() };
+        assert!(!blocked, "notifications are switched off in the Windows settings");
+        let (n, xml) = shown.unwrap();
+        assert_eq!(n, 1);
+        assert!(xml.contains("A &amp; B &lt;c&gt;"), "{xml}");
+    }
+
+    #[test]
+    fn small_icon_follows_the_scaling() {
+        assert_eq!([96, 120, 144, 192].map(small_icon_size), [16, 20, 24, 32]);
     }
 
     #[test]

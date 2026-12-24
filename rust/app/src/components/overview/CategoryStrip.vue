@@ -4,16 +4,19 @@
 // green / red. 未分类 is a quiet light grey, always last, with a hollow ring and an app count instead of a comparison.
 // The card header (in pages/Overview.vue) says once what "平时" is, so the rows never repeat it.
 import { computed, ref } from "vue";
-import type { AppUsage, CategoryTotal } from "../../lib/api";
+import { t, tn } from "../../i18n";
+import { cap } from "../../i18n/core";
+import type { AppUsage, CategoryTotal, SiteAppUsage, WindowUsage } from "../../lib/api";
 import { state } from "../../lib/store";
-import { displayName } from "../../lib/actions";
+import { displayName, siteName } from "../../lib/actions";
+import { titleCode, windowsOf } from "../../lib/categories";
 import { hexToOklch, oklch } from "../../lib/palette";
-import { esc, hideTip, showTip, tip, tipAppRow, tipDivider, tipRow } from "../../lib/charts";
+import { esc, hideTip, showTip, textPx, tip, tipDivider, tipRow } from "../../lib/charts";
 import AppIcon from "../AppIcon.vue";
 import { useSize } from "./useSize";
 import { sum } from "./data";
 import type { CatNorm } from "./catNorm";
-import { frac, tot, vsLong, vsShort } from "./words";
+import { frac, fracOf, refIn, tot, vsLong, vsShort, type Ref } from "./words";
 
 export interface CatDef {
   id: number;
@@ -26,6 +29,10 @@ const props = defineProps<{
   cats: CategoryTotal[];
   /** apps of the period, most used first */
   apps: AppUsage[];
+  /** websites counted in app categories */
+  share: SiteAppUsage | null;
+  /** windows counted in other categories than their app */
+  windows: WindowUsage | null;
   /** usual values; null while loading */
   norm: CatNorm | null;
   /** the user's categories (without 未分类) */
@@ -33,9 +40,10 @@ const props = defineProps<{
   /** main bar label: 今天 / 昨天 / 周X / 这天 / 这周 */
   label: string;
   week: boolean;
-  /** custom range (§9.8.5 E): what "平时" is ("前几段" / "前 25 天") and the period noun ("这 25 天"); week = true */
-  refWord?: string;
-  noun?: string;
+  /** what "平时" is */
+  base: Ref;
+  /** custom range (§9.8.5 E): its number of days, else 0; week = true then */
+  days: number;
   live: boolean;
   emptyText: string;
 }>();
@@ -57,7 +65,7 @@ function lift(c: string): string {
 const defsL = computed(() => props.defs.map((d) => ({ ...d, color: lift(d.color) })));
 const defBy = computed(() => new Map(defsL.value.map((d) => [d.id, d])));
 const keyOf = (id: number) => (id > 0 && defBy.value.has(id) ? id : UNCAT);
-const nameOf = (id: number) => (id === UNCAT ? "未分类" : defBy.value.get(id)?.name ?? "未分类");
+const nameOf = (id: number) => defBy.value.get(id)?.name ?? t("cat.uncategorized");
 const colorOf = (id: number) => defBy.value.get(id)?.color ?? "var(--muted-foreground)";
 const merge = (pairs: Iterable<[number, number]>) => {
   const m = new Map<number, number>();
@@ -72,18 +80,31 @@ const total = computed(() => sum([...cur.value.values()]));
 /** live day, < 30m so far: a judgement this early means nothing, show the usual value instead (§9.4.4) */
 const lowData = computed(() => props.live && !props.week && total.value < 30 * M);
 /** what "平时" is, inside tooltip sentences */
-const refWord = computed(() => props.refWord ?? (props.week ? (props.live ? "前几周这时候" : "前几周") : props.live ? "平时这时候" : "平时"));
+const refWord = computed(() => refIn(props.base));
 
+/** An app, or a website or windows (`id` < 0) counted in an app category. */
+interface Member { kind: "app" | "site"; id: number; name: string; iconFile: string; seconds: number }
 const appsBy = computed(() => {
-  const m = new Map<number, AppUsage[]>();
-  for (const a of props.apps) {
-    if (a.seconds < M) continue;
-    const k = keyOf(a.app.categoryId);
+  const m = new Map<number, Member[]>();
+  const add = (cat: number, x: Member) => {
+    if (x.seconds < M) return;
+    const k = keyOf(cat);
     if (!m.has(k)) m.set(k, []);
-    m.get(k)!.push(a);
+    m.get(k)!.push(x);
+  };
+  const gave = new Map([...(props.share?.browsers ?? []), ...(props.windows?.hosts ?? [])].map((b) => [b.id, b.seconds]));
+  for (const { app, seconds } of props.apps)
+    add(app.categoryId, { kind: "app", id: app.id, name: displayName(app), iconFile: app.iconFile, seconds: seconds - (gave.get(app.id) ?? 0) });
+  for (const { site, catId, seconds } of props.share?.sites ?? []) add(catId, { kind: "site", id: site.id, name: siteName(site), iconFile: site.iconFile, seconds });
+  const byId = new Map(props.windows ? props.apps.map((a) => [a.app.id, a.app]) : []);
+  for (const { app: id, catId, seconds } of props.windows?.windows ?? []) {
+    const app = byId.get(id);
+    if (app) add(catId, { kind: "app", id: titleCode(id), name: windowsOf(displayName(app)), iconFile: app.iconFile, seconds });
   }
+  if (props.share || props.windows) for (const v of m.values()) v.sort((a, b) => b.seconds - a.seconds);
   return m;
 });
+const memberTip = (a: Member) => tipRow(null, a.name, tot(a.seconds), { icon: a.iconFile ?? "", kind: a.kind });
 
 // ------------------------------------------------------------------ layout (§9.4.6)
 const compact = computed(() => H.value < 190);
@@ -106,7 +127,7 @@ interface Row {
   ids: number[];
   x: number;
   u: number;
-  apps: AppUsage[];
+  apps: Member[];
   unused: boolean;
 }
 const named = computed<Row[]>(() => {
@@ -125,7 +146,7 @@ const named = computed<Row[]>(() => {
 const uncatRow = computed<Row | null>(() => {
   const x = cur.value.get(UNCAT) ?? 0;
   if (x < M) return null;
-  return { key: UNCAT, name: "未分类", color: "", ids: [UNCAT], x, u: 0, apps: appsBy.value.get(UNCAT) ?? [], unused: false };
+  return { key: UNCAT, name: nameOf(UNCAT), color: "", ids: [UNCAT], x, u: 0, apps: appsBy.value.get(UNCAT) ?? [], unused: false };
 });
 const rows = computed<Row[]>(() => {
   const tail = uncatRow.value ? [uncatRow.value] : [];
@@ -138,7 +159,7 @@ const rows = computed<Row[]>(() => {
     const rest = list.slice(keep.length);
     const restRow: Row = {
       key: REST,
-      name: `其余 ${rest.length} 类`,
+      name: tn("cats.otherCats", rest.length),
       color: "",
       ids: rest.flatMap((r) => r.ids),
       x: sum(rest.map((r) => r.x)),
@@ -187,9 +208,11 @@ function segsOf(m: Map<number, number>): Seg[] {
 }
 const mainSegs = computed(() => segsOf(cur.value));
 const usualSegs = computed(() => segsOf(usualCut.value));
-const barW = computed(() => Math.max(0, W.value - (compact.value ? 0 : 30)));
+/** width of the labels in front of the bars: two Chinese characters, more for longer words (Yesterday) */
+const lbW = computed(() => Math.max(24, ...[props.label, t("detail.usual")].map((s) => Math.ceil(textPx(s, "400 11px")))));
+const barW = computed(() => Math.max(0, W.value - (compact.value ? 0 : lbW.value + 6)));
 /** rough text width at 11.5px (CJK ≈ 11.5, other ≈ 6.5) */
-const textW = (s: string) => [...s].reduce((w, c) => w + (/[　-鿿＀-￯]/.test(c) ? 11.5 : 6.5), 0);
+const textW = (s: string) => [...s].reduce((w, c) => w + (c.codePointAt(0)! > 0x2e80 ? 11.5 : 6.5), 0);
 const showLabel = (s: Seg) => s.share * barW.value >= textW(s.name) + 16;
 
 const tintPct = computed(() => (state.dark ? 35 : 28));
@@ -207,11 +230,11 @@ function segStyle(s: Seg, usual = false) {
 
 // ------------------------------------------------------------------ words
 function word(r: Row): string {
-  if (r.key === UNCAT) return `${r.apps.length} 个应用`;
+  if (r.key === UNCAT) return tn("common.nApps", r.apps.length);
   if (!props.norm) return "";
-  if (lowData.value) return `${narrow.value ? "平时" : "平时这时候"} ${tot(r.u)}`;
+  if (lowData.value) return t(narrow.value ? "detail.usualDur" : "ov.cats.usualNow", { dur: tot(r.u) });
   // a row shown only because the category is usually used: say so plainly, whatever the cut usual value is
-  if (r.unused) return "没用过";
+  if (r.unused) return t("vs.short.unused");
   return vsShort(r.x, r.u);
 }
 const nIcons = (r: Row) => (narrow.value ? 2 : W.value < 300 && r.name.length >= 4 ? 2 : 3);
@@ -222,25 +245,25 @@ const restColors = (r: Row) => r.ids.map(colorOf);
 const idle = computed(() => (lowData.value ? [] : defsL.value.filter((d) => (cur.value.get(d.id) ?? 0) < M && (usualFull.value.get(d.id) ?? 0) >= 5 * M)));
 const footer = computed(() => {
   const T = total.value;
-  if (!(T > 0)) return { text: "", link: "" };
-  const lead = idle.value.length ? `${idle.value.map((d) => d.name).join("、")}${props.noun ?? (props.week ? "这周" : "")}没用 · ` : "";
+  if (!(T > 0)) return { text: "", bare: "", link: "" };
   const f0 = footer0(T);
-  return { ...f0, text: lead + f0.text };
+  return { ...f0, text: [idleText(), f0.text].filter(Boolean).join(" · "), bare: f0.text };
 });
+function idleText(): string {
+  if (!idle.value.length) return "";
+  const names = idle.value.map((d) => d.name).join(t("common.listSep"));
+  return props.days ? tn("ov.cats.idle.days", props.days, { names }) : t(props.week ? "ov.cats.idle.week" : "ov.cats.idle.day", { names });
+}
 function footer0(T: number) {
   const p = ((cur.value.get(UNCAT) ?? 0) / T) * 100;
-  if (p <= 0) return { text: "全部应用都分好类了", link: "" };
-  if (p < 5) return { text: "差不多都分好类了", link: "分类" };
-  const f = frac(p);
-  return { text: `${f}${f.endsWith("%") ? " " : ""}的时间还没分类`, link: "去分类" };
+  if (p <= 0) return { text: t("ov.cats.done"), link: "" };
+  if (p < 5) return { text: t("ov.cats.nearlyDone"), link: t("ov.cats.goShort") };
+  return { text: cap(t(fracOf(p).k === "pct" ? "ov.cats.left.pct" : "ov.cats.left.word", { f: frac(p) })), link: t("ov.cats.go") };
 }
 /** the footer words that fit next to the link: all of it, else without the idle lead, else none */
 const footText = computed(() => {
   const room = W.value - (footer.value.link ? 70 : 0);
-  const t = footer.value.text;
-  if (textW(t) <= room) return t;
-  const bare = t.includes(" · ") ? t.slice(t.indexOf(" · ") + 3) : t;
-  return textW(bare) <= room ? bare : "";
+  return [footer.value.text, footer.value.bare].find((t) => textW(t) <= room) ?? "";
 });
 
 // ------------------------------------------------------------------ hover + tooltip (§9.4.7)
@@ -255,8 +278,8 @@ const dimRow = (r: Row) => hoverKey.value != null && hoverKey.value !== r.key;
 
 /** "大约一半多的时间" / "大约 16% 的时间" */
 function shareWords(q: number): string {
-  const f = frac(q * 100);
-  return f.endsWith("%") ? `大约 ${f} 的时间` : `大约${f}的时间`;
+  const p = q * 100;
+  return cap(t(fracOf(p).k === "pct" ? "ov.cats.tip.share.pct" : "ov.cats.tip.share.word", { f: frac(p) }));
 }
 function rowTip(r: Row): string {
   const T = total.value;
@@ -269,17 +292,19 @@ function rowTip(r: Row): string {
   }
   if (r.key !== UNCAT && props.norm) {
     const u = r.u;
-    const s = lowData.value ? `${refWord.value} ${tot(u)}` : r.unused ? `${refWord.value} ${tot(u)}，这次没用过` : `${vsLong(r.x, u, refWord.value)}（${refWord.value} ${tot(u)}）`;
-    lines.push(`<div style="font-size:11px;line-height:16px;color:var(--popover-foreground);margin-top:2px">${esc(s)}</div>`);
+    const p = { ref: refWord.value, dur: tot(u) };
+    const s = lowData.value ? t("cmp.total", p) : r.unused ? t("ov.cats.tip.unused", p) : t("ov.cats.tip.vs", { ...p, vs: vsLong(r.x, u, props.base) });
+    lines.push(`<div style="font-size:11px;line-height:16px;color:var(--popover-foreground);margin-top:2px">${esc(cap(s))}</div>`);
   }
   if (T > 0 && r.x > 0) lines.push(`<div style="font-size:11px;line-height:16px;color:var(--muted-foreground)">${esc(shareWords(r.x / T))}</div>`);
   const top = r.apps.slice(0, 5);
   if (top.length) {
     lines.push(tipDivider());
-    for (const a of top) lines.push(tipAppRow(a.app, tot(a.seconds)));
-    if (r.apps.length > 5) lines.push(`<div style="font-size:11px;color:var(--muted-foreground)">还有 ${r.apps.length - 5} 个应用</div>`);
+    for (const a of top) lines.push(memberTip(a));
+    const rest = r.apps.slice(5);
+    if (rest.length) lines.push(`<div style="font-size:11px;color:var(--muted-foreground)">${esc(tn(rest.some((a) => a.kind === "site" || a.id < 0) ? "cats.otherItems" : "ov.cats.tip.more", rest.length))}</div>`);
   }
-  if (r.key === UNCAT) lines.push(`<div style="font-size:11px;color:var(--muted-foreground);margin-top:3px">点一下去分类</div>`);
+  if (r.key === UNCAT) lines.push(`<div style="font-size:11px;color:var(--muted-foreground);margin-top:3px">${esc(t("ov.cats.tip.go"))}</div>`);
   return tip(head, ...lines);
 }
 function segTip(id: number): string {
@@ -291,9 +316,9 @@ function segTip(id: number): string {
   const T = total.value;
   return tip(
     tipRow(colorOf(id), nameOf(id), tot(x), { strong: true }),
-    props.norm && u > 0 ? `<div style="font-size:11px;line-height:16px;color:var(--popover-foreground);margin-top:2px">${esc(`${refWord.value} ${tot(u)}`)}</div>` : "",
+    props.norm && u > 0 ? `<div style="font-size:11px;line-height:16px;color:var(--popover-foreground);margin-top:2px">${esc(cap(t("cmp.total", { ref: refWord.value, dur: tot(u) })))}</div>` : "",
     T > 0 ? `<div style="font-size:11px;line-height:16px;color:var(--muted-foreground)">${esc(shareWords(x / T))}</div>` : "",
-    ...(appsBy.value.get(id) ?? []).slice(0, 5).flatMap((a, i) => (i === 0 ? [tipDivider(), tipAppRow(a.app, tot(a.seconds))] : [tipAppRow(a.app, tot(a.seconds))])),
+    ...(appsBy.value.get(id) ?? []).slice(0, 5).flatMap((a, i) => (i === 0 ? [tipDivider(), memberTip(a)] : [memberTip(a)])),
   );
 }
 function onRowMove(ev: MouseEvent, r: Row) {
@@ -327,7 +352,7 @@ const ariaOf = (r: Row) => `${r.name} ${tot(r.x)} ${word(r)}`;
       <template v-else>
         <div class="cs-strip" @mouseleave="leave">
           <div class="cs-line">
-            <span v-if="!compact" class="cs-lb">{{ label }}</span>
+            <span v-if="!compact" class="cs-lb" :style="{ width: lbW + 'px' }">{{ label }}</span>
             <div class="cs-bar" :style="{ height: barH + 'px' }">
               <div
                 v-for="s in mainSegs"
@@ -344,7 +369,7 @@ const ariaOf = (r: Row) => `${r.name} ${tot(r.x)} ${word(r)}`;
             </div>
           </div>
           <div v-if="!compact" class="cs-line u">
-            <span class="cs-lb">平时</span>
+            <span class="cs-lb" :style="{ width: lbW + 'px' }">{{ t("detail.usual") }}</span>
             <div class="cs-bar thin">
               <div v-for="s in usualSegs" :key="s.id" class="cs-seg" :class="{ uc: s.id === 0, dim: dimSeg(s.id) }" :style="segStyle(s, true)" />
             </div>
@@ -370,22 +395,22 @@ const ariaOf = (r: Row) => `${r.name} ${tot(r.x)} ${word(r)}`;
             <i v-else-if="r.key === -2" class="cs-mk none" />
             <i v-else class="cs-mk" :style="{ background: r.color }" />
             <span class="cs-n">{{ r.name }}</span>
-            <span class="cs-ic">
+            <span class="cs-ic" :style="{ '--ic': iconSize + 'px' }">
               <template v-if="r.key === -2">
                 <i v-for="(c, i) in restColors(r)" :key="i" class="cs-sq" :style="{ background: c }" />
               </template>
               <template v-else>
-                <AppIcon v-for="a in r.apps.slice(0, nIcons(r))" :key="a.app.id" :file="a.app.iconFile" :name="displayName(a.app)" :size="iconSize" />
+                <AppIcon v-for="a in r.apps.slice(0, nIcons(r))" :key="a.kind + a.id" :file="a.iconFile" :name="a.name" :size="iconSize" />
                 <span v-if="r.apps.length > nIcons(r)" class="cs-more tnum">+{{ r.apps.length - nIcons(r) }}</span>
               </template>
             </span>
             <span class="cs-t tnum">{{ tot(r.x) }}</span>
-            <span v-if="wide && !lowData" class="cs-u tnum">{{ r.key === 0 || !norm ? "" : `平时 ${tot(r.u)}` }}</span>
+            <span v-if="wide && !lowData" class="cs-u tnum">{{ r.key === 0 || !norm ? "" : t("detail.usualDur", { dur: tot(r.u) }) }}</span>
             <span class="cs-w">{{ word(r) }}</span>
           </button>
         </div>
 
-        <div v-if="lowLine" class="cs-low">今天才用了 {{ tot(total) }}</div>
+        <div v-if="lowLine" class="cs-low">{{ t("ov.cats.low", { dur: tot(total) }) }}</div>
         <div class="cs-sp" />
         <div v-if="footer.text" class="cs-foot">
           <span v-if="footText" class="cs-ft">{{ footText }}</span>
@@ -437,7 +462,6 @@ const ariaOf = (r: Row) => `${r.name} ${tot(r.x)} ${word(r)}`;
 }
 .cs-lb {
   flex: none;
-  width: 24px;
   font-size: 11px;
   line-height: 14px;
   color: var(--muted-foreground);
@@ -501,7 +525,7 @@ const ariaOf = (r: Row) => `${r.name} ${tot(r.x)} ${word(r)}`;
   grid-template-columns: 12px minmax(48px, max-content) minmax(0, 1fr) minmax(52px, max-content) minmax(72px, max-content) minmax(84px, max-content);
 }
 .narrow .cs-rows {
-  grid-template-columns: 12px minmax(48px, max-content) minmax(0, 1fr) minmax(46px, max-content) minmax(66px, max-content);
+  grid-template-columns: 12px minmax(36px, max-content) minmax(0, 1fr) minmax(46px, max-content) minmax(58px, max-content);
 }
 .cs-row {
   all: unset;
@@ -554,11 +578,18 @@ const ariaOf = (r: Row) => `${r.name} ${tot(r.x)} ${word(r)}`;
   line-height: 16px;
   color: var(--foreground);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+/* one line of icons: what does not fit wraps below and is hidden, never a half icon */
 .cs-ic {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  align-content: flex-start;
   gap: 4px;
+  height: var(--ic);
   min-width: 0;
   overflow: hidden;
 }
@@ -572,6 +603,7 @@ const ariaOf = (r: Row) => `${r.name} ${tot(r.x)} ${word(r)}`;
   flex: none;
   width: 6px;
   height: 6px;
+  margin-block: calc((var(--ic) - 6px) / 2);
   border-radius: 1.5px;
 }
 .cs-t {
@@ -593,6 +625,9 @@ const ariaOf = (r: Row) => `${r.name} ${tot(r.x)} ${word(r)}`;
 }
 .cs-w {
   justify-self: end;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11.5px;
   line-height: 16px;
   color: var(--muted-foreground);

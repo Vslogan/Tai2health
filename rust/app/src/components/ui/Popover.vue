@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { openPopovers } from "./dialogs";
 
 const props = withDefaults(
   defineProps<{
@@ -92,7 +93,10 @@ function onKey(e: KeyboardEvent) {
 function onReflow() {
   place();
 }
+const me = Symbol();
 function bind(on: boolean) {
+  if (on) openPopovers.add(me);
+  else openPopovers.delete(me);
   const f = on ? window.addEventListener : window.removeEventListener;
   f("pointerdown", onDown as EventListener, true);
   f("keydown", onKey as EventListener, true);
